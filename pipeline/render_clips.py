@@ -21,6 +21,24 @@ def ensure_ffmpeg():
 
 FFMPEG_BIN = ensure_ffmpeg()
 
+# Energy words for caption emphasis (Pack B13). score_clips.py sits next to
+# this file, so it is importable when the script runs from the pipeline dir;
+# fall back to a small local set if the import ever fails.
+try:
+    from score_clips import ENERGY_WORDS as _CAPTION_ENERGY_WORDS
+except Exception:
+    _CAPTION_ENERGY_WORDS = {
+        "insane", "crazy", "wild", "secret", "never", "always", "shocking",
+        "wait", "actually", "best", "worst", "broken", "hack", "mistake",
+    }
+
+# ASS colours are &HAABBGGRR: yellow highlight for energy words, white base.
+HIGHLIGHT_COLOUR = "&H0000FFFF&"
+BASE_COLOUR = "&H00FFFFFF&"
+
+# Pack B12: normalise every clip's audio to the Shorts/Reels standard.
+LOUDNORM_FILTER = "loudnorm=I=-14:TP=-1:LRA=11"
+
 # ─── ASS Caption Generation ───────────────────────────────────────────────────
 
 ASS_HEADER = """\
@@ -46,27 +64,58 @@ def seconds_to_ass(t: float) -> str:
     cs = int((t % 1) * 100)
     return f"{h}:{m:02}:{s:02}.{cs:02}"
 
+def _clean_caption_word(text: str) -> str:
+    """Neutralise characters that would break ASS override parsing."""
+    return text.replace("{", "(").replace("}", ")").replace("\\", "/")
+
+
 def build_ass_captions(words: list, clip_start: float, clip_end: float) -> str:
     """
     Build ASS subtitle content with karaoke word-level highlighting.
-    Words in the clip are grouped into lines of ~6-8 words.
-    Active word is highlighted yellow using \\k karaoke tags.
+
+    Pack B13: words are grouped into caption lines at phrase boundaries —
+    a line ends at a word carrying sentence/phrase punctuation (. ! ? , ; :)
+    once it has at least 3 words, with a hard cap of 7 words per line —
+    instead of fixed 7-word chunks that split mid-phrase. Energy words
+    (score_clips.ENERGY_WORDS) are rendered in a highlight colour via ASS
+    override tags; the \\k karaoke timing is kept intact.
     """
     clip_words = [w for w in words if w["start"] >= clip_start - 0.1 and w["end"] <= clip_end + 0.1]
     if not clip_words:
         return ASS_HEADER
 
+    # Phrase-aware grouping (min 3 / max 7 words per line)
+    groups = []
+    current = []
+    for w in clip_words:
+        current.append(w)
+        token = w["word"].strip()
+        ends_phrase = bool(token) and token[-1] in ".!?,;:"
+        if len(current) >= 7 or (ends_phrase and len(current) >= 3):
+            groups.append(current)
+            current = []
+    if current:
+        if groups and len(current) < 3:
+            groups[-1].extend(current)  # avoid a 1–2 word orphan line
+        else:
+            groups.append(current)
+
     lines = []
-    group_size = 7
-    for i in range(0, len(clip_words), group_size):
-        group = clip_words[i:i + group_size]
+    for group in groups:
         line_start = group[0]["start"] - clip_start
         line_end = group[-1]["end"] - clip_start
 
         karaoke_parts = []
         for w in group:
             dur_cs = max(1, int((w["end"] - w["start"]) * 100))
-            karaoke_parts.append(f"{{\\k{dur_cs}}}{w['word']}")
+            token = _clean_caption_word(w["word"])
+            lookup = w["word"].lower().strip(".,!?;:'\"()")
+            if lookup in _CAPTION_ENERGY_WORDS:
+                karaoke_parts.append(
+                    f"{{\\k{dur_cs}\\c{HIGHLIGHT_COLOUR}}}{token}{{\\c{BASE_COLOUR}}}"
+                )
+            else:
+                karaoke_parts.append(f"{{\\k{dur_cs}}}{token}")
 
         text = " ".join(karaoke_parts)
         lines.append(f"Dialogue: 0,{seconds_to_ass(max(0, line_start))},{seconds_to_ass(line_end)},Default,,0,0,0,,{text}")
@@ -77,9 +126,10 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float) -> str:
 
 def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080, out_h=1920) -> dict:
     """
-    Sample frames from the clip segment and find the dominant face region.
-    Returns crop dict: {x, y, w, h} in original video coordinates.
-    Returns None if no face found (triggers blur fallback).
+    Sample frames across the whole clip segment and find the dominant face
+    region (median face centre; Pack B11). Returns crop dict {x, y, w, h} in
+    original video coordinates. Returns None if no face is found, or a face
+    appears in fewer than half the sampled frames (triggers blur fallback).
     """
     try:
         import cv2
@@ -98,8 +148,15 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
         cap.release()
         return None
 
-    sample_times = [start + i for i in range(0, min(int(duration), 30), 2)]
+    # Pack B11: sample across the WHOLE clip (was: first 30s only), ~every
+    # 2s, with the step widened on long clips to bound the sample count.
+    step = 2 if duration <= 120 else max(2, int(duration // 60))
+    sample_times = [start + i for i in range(0, int(duration), step)]
+    if not sample_times:
+        sample_times = [start]
     face_xs, face_ys = [], []
+    frames_read = 0
+    frames_with_face = 0
 
     try:
         mp_face = mp.solutions.face_detection
@@ -109,9 +166,11 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
                 ret, frame = cap.read()
                 if not ret or frame is None:
                     continue
+                frames_read += 1
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 results = detector.process(rgb)
                 if results.detections:
+                    frames_with_face += 1
                     for det in results.detections:
                         bbox = det.location_data.relative_bounding_box
                         cx = (bbox.xmin + bbox.width / 2) * vid_w
@@ -126,8 +185,16 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
     if not face_xs:
         return None
 
-    avg_cx = sum(face_xs) / len(face_xs)
-    avg_cy = sum(face_ys) / len(face_ys)
+    # A face visible in only a minority of samples is not a reliable anchor
+    # for the crop — fall back to the blurred background instead.
+    if frames_read and frames_with_face * 2 < frames_read:
+        print(f"[Render] Face in only {frames_with_face}/{frames_read} samples — blur fallback")
+        return None
+
+    # Median centre: robust to a few outlier detections, unlike the mean.
+    import statistics
+    avg_cx = statistics.median(face_xs)
+    avg_cy = statistics.median(face_ys)
 
     if vid_w / vid_h > 9 / 16:
         crop_h = vid_h
@@ -180,6 +247,10 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
         cmd += ["-filter_complex", vf, "-map", "[outv]", "-map", "0:a?"]
 
     cmd += [
+        # Pack B12: loudness-normalise the audio in BOTH render paths
+        # (this tail is shared by the -vf crop path and the filter_complex
+        # blur path; -af applies to whichever audio stream is mapped).
+        "-af", LOUDNORM_FILTER,
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "22",

@@ -3,7 +3,7 @@
 tracker.py — Live Pipeline Tracker & Local Web Dashboard Server.
 Serves real-time progress, video previews, and upload controls on http://localhost:5500.
 """
-import argparse, http.server, json, os, socketserver, subprocess, sys, threading, urllib.parse
+import argparse, http.server, json, os, re, subprocess, sys, threading, urllib.parse
 from pathlib import Path
 
 WORKSPACE_DIR = Path(__file__).parent.parent
@@ -13,14 +13,51 @@ DASHBOARD_DIR = WORKSPACE_DIR / "dashboard"
 STATE_FILE = WORKSPACE_DIR / "pipeline_state.json"
 PORT = 5500
 
+def resolve_clip_path(filename: str):
+    """Resolve a requested filename inside FINAL_CLIPS_DIR.
+
+    Returns the resolved Path if it is an existing file strictly inside
+    FINAL_CLIPS_DIR, otherwise None (path traversal attempts included).
+    """
+    if not filename:
+        return None
+    try:
+        base = FINAL_CLIPS_DIR.resolve()
+        target = (base / filename).resolve()
+        if target.is_relative_to(base) and target.is_file():
+            return target
+    except Exception:
+        pass
+    return None
+
+
+def _hook_for_clip(filename: str, state: dict) -> str:
+    """Return the scored hook_text for a rendered clip file (Pack B14).
+
+    Rendered files are named <stem>_clipNN_scoreSS.mp4, where NN is the
+    1-based position of the clip in the scored clips list (render_clips
+    renders them in list order), so state["clips"][NN-1] is the match.
+    Returns "" when there is no match.
+    """
+    m = re.search(r"_clip(\d+)", filename or "")
+    if not m:
+        return ""
+    idx = int(m.group(1)) - 1
+    clips = state.get("clips") or []
+    if 0 <= idx < len(clips):
+        return (clips[idx].get("hook_text") or "").strip()
+    return ""
+
+
 def get_current_state() -> dict:
     """Read or dynamically assemble the current pipeline state."""
     state = {
-        "video_id": "isL0EoUff1A",
-        "video_title": "GTA 6 FIRST GAMEPLAY LIVE 🔥 INDIA'S FIRST STREAM!",
-        "duration_formatted": "3:22:13",
-        "current_step": 2,
-        "step_name": "Transcribing on CUDA GPU",
+        "video_id": "",
+        "video_title": "",
+        "duration_formatted": "",
+        "current_step": 0,
+        "step_name": "Idle",
+        "status": "idle",
         "auth_status": {
             "instagram_linked": (WORKSPACE_DIR / "instagram_session.json").exists(),
             "youtube_linked": (WORKSPACE_DIR / "youtube_token.json").exists() or (WORKSPACE_DIR / "client_secrets.json").exists(),
@@ -28,7 +65,8 @@ def get_current_state() -> dict:
         },
         "clips": [],
         "rendered": [],
-        "uploads": []
+        "uploads": [],
+        "history": []
     }
 
     if STATE_FILE.exists():
@@ -60,6 +98,18 @@ def get_current_state() -> dict:
         except Exception:
             pass
 
+    # Pack C19: recent upload history (last 20, newest first) for the
+    # dashboard's Recent Uploads panel.
+    history_file = FINAL_CLIPS_DIR / "upload_history.json"
+    if history_file.exists():
+        try:
+            with open(history_file, encoding="utf-8") as hf:
+                records = json.load(hf)
+            if isinstance(records, list):
+                state["history"] = list(reversed(records[-20:]))
+        except Exception:
+            pass
+
     return state
 
 
@@ -79,8 +129,8 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
         elif path.startswith("/clips/"):
             filename = urllib.parse.unquote(path[7:])
-            file_path = FINAL_CLIPS_DIR / filename
-            if file_path.exists() and file_path.is_file():
+            file_path = resolve_clip_path(filename)
+            if file_path is not None:
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp4")
                 self.send_header("Content-Length", str(file_path.stat().st_size))
@@ -118,17 +168,30 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
             filename = data.get("filename", "")
             platform = data.get("platform", "both")
-            title = data.get("title", filename)
-            caption = data.get("caption", title)
+            title = (data.get("title") or "").strip()
+            caption = (data.get("caption") or "").strip()
             privacy = data.get("privacy", "public")
 
-            clip_path = FINAL_CLIPS_DIR / filename
-            if not clip_path.exists():
+            clip_path = resolve_clip_path(filename)
+            if clip_path is None:
                 self.send_response(404)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b'{"error": "Video file not found"}')
                 return
+
+            # Pack B14: if the dashboard sent no real title (empty, or just
+            # the filename), fall back to the clip's scored hook_text so the
+            # YouTube title / Instagram caption carry the hook instead of a
+            # generic default or a bare filename.
+            if not title or title == filename:
+                hook = _hook_for_clip(filename, get_current_state())
+                if hook:
+                    title = hook
+            if not title:
+                title = filename
+            if not caption:
+                caption = title
 
             response_payload = {"status": "dispatched", "platform": platform, "filename": filename}
 
@@ -164,8 +227,8 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             filename = qs.get("file", [""])[0]
             if filename:
-                clip_path = FINAL_CLIPS_DIR / filename
-                if clip_path.exists():
+                clip_path = resolve_clip_path(filename)
+                if clip_path is not None:
                     subprocess.Popen([sys.executable, str(WORKSPACE_DIR / "pipeline/uploader.py"), "--video", str(clip_path)])
             self.send_response(200)
             self.end_headers()
@@ -188,11 +251,14 @@ class DashboardHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def start_server(port=PORT):
-    class ReuseServer(socketserver.TCPServer):
+    class ReuseServer(http.server.ThreadingHTTPServer):
         allow_reuse_address = True
+        daemon_threads = True
 
     try:
-        with ReuseServer(("", port), DashboardHandler) as httpd:
+        # Localhost only: the dashboard can trigger uploads, so it must
+        # never be reachable from the LAN.
+        with ReuseServer(("127.0.0.1", port), DashboardHandler) as httpd:
             print(f"\n[Dashboard] 🚀 Live Pipeline Tracker running at http://localhost:{port}")
             httpd.serve_forever()
     except OSError as e:

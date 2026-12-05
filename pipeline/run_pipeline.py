@@ -6,6 +6,8 @@ Usage:
   python pipeline/run_pipeline.py --url "https://youtube.com/watch?v=XXXX"
   python pipeline/run_pipeline.py --file ./my_video.mp4
   python pipeline/run_pipeline.py --url "..." --model small --top-n 10 --max-duration 60
+  python pipeline/run_pipeline.py --url "..." --two-pass   # long videos: audio first,
+                                                           # then only the clip sections
 """
 import argparse, json, os, subprocess, sys, time
 from pathlib import Path
@@ -14,6 +16,30 @@ PIPELINE_DIR = Path(__file__).parent
 WORKSPACE_DIR = PIPELINE_DIR.parent
 TEMP_DIR = WORKSPACE_DIR / "temp_work"
 OUTPUT_DIR = WORKSPACE_DIR / "final_clips"
+STATE_FILE = WORKSPACE_DIR / "pipeline_state.json"
+
+_pipeline_state = {
+    "video_id": "",
+    "video_title": "",
+    "current_step": 0,
+    "step_name": "Idle",
+    "status": "idle",
+    "clips": [],
+}
+
+def write_state(**updates):
+    """Persist live progress to pipeline_state.json for the dashboard.
+
+    Best-effort only: any failure here is swallowed so state writing can
+    never crash the pipeline itself.
+    """
+    try:
+        _pipeline_state.update(updates)
+        _pipeline_state["updated_at"] = time.time()
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(_pipeline_state, f, indent=2)
+    except Exception:
+        pass
 
 def run_step(label: str, cmd: list) -> bool:
     print(f"\n{'='*60}")
@@ -25,26 +51,44 @@ def run_step(label: str, cmd: list) -> bool:
         return False
     return True
 
-def download_video(url: str, temp_dir: Path) -> Path | None:
-    """Download YouTube video via yt-dlp. Returns path to downloaded file."""
-    temp_dir.mkdir(parents=True, exist_ok=True)
+DL_FORMAT = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
-    cookie_file = WORKSPACE_DIR / "cookies.txt"
+# Pack C15: seconds of extra footage downloaded on each side of a clip in
+# two-pass mode, so keyframe-aligned section cuts never eat into the clip.
+SECTION_BUFFER = 2.0
+
+
+def yt_dlp_extra_args() -> list:
+    """Shared yt-dlp args: the user's cookies.txt if present, plus the
+    EJS remote-components flag the downloads have always used."""
     extra_args = []
+    cookie_file = WORKSPACE_DIR / "cookies.txt"
     if cookie_file.exists():
         extra_args += ["--cookies", str(cookie_file)]
     extra_args += ["--remote-components", "ejs:github"]
+    return extra_args
 
-    # First, get the video ID/filename without downloading
+
+def fetch_video_id(url: str) -> str:
+    """Ask yt-dlp for the video's ID without downloading anything."""
     info_cmd = [
         "yt-dlp",
-        *extra_args,
+        *yt_dlp_extra_args(),
         "--print", "%(id)s",
         "--no-download",
         url
     ]
     result = subprocess.run(info_cmd, capture_output=True, text=True)
-    video_id = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else "video"
+    return result.stdout.strip().splitlines()[-1] if result.stdout.strip() else "video"
+
+
+def download_video(url: str, temp_dir: Path, video_id: str = None) -> Path | None:
+    """Download YouTube video via yt-dlp. Returns path to downloaded file."""
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    extra_args = yt_dlp_extra_args()
+    if video_id is None:
+        video_id = fetch_video_id(url)
 
     out_template = str(temp_dir / f"{video_id}.%(ext)s")
 
@@ -54,7 +98,7 @@ def download_video(url: str, temp_dir: Path) -> Path | None:
     dl_cmd = [
         "yt-dlp",
         *extra_args,
-        "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        "-f", DL_FORMAT,
         "--merge-output-format", "mp4",
         "--no-playlist",
         "--progress",
@@ -74,6 +118,247 @@ def download_video(url: str, temp_dir: Path) -> Path | None:
     # Fallback: any new MP4
     all_mp4 = sorted(temp_dir.glob("*.mp4"), key=lambda f: f.stat().st_mtime, reverse=True)
     return all_mp4[0] if all_mp4 else None
+
+
+def download_audio(url: str, temp_dir: Path, video_id: str) -> Path | None:
+    """Pack C15, two-pass pass 1: download ONLY the audio track.
+
+    A multi-hour stream's audio is a few hundred MB at most, versus many
+    GB of 1080p video — transcription and scoring only need the audio.
+    Format is MP3 on purpose: cleanup.py's scratch list deletes .wav /
+    .m4a / .webm intermediates at the end of a run, but not .mp3, so the
+    two-pass audio survives and the C16 cache can reuse it next run.
+    """
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    out_template = str(temp_dir / f"{video_id}.%(ext)s")
+    print(f"[Download] Audio only (two-pass) → {temp_dir}")
+    cmd = [
+        "yt-dlp",
+        *yt_dlp_extra_args(),
+        "-x", "--audio-format", "mp3",
+        "--no-playlist",
+        "--progress",
+        "-o", out_template,
+        url,
+    ]
+    result = subprocess.run(cmd, cwd=str(WORKSPACE_DIR))
+    if result.returncode != 0:
+        print("[Download][ERROR] yt-dlp audio download failed")
+        return None
+    audio = temp_dir / f"{video_id}.mp3"
+    if audio.exists():
+        return audio
+    mp3s = sorted(temp_dir.glob(f"{video_id}*.mp3"))
+    return mp3s[0] if mp3s else None
+
+
+def download_section(url: str, sec_start: float, sec_end: float,
+                     temp_dir: Path, section_stem: str) -> Path | None:
+    """Pack C15, two-pass pass 2: download just one time range of the video
+    (same format string as a full download). Returns the section file."""
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    out_template = str(temp_dir / f"{section_stem}.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        *yt_dlp_extra_args(),
+        "-f", DL_FORMAT,
+        "--merge-output-format", "mp4",
+        "--no-playlist",
+        "--download-sections", f"*{sec_start:.2f}-{sec_end:.2f}",
+        "--progress",
+        "-o", out_template,
+        url,
+    ]
+    result = subprocess.run(cmd, cwd=str(WORKSPACE_DIR))
+    if result.returncode != 0:
+        print(f"[Download][ERROR] yt-dlp section download failed ({sec_start:.1f}s–{sec_end:.1f}s)")
+        return None
+    mp4s = sorted(temp_dir.glob(f"{section_stem}*.mp4"))
+    return mp4s[0] if mp4s else None
+
+
+def section_range(clip: dict, duration: float = None, buffer: float = SECTION_BUFFER):
+    """Time range to download for one clip: the clip plus `buffer` seconds
+    on each side, clamped to [0, duration]. Pure function (unit-tested)."""
+    sec_start = max(0.0, float(clip["start"]) - buffer)
+    sec_end = float(clip["end"]) + buffer
+    if duration:
+        sec_end = min(sec_end, float(duration))
+    return sec_start, sec_end
+
+
+def make_section_clip(clip: dict, sec_start: float) -> dict:
+    """Copy of a scored clip with start/end shifted into section-local
+    time (t=0 at the section's first frame). Pure function (unit-tested)."""
+    shifted = dict(clip)
+    shifted["start"] = round(float(clip["start"]) - sec_start, 3)
+    shifted["end"] = round(float(clip["end"]) - sec_start, 3)
+    if "duration" in shifted:
+        shifted["duration"] = round(shifted["end"] - shifted["start"], 3)
+    return shifted
+
+
+def make_section_transcript(transcript: dict, sec_start: float) -> dict:
+    """Copy of the transcript with every word timestamp (and the total
+    duration) shifted by -sec_start, matching make_section_clip.
+    Pure function (unit-tested)."""
+    shifted = dict(transcript)
+    shifted["words"] = [
+        {**w,
+         "start": round(float(w["start"]) - sec_start, 3),
+         "end": round(float(w["end"]) - sec_start, 3)}
+        for w in transcript.get("words", [])
+    ]
+    if transcript.get("duration") is not None:
+        shifted["duration"] = round(float(transcript["duration"]) - sec_start, 3)
+    return shifted
+
+
+# ── Pack C16: resume/cache for scored clips ──────────────────────────────────
+# The transcript cache is keyed on the file simply existing (Pack A's safe
+# cleanup keeps it). The clips cache additionally requires the sidecar
+# params file to match, so changing --min-duration/--top-n re-scores.
+
+def _score_params(args) -> dict:
+    return {
+        "min_duration": args.min_duration,
+        "max_duration": args.max_duration,
+        "top_n": args.top_n,
+    }
+
+
+def _score_cache_hit(clips_json: Path, stem: str, args) -> bool:
+    params_file = TEMP_DIR / f"{stem}_clips.params.json"
+    if not clips_json.exists() or not params_file.exists():
+        return False
+    try:
+        with open(params_file, encoding="utf-8") as f:
+            return json.load(f) == _score_params(args)
+    except Exception:
+        return False
+
+
+def _write_score_params(stem: str, args):
+    params_file = TEMP_DIR / f"{stem}_clips.params.json"
+    try:
+        with open(params_file, "w", encoding="utf-8") as f:
+            json.dump(_score_params(args), f, indent=2)
+    except Exception:
+        pass
+
+
+def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
+                    output_dir: Path, force: bool = False) -> bool:
+    """Pack C15 render stage: for each scored clip, download only that
+    section of the source video, render it with timestamps shifted into
+    section-local time, and rename the result to the standard
+    <stem>_clipNN_scoreSS.mp4 name so the dashboard, the upload hook
+    lookup and the final glob all work exactly as in a normal run.
+
+    A failed section/render skips that clip and continues; returns True
+    if at least one clip ended up rendered (or already existed).
+    """
+    with open(transcript_json, encoding="utf-8") as f:
+        transcript = json.load(f)
+    duration = transcript.get("duration")
+
+    rendered = 0
+    failures = 0
+    summary_clips = []
+    summary_time = 0.0
+
+    for i, clip in enumerate(clips, 1):
+        score_str = str(int(clip.get("score", 0) * 100))
+        target_name = f"{stem}_clip{i:02d}_score{score_str}.mp4"
+        target_path = output_dir / target_name
+
+        # Same skip rule render_clips.py uses for normal renders.
+        if (not force and target_path.exists()
+                and target_path.stat().st_size > 10 * 1024 * 1024):
+            print(f"[Two-Pass] ✓ Clip {i} already rendered ({target_name}) — skipping.")
+            rendered += 1
+            continue
+
+        sec_start, sec_end = section_range(clip, duration)
+        section_stem = f"{stem}_section{i:02d}"
+        print(f"\n[Two-Pass] ── Clip {i}/{len(clips)}: section {sec_start:.1f}s–{sec_end:.1f}s")
+
+        section_path = download_section(url, sec_start, sec_end, TEMP_DIR, section_stem)
+        if section_path is None:
+            print(f"[Two-Pass][ERROR] Section download failed for clip {i} — skipping this clip.")
+            failures += 1
+            continue
+
+        # Per-clip inputs for render_clips.py, in section-local time.
+        # (Named *.clips.json / *.transcript.json so the dashboard's
+        # *_clips.json glob never mistakes them for the main clips file.)
+        section_clips = TEMP_DIR / f"{section_stem}.clips.json"
+        with open(section_clips, "w", encoding="utf-8") as f:
+            json.dump([make_section_clip(clip, sec_start)], f, indent=2)
+        section_transcript = TEMP_DIR / f"{section_stem}.transcript.json"
+        with open(section_transcript, "w", encoding="utf-8") as f:
+            json.dump(make_section_transcript(transcript, sec_start), f,
+                      ensure_ascii=False, indent=2)
+
+        run_step(f"Render clip {i} (two-pass section)", [
+            sys.executable, str(PIPELINE_DIR / "render_clips.py"),
+            "--video", str(section_path),
+            "--clips", str(section_clips),
+            "--transcript", str(section_transcript),
+            "--output-dir", str(output_dir),
+        ])
+
+        # Genuine success is proven by this call's render_summary.json —
+        # a failed ffmpeg run can still leave a 0-byte shell file behind,
+        # so existence of the output file alone is NOT proof of a render.
+        summary_path = output_dir / "render_summary.json"
+        call_summary = None
+        if summary_path.exists():
+            try:
+                with open(summary_path, encoding="utf-8") as f:
+                    call_summary = json.load(f)
+            except Exception:
+                call_summary = None
+        entry = None
+        if call_summary:
+            for e in call_summary.get("clips", []):
+                if e.get("filename", "").startswith(f"{section_stem}_clip01_"):
+                    entry = e
+                    break
+        produced = output_dir / entry["filename"] if entry else None
+        if produced is None or not produced.exists() or produced.stat().st_size == 0:
+            # Remove any empty shell a failed ffmpeg run left behind.
+            for stub in output_dir.glob(f"{section_stem}_clip01_*.mp4"):
+                try:
+                    stub.unlink()
+                except Exception:
+                    pass
+            print(f"[Two-Pass][ERROR] Render produced no file for clip {i} — skipping this clip.")
+            failures += 1
+            continue
+
+        # Fold this call's summary into the run total before the next
+        # call overwrites it, pointing its entry at the final name.
+        summary_time += call_summary.get("total_time_seconds", 0)
+        entry["filename"] = target_name
+        summary_clips.append(entry)
+
+        if produced.name != target_name:
+            os.replace(produced, target_path)
+        print(f"[Two-Pass] ✓ Clip {i} → {target_name}")
+        rendered += 1
+
+    if summary_clips:
+        with open(output_dir / "render_summary.json", "w", encoding="utf-8") as f:
+            json.dump({
+                "total_time_seconds": round(summary_time, 1),
+                "clips_count": len(summary_clips),
+                "clips": summary_clips,
+            }, f, indent=2)
+
+    if failures:
+        print(f"[Two-Pass] {failures} clip(s) failed and were skipped; {rendered} rendered.")
+    return rendered > 0 or not clips
 
 
 def main():
@@ -99,6 +384,13 @@ Examples:
     parser.add_argument("--top-n", type=int, default=7, help="Number of clips to generate")
     parser.add_argument("--no-cleanup", action="store_true", help="Keep temp files after rendering")
     parser.add_argument("--output-dir", default=str(OUTPUT_DIR), help="Output directory for clips")
+    parser.add_argument("--two-pass", action="store_true",
+                        help="URL only: download audio first, transcribe + score, then download "
+                             "only the chosen clip sections (big saving on long videos). "
+                             "Ignored for --file input.")
+    parser.add_argument("--force", action="store_true",
+                        help="Ignore all caches (downloaded source, transcript, scored clips) "
+                             "and redo every step")
     args = parser.parse_args()
 
     t_start = time.time()
@@ -115,66 +407,138 @@ Examples:
 """)
 
     # ── Step 1: Ingest ────────────────────────────────────────────────────────
-    if args.url:
+    write_state(status="running", current_step=1, step_name="Ingesting")
+    two_pass = bool(args.two_pass and args.url)
+    if args.two_pass and args.file:
+        print("[Pipeline] Note: --two-pass only applies to --url input "
+              "(a local file is already on disk) — ignoring it.")
+    video_path = None   # full source video (None in two-pass mode)
+    media_path = None   # file fed to transcription + the scoring energy track
+
+    if two_pass:
+        # Pack C15: audio first; the full video is never downloaded.
+        print("[Pipeline] Step 1/4 — Two-pass ingest: downloading audio only...")
+        video_id = fetch_video_id(args.url)
+        audio_path = TEMP_DIR / f"{video_id}.mp3"
+        if audio_path.exists() and not args.force:
+            print(f"[Cache] Reusing downloaded audio: {audio_path}")
+        else:
+            audio_path = download_audio(args.url, TEMP_DIR, video_id)
+            if not audio_path:
+                write_state(status="failed", step_name="Download failed")
+                print("[Pipeline][FATAL] Audio download failed. Exiting.")
+                sys.exit(1)
+        media_path = audio_path
+        stem = video_id
+        write_state(video_id=stem, video_title=f"{video_id} (two-pass audio)")
+    elif args.url:
         print("[Pipeline] Step 1/4 — Downloading video...")
-        video_path = download_video(args.url, TEMP_DIR)
-        if not video_path:
-            print("[Pipeline][FATAL] Download failed. Exiting.")
-            sys.exit(1)
+        # Pack C16: reuse a previous download of the same video if present.
+        video_id = fetch_video_id(args.url) if not args.force else None
+        cached_video = None
+        if video_id and video_id != "video":
+            matches = sorted(TEMP_DIR.glob(f"{video_id}*.mp4"))
+            if matches:
+                cached_video = matches[0]
+        if cached_video is not None:
+            print(f"[Cache] Reusing downloaded video: {cached_video}")
+            video_path = cached_video
+        else:
+            video_path = download_video(args.url, TEMP_DIR, video_id=video_id)
+            if not video_path:
+                write_state(status="failed", step_name="Download failed")
+                print("[Pipeline][FATAL] Download failed. Exiting.")
+                sys.exit(1)
+        media_path = video_path
+        stem = video_path.stem
+        write_state(video_id=stem, video_title=video_path.name)
     else:
         video_path = Path(args.file)
         if not video_path.exists():
+            write_state(status="failed", step_name="Input file not found")
             print(f"[Pipeline][FATAL] File not found: {video_path}")
             sys.exit(1)
         print(f"[Pipeline] Step 1/4 — Using local file: {video_path}")
+        media_path = video_path
+        stem = video_path.stem
+        write_state(video_id=stem, video_title=video_path.name)
 
-    stem = video_path.stem
     transcript_json = TEMP_DIR / f"{stem}_transcript.json"
     clips_json = TEMP_DIR / f"{stem}_clips.json"
 
     # ── Step 2: Transcribe ────────────────────────────────────────────────────
-    lang_args = ["--lang", args.lang] if args.lang else []
-    ok = run_step("Transcribe (faster-whisper)", [
-        sys.executable, str(PIPELINE_DIR / "transcribe.py"),
-        "--input", str(video_path),
-        "--output", str(transcript_json),
-        "--model", args.model,
-        *lang_args,
-    ])
-    if not ok:
-        sys.exit(1)
+    write_state(status="running", current_step=2, step_name="Transcribing (faster-whisper)")
+    if transcript_json.exists() and not args.force:
+        print(f"[Cache] Reusing transcript: {transcript_json}")
+    else:
+        lang_args = ["--lang", args.lang] if args.lang else []
+        ok = run_step("Transcribe (faster-whisper)", [
+            sys.executable, str(PIPELINE_DIR / "transcribe.py"),
+            "--input", str(media_path),
+            "--output", str(transcript_json),
+            "--model", args.model,
+            *lang_args,
+        ])
+        if not ok:
+            write_state(status="failed", step_name="Transcription failed")
+            sys.exit(1)
 
     # ── Step 3: Score Clips ───────────────────────────────────────────────────
-    ok = run_step("Score viral clip candidates", [
-        sys.executable, str(PIPELINE_DIR / "score_clips.py"),
-        "--transcript", str(transcript_json),
-        "--output", str(clips_json),
-        "--min-duration", str(args.min_duration),
-        "--max-duration", str(args.max_duration),
-        "--top-n", str(args.top_n),
-    ])
-    if not ok:
-        sys.exit(1)
+    write_state(status="running", current_step=3, step_name="Scoring clip candidates")
+    if not args.force and _score_cache_hit(clips_json, stem, args):
+        print(f"[Cache] Reusing scored clips: {clips_json}")
+    else:
+        ok = run_step("Score viral clip candidates", [
+            sys.executable, str(PIPELINE_DIR / "score_clips.py"),
+            "--transcript", str(transcript_json),
+            "--output", str(clips_json),
+            "--min-duration", str(args.min_duration),
+            "--max-duration", str(args.max_duration),
+            "--top-n", str(args.top_n),
+            # Pack B: lets the scorer add its audio-energy component; if the
+            # audio can't be decoded it falls back to text-only scoring.
+            # Pack C15: in two-pass mode this is the audio file — PyAV
+            # decodes its audio stream exactly the same way.
+            "--video", str(media_path),
+        ])
+        if not ok:
+            write_state(status="failed", step_name="Scoring failed")
+            sys.exit(1)
+        _write_score_params(stem, args)
 
     # Print clip summary
     with open(clips_json, encoding="utf-8") as f:
         clips = json.load(f)
+    write_state(clips=clips)
     print(f"\n[Pipeline] 🎯 Top {len(clips)} clip candidates:")
     for i, c in enumerate(clips, 1):
         print(f"  {i}. {c['start']:.0f}s–{c['end']:.0f}s | score={c['score']:.3f} | \"{c.get('hook_text','')[:55]}\"")
 
     # ── Step 4: Render ────────────────────────────────────────────────────────
-    ok = run_step("Render 9:16 Shorts (FFmpeg + MediaPipe)", [
-        sys.executable, str(PIPELINE_DIR / "render_clips.py"),
-        "--video", str(video_path),
-        "--clips", str(clips_json),
-        "--transcript", str(transcript_json),
-        "--output-dir", str(output_dir),
-    ])
-    if not ok:
-        sys.exit(1)
+    write_state(status="running", current_step=4, step_name="Rendering 9:16 Shorts")
+    if two_pass:
+        # Pack C15: download + render one section per clip. Individual
+        # failures skip that clip; only "nothing rendered at all" is fatal.
+        ok = render_two_pass(args.url, stem, clips, transcript_json,
+                             output_dir, force=args.force)
+        if not ok:
+            write_state(status="failed", step_name="Rendering failed")
+            print("[Pipeline][FATAL] Two-pass rendering produced no clips. Exiting.")
+            sys.exit(1)
+    else:
+        ok = run_step("Render 9:16 Shorts (FFmpeg + MediaPipe)", [
+            sys.executable, str(PIPELINE_DIR / "render_clips.py"),
+            "--video", str(video_path),
+            "--clips", str(clips_json),
+            "--transcript", str(transcript_json),
+            "--output-dir", str(output_dir),
+        ])
+        if not ok:
+            write_state(status="failed", step_name="Rendering failed")
+            sys.exit(1)
 
     # ── Step 5: Cleanup ───────────────────────────────────────────────────────
+    write_state(status="running", current_step=5, step_name="Cleaning up")
     if not args.no_cleanup:
         run_step("Cleanup temp files", [
             sys.executable, str(PIPELINE_DIR / "cleanup.py"),
@@ -183,13 +547,15 @@ Examples:
     else:
         print("[Pipeline] Skipping cleanup (--no-cleanup)")
 
+    write_state(status="complete", current_step=5, step_name="Complete")
+
     elapsed = time.time() - t_start
     clips_out = list(output_dir.glob(f"{stem}_clip*.mp4"))
     print(f"""
 ╔══════════════════════════════════════════════════════╗
 ║                  ✅ PIPELINE COMPLETE                 ║
 ╠══════════════════════════════════════════════════════╣
-║  Source  : {str(video_path.name)[:48]}
+║  Source  : {str(media_path.name)[:48]}
 ║  Clips   : {len(clips_out)} MP4(s) in {output_dir}
 ║  Time    : {elapsed:.0f}s elapsed
 ╚══════════════════════════════════════════════════════╝

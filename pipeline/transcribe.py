@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-transcribe.py — High-Speed faster-whisper word-level transcription with live progress & checkpointing.
+transcribe.py — High-Speed faster-whisper word-level transcription with live progress.
 Outputs: <video>_transcript.json (word timestamps) + <video>_transcript.srt
 """
 import argparse, json, os, subprocess, sys, time
@@ -47,14 +47,16 @@ def transcribe(input_path: str, output_path: str, model_size: str = "base", lang
         extract_audio(input_path, temp_wav)
     audio_source = temp_wav if temp_wav.exists() else input_path
 
-    # Detect compute device
+    # Detect compute device via ctranslate2 (faster-whisper's backend).
+    # NOTE: do NOT probe with torch — it is not a project dependency, so a
+    # torch-based check silently falls back to CPU on a fresh install.
     try:
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        compute_type = "float16" if device == "cuda" else "int8"
-    except ImportError:
+        import ctranslate2
+        device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+    except Exception:
         device = "cpu"
-        compute_type = "int8"
+    compute_type = "float16" if device == "cuda" else "int8"
+    print(f"[Transcribe] Compute device: {device.upper()} ({compute_type})")
 
     print(f"[Transcribe] Loading faster-whisper '{model_size}' on {device.upper()} ({compute_type})...")
     model = WhisperModel(model_size, device=device, compute_type=compute_type)

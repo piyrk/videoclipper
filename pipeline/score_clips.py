@@ -2,8 +2,16 @@
 """
 score_clips.py — Viral hook scoring engine.
 Finds the best 30–90s clip windows from a word-level transcript JSON.
+
+Pack B changes:
+- Windows end at sentence boundaries (first sentence end at/after the minimum
+  duration, capped at the maximum) instead of always stretching to max_dur,
+  and selected clips have both edges snapped to sentence boundaries.
+- Optional audio-energy scoring: pass --video and a per-second loudness track
+  (PyAV) joins the composite score. Without it, scoring is text-only and the
+  remaining weights are renormalised — behaviour otherwise unchanged.
 """
-import argparse, json, re
+import argparse, json, math, re
 from pathlib import Path
 
 # Viral trigger words (English + Hindi/Hinglish)
@@ -28,8 +36,120 @@ QUESTION_PATTERN = re.compile(r'\?')
 HOOK_OPENERS = {"what", "why", "how", "when", "did", "do", "does", "is", "are", "was", "were", "can", "could", "would"}
 
 
-def score_window(words: list, start_i: int, end_i: int) -> dict:
-    """Score a window of words for virality."""
+# Composite score weights (Pack B):
+#   energy words .25, question hook .15, emotion words .15, pacing .10,
+#   leading silence .10, audio energy .25        (sums to 1.00 with audio)
+# Text signals still dominate (0.75 combined). When no audio-energy track is
+# available the audio component is neutral: the five text weights are
+# renormalised to sum to 1, keeping scores on the same 0–1 scale.
+W_ENERGY, W_QUESTION, W_EMOTION, W_PACING, W_SILENCE, W_AUDIO = 0.25, 0.15, 0.15, 0.10, 0.10, 0.25
+
+SENTENCE_END_CHARS = ".!?"
+PAUSE_GAP_SECONDS = 0.5
+
+
+def _is_sentence_end(words: list, k: int) -> bool:
+    """True if words[k] ends a sentence: terminal punctuation (. ! ?) or a
+    pause of >= 0.5s before the next word. The final word always qualifies."""
+    token = words[k]["word"].strip()
+    if token and token[-1] in SENTENCE_END_CHARS:
+        return True
+    if k + 1 < len(words):
+        return (words[k + 1]["start"] - words[k]["end"]) >= PAUSE_GAP_SECONDS
+    return True
+
+
+def compute_energy_track(video_path, sample_rate: int = 8000):
+    """Per-second loudness track for a media file, via PyAV.
+
+    Decodes the audio stream, downmixes to mono at `sample_rate`, computes
+    RMS per second and normalises so the loudest second is 1.0.
+    Returns a list of floats (index = second), or None if PyAV/numpy are
+    unavailable or the file has no readable audio — callers then score
+    text-only, exactly as before.
+    """
+    try:
+        import av
+        import numpy as np
+    except Exception:
+        return None
+
+    try:
+        container = av.open(str(video_path))
+        if not container.streams.audio:
+            container.close()
+            return None
+        stream = container.streams.audio[0]
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+
+        buckets = {}  # second -> [sum_of_squares, sample_count]
+        pos = 0       # samples consumed so far
+
+        def feed(samples):
+            nonlocal pos
+            idx, n = 0, len(samples)
+            while idx < n:
+                sec = (pos + idx) // sample_rate
+                take = min(n - idx, sample_rate - ((pos + idx) % sample_rate))
+                seg = samples[idx:idx + take]
+                entry = buckets.setdefault(sec, [0.0, 0])
+                entry[0] += float(np.dot(seg, seg))
+                entry[1] += take
+                idx += take
+            pos += n
+
+        def drain(frame):
+            for rframe in resampler.resample(frame):
+                feed(rframe.to_ndarray().reshape(-1).astype(np.float64) / 32768.0)
+
+        for frame in container.decode(stream):
+            drain(frame)
+        try:
+            drain(None)  # flush the resampler
+        except Exception:
+            pass
+        container.close()
+
+        if not buckets:
+            return None
+        track = [0.0] * (max(buckets) + 1)
+        for sec, (sum_sq, count) in buckets.items():
+            if count:
+                track[sec] = math.sqrt(sum_sq / count)
+        peak = max(track)
+        if peak <= 0:
+            return [0.0] * len(track)
+        return [round(v / peak, 4) for v in track]
+    except Exception:
+        return None
+
+
+def _window_audio_score(energy: list, start_t: float, end_t: float) -> float:
+    """Audio-energy component for a window: 60% mean loudness across the
+    window + 40% loudest second inside the first 3 seconds (the hook zone)."""
+    if not energy:
+        return 0.0
+    s = max(0, int(start_t))
+    e = min(len(energy), int(end_t) + 1)
+    if e <= s:
+        e = min(len(energy), s + 1)
+    window_energy = energy[s:e]
+    if not window_energy:
+        return 0.0
+    mean_energy = sum(window_energy) / len(window_energy)
+    hook_zone = energy[s:s + 3]
+    hook_peak = max(hook_zone) if hook_zone else 0.0
+    return max(0.0, min(1.0, 0.6 * mean_energy + 0.4 * hook_peak))
+
+
+def score_window(words: list, start_i: int, end_i: int, energy: list = None) -> dict:
+    """Score a window of words for virality.
+
+    `energy` is an optional per-second loudness track from
+    compute_energy_track(); when given, an audio-energy component joins
+    the composite (see weights above). When None, text-only scoring with
+    renormalised weights — the pre-Pack-B behaviour.
+    """
     window = words[start_i:end_i]
     if not window:
         return {"score": 0}
@@ -65,14 +185,30 @@ def score_window(words: list, start_i: int, end_i: int) -> dict:
         if 0.8 <= gap <= 4.0:
             silence_score = min(gap / 4.0, 1.0)
 
-    # Weighted composite
-    total = (
-        energy_score   * 0.30 +
-        question_score * 0.20 +
-        emotion_score  * 0.20 +
-        pacing_score   * 0.15 +
-        silence_score  * 0.15
-    )
+    # Audio-energy component (None = no track available = neutral)
+    audio_score = None
+    if energy is not None:
+        audio_score = _window_audio_score(energy, window[0]["start"], window[-1]["end"])
+
+    # Weighted composite (weights documented at the top of this section)
+    if audio_score is not None:
+        total = (
+            energy_score   * W_ENERGY +
+            question_score * W_QUESTION +
+            emotion_score  * W_EMOTION +
+            pacing_score   * W_PACING +
+            silence_score  * W_SILENCE +
+            audio_score    * W_AUDIO
+        )
+    else:
+        scale = 1.0 / (1.0 - W_AUDIO)
+        total = (
+            energy_score   * W_ENERGY +
+            question_score * W_QUESTION +
+            emotion_score  * W_EMOTION +
+            pacing_score   * W_PACING +
+            silence_score  * W_SILENCE
+        ) * scale
 
     # Extract hook text (first sentence or first 12 words)
     hook_words = []
@@ -89,33 +225,90 @@ def score_window(words: list, start_i: int, end_i: int) -> dict:
         "duration": round(duration, 2),
         "wpm": round(wpm, 1),
         "energy_hits": energy_hits,
+        "audio_score": round(audio_score, 4) if audio_score is not None else None,
         "hook_text": hook_text,
     }
 
 
-def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90, top_n: int = 7) -> list:
+def _snap_edges(words: list, start_i: int, end_i: int,
+                min_dur: float, max_dur: float, energy: list = None) -> dict:
+    """Snap a selected clip's edges to sentence boundaries (Pack B9).
+
+    Start backs up to the first word of the sentence it currently starts in;
+    end moves forward to the last word of the sentence it currently cuts.
+    Each edge is kept only if the resulting duration stays within
+    [min_dur, max_dur + 15s grace]; otherwise that edge keeps its original
+    position. The clip dict is re-scored over the snapped range so every
+    field (score, times, hook_text) matches the final boundaries.
+    """
+    grace_max = max_dur + 15.0
+
+    # Snap start back: find the last sentence end before start_i.
+    new_start = start_i
+    for k in range(start_i - 1, -1, -1):
+        if _is_sentence_end(words, k):
+            new_start = k + 1
+            break
+    else:
+        new_start = 0
+    if new_start != start_i:
+        dur = words[end_i - 1]["end"] - words[new_start]["start"]
+        if not (min_dur <= dur <= grace_max):
+            new_start = start_i  # snapping breaks the bounds — keep original
+
+    # Snap end forward: find the first sentence end at/after end_i - 1.
+    new_end = end_i
+    for k in range(end_i - 1, len(words)):
+        if _is_sentence_end(words, k):
+            new_end = k + 1
+            break
+    if new_end != end_i:
+        dur = words[new_end - 1]["end"] - words[new_start]["start"]
+        if not (min_dur <= dur <= grace_max):
+            new_end = end_i  # snapping breaks the bounds — keep original
+
+    clip = score_window(words, new_start, new_end, energy)
+    clip["word_start_idx"] = new_start
+    clip["word_end_idx"] = new_end
+    return clip
+
+
+def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
+                    top_n: int = 7, energy: list = None) -> list:
     words = transcript["words"]
     if not words:
         return []
 
-    total_dur = transcript.get("duration", words[-1]["end"])
     best_clips = []
 
-    # Slide a window, anchored at silence gaps for natural cuts
+    # Slide a window across the transcript. Each window ends at the first
+    # sentence boundary at/after min_dur (capped at max_dur), so clip lengths
+    # vary with the speech instead of always stretching to ~max_dur. If no
+    # sentence end falls inside [min_dur, max_dur], fall back to the widest
+    # window within max_dur (the pre-Pack-B behaviour for that window).
     i = 0
     while i < len(words):
-        # Find a window of min_dur to max_dur
         start_time = words[i]["start"]
-        # Extend window until max_dur
+
+        end_idx = None
         j = i
-        while j < len(words) and (words[j]["end"] - start_time) < max_dur:
+        while j < len(words) and (words[j]["end"] - start_time) <= max_dur:
+            if (words[j]["end"] - start_time) >= min_dur and _is_sentence_end(words, j):
+                end_idx = j + 1
+                break
             j += 1
 
-        dur = words[min(j, len(words)-1)]["end"] - start_time
-        if dur >= min_dur:
-            clip = score_window(words, i, j)
+        if end_idx is None:
+            j = i
+            while j < len(words) and (words[j]["end"] - start_time) < max_dur:
+                j += 1
+            if j > i and (words[min(j, len(words) - 1)]["end"] - start_time) >= min_dur:
+                end_idx = j
+
+        if end_idx is not None:
+            clip = score_window(words, i, end_idx, energy)
             clip["word_start_idx"] = i
-            clip["word_end_idx"] = j
+            clip["word_end_idx"] = end_idx
             best_clips.append(clip)
 
         # Advance by ~15s worth of words (slide window)
@@ -146,6 +339,12 @@ def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90, 
         if len(selected) >= top_n:
             break
 
+    # Snap the surviving clips to sentence boundaries (re-scores in place)
+    selected = [
+        _snap_edges(words, c["word_start_idx"], c["word_end_idx"], min_dur, max_dur, energy)
+        for c in selected
+    ]
+
     # Clean up internal fields
     for c in selected:
         c.pop("word_start_idx", None)
@@ -161,12 +360,23 @@ if __name__ == "__main__":
     parser.add_argument("--min-duration", type=float, default=30)
     parser.add_argument("--max-duration", type=float, default=90)
     parser.add_argument("--top-n", type=int, default=7)
+    parser.add_argument("--video", default=None,
+                        help="Optional source video: enables audio-energy scoring (PyAV). "
+                             "If unreadable, scoring falls back to text-only.")
     args = parser.parse_args()
 
     with open(args.transcript, encoding="utf-8") as f:
         transcript = json.load(f)
 
-    clips = find_best_clips(transcript, args.min_duration, args.max_duration, args.top_n)
+    energy = None
+    if args.video:
+        energy = compute_energy_track(args.video)
+        if energy is None:
+            print(f"[Score][WARN] No audio-energy track from {args.video} — scoring text-only")
+        else:
+            print(f"[Score] Audio-energy track ready: {len(energy)}s from {args.video}")
+
+    clips = find_best_clips(transcript, args.min_duration, args.max_duration, args.top_n, energy=energy)
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as f:

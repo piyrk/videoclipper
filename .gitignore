@@ -3,6 +3,7 @@ client_secrets.json
 youtube_token.json
 instagram_session.json
 instagram_config.json
+instagram_graph.json
 cookies.txt
 .env
 *.token
