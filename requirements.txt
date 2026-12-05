@@ -1,0 +1,9 @@
+yt-dlp
+faster-whisper
+av==13.1.0
+opencv-python
+mediapipe
+google-api-python-client
+google-auth-oauthlib
+instagrapi
+requests

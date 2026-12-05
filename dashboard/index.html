@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Universal Clipper — Live Pipeline Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @keyframes pulse-subtle {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.5; }
+    }
+    .animate-pulse-subtle { animation: pulse-subtle 2s infinite ease-in-out; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: #374151; border-radius: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+  </style>
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen font-sans antialiased selection:bg-purple-500 selection:text-white">
+
+  <!-- TOP NAV -->
+  <header class="border-b border-gray-800 bg-gray-900/60 backdrop-blur sticky top-0 z-50">
+    <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-purple-600 to-pink-500 flex items-center justify-center font-bold text-lg shadow-lg shadow-purple-500/20">
+          ✂️
+        </div>
+        <div>
+          <h1 class="font-bold text-base tracking-tight flex items-center gap-2">
+            Universal Clipper
+            <span class="text-xs px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-400 border border-purple-500/20 font-mono font-medium">LIVE PIPELINE</span>
+          </h1>
+          <p class="text-xs text-gray-400">Autonomous Long-Form to Viral Shorts Engine</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-3">
+        <div id="live-indicator" class="flex items-center gap-2 text-xs font-mono px-3 py-1.5 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span>SYSTEM ACTIVE</span>
+        </div>
+        <button onclick="fetchState()" class="text-xs bg-gray-800 hover:bg-gray-700 text-gray-300 px-3 py-1.5 rounded-lg border border-gray-700 transition">
+          ↻ Refresh
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 py-6 space-y-6">
+
+    <!-- PIPELINE STATUS TRACKER -->
+    <section class="bg-gray-900/50 border border-gray-800 rounded-2xl p-5 shadow-xl">
+      <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-gray-800">
+        <div>
+          <div class="text-xs font-mono uppercase tracking-wider text-purple-400 font-semibold mb-1">Active Job</div>
+          <h2 id="video-title" class="text-lg font-bold text-white truncate max-w-2xl">
+            Loading pipeline state...
+          </h2>
+          <div class="flex items-center gap-4 text-xs text-gray-400 mt-1 font-mono">
+            <span id="video-duration">⏱ --:--</span>
+            <span id="video-id">ID: --</span>
+            <span id="current-step-badge" class="px-2 py-0.5 rounded bg-blue-500/20 text-blue-300 border border-blue-500/30">Step 2: Transcribing</span>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-gray-400 font-mono">Auto-Upload:</span>
+          <span class="text-xs px-2.5 py-1 rounded-full bg-purple-500/10 text-purple-300 border border-purple-500/20 font-semibold">
+            YouTube Shorts
+          </span>
+        </div>
+      </div>
+
+      <!-- PROGRESS STEPS -->
+      <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-5" id="steps-container">
+        <!-- Step 1 -->
+        <div class="step-card bg-gray-800/40 border border-emerald-500/40 rounded-xl p-3.5" data-step="1">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-mono text-gray-400">01. INGEST</span>
+            <span class="text-xs text-emerald-400 font-bold">✓ DONE</span>
+          </div>
+          <div class="text-sm font-semibold text-white">Download</div>
+          <div class="text-[11px] text-gray-400 mt-1">720p60 MP4 / yt-dlp</div>
+        </div>
+        <!-- Step 2 -->
+        <div class="step-card bg-gray-800/40 border border-blue-500 rounded-xl p-3.5 ring-1 ring-blue-500/30" data-step="2">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-mono text-blue-400">02. TRANSCRIBE</span>
+            <span class="text-xs text-blue-400 font-bold animate-pulse">RUNNING</span>
+          </div>
+          <div class="text-sm font-semibold text-white">faster-whisper</div>
+          <div class="text-[11px] text-gray-400 mt-1">CUDA Float16 / Word Timestamps</div>
+        </div>
+        <!-- Step 3 -->
+        <div class="step-card bg-gray-800/40 border border-gray-800 rounded-xl p-3.5 opacity-60" data-step="3">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-mono text-gray-500">03. VIRAL SCORE</span>
+            <span class="text-xs text-gray-500">PENDING</span>
+          </div>
+          <div class="text-sm font-semibold text-white">Hook Scoring</div>
+          <div class="text-[11px] text-gray-400 mt-1">Energy, Pacing, WPM, Breaks</div>
+        </div>
+        <!-- Step 4 -->
+        <div class="step-card bg-gray-800/40 border border-gray-800 rounded-xl p-3.5 opacity-60" data-step="4">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-mono text-gray-500">04. RENDER</span>
+            <span class="text-xs text-gray-500">PENDING</span>
+          </div>
+          <div class="text-sm font-semibold text-white">9:16 Shorts</div>
+          <div class="text-[11px] text-gray-400 mt-1">FFmpeg + MediaPipe + Karaoke ASS</div>
+        </div>
+        <!-- Step 5 -->
+        <div class="step-card bg-gray-800/40 border border-gray-800 rounded-xl p-3.5 opacity-60" data-step="5">
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="text-xs font-mono text-gray-500">05. UPLOAD</span>
+            <span class="text-xs text-gray-500">QUEUED</span>
+          </div>
+          <div class="text-sm font-semibold text-white">Auto-Publish</div>
+          <div class="text-[11px] text-gray-400 mt-1">YouTube Data API v3</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TWO COLUMN MAIN SECTION -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+      <!-- LEFT: CANDIDATE CLIPS / SCORES (2 cols) -->
+      <div class="lg:col-span-2 space-y-6">
+
+        <!-- CANDIDATES TABLE -->
+        <div class="bg-gray-900/50 border border-gray-800 rounded-2xl p-5 shadow-xl">
+          <div class="flex items-center justify-between mb-4">
+            <div>
+              <h3 class="font-bold text-base text-white flex items-center gap-2">
+                🎯 Top Scored Viral Clips
+                <span id="clip-count-pill" class="text-xs font-mono bg-purple-500/20 text-purple-300 px-2 py-0.5 rounded-full">0 Clips</span>
+              </h3>
+              <p class="text-xs text-gray-400">Ranked by algorithmic retention & hook potential</p>
+            </div>
+            <div class="text-xs text-gray-400 font-mono">
+              Auto-Target: 30s – 90s
+            </div>
+          </div>
+
+          <div id="clips-list" class="space-y-3">
+            <div class="text-center py-12 text-gray-500 text-sm">
+              <span class="inline-block animate-spin mr-2">⚙️</span>
+              Transcription in progress... clips will appear once scoring finishes.
+            </div>
+          </div>
+        </div>
+
+        <!-- RENDERED OUTPUT GALLERY -->
+        <div class="bg-gray-900/50 border border-gray-800 rounded-2xl p-5 shadow-xl">
+          <div class="flex items-center justify-between mb-4">
+            <div>
+              <h3 class="font-bold text-base text-white flex items-center gap-2">
+                🎬 Finished Shorts (Ready to Upload)
+              </h3>
+              <p class="text-xs text-gray-400">Exported to <code class="text-purple-400">./final_clips/</code> in 1080x1920 MP4</p>
+            </div>
+            <span id="rendered-count-badge" class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono font-semibold">
+              7 Rendered
+            </span>
+          </div>
+
+          <div id="rendered-gallery" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <!-- Dynamic rendered clip cards -->
+          </div>
+        </div>
+
+      </div>
+
+      <!-- RIGHT: LIVE MONITOR / ACTIONS (1 col) -->
+      <div class="space-y-6">
+
+        <!-- AUTO-UPLOAD CONTROL PANEL -->
+        <div class="bg-gray-900/50 border border-gray-800 rounded-2xl p-5 shadow-xl space-y-4">
+          <h3 class="font-bold text-base text-white flex items-center gap-2">
+            🚀 Auto-Upload Pipeline
+          </h3>
+          <p class="text-xs text-gray-400">
+            Automatically sends rendered 9:16 Shorts to your YouTube channel as soon as they finish.
+          </p>
+
+          <div class="space-y-3 pt-2">
+            <div>
+              <label class="text-xs font-mono text-gray-400 block mb-1">Target Platforms</label>
+              <div class="grid grid-cols-2 gap-2">
+                <button class="bg-red-500/20 border border-red-500/40 text-red-300 text-xs font-semibold py-2 rounded-lg flex items-center justify-center gap-1.5 shadow-sm">
+                  <span>▶</span> YouTube Shorts
+                </button>
+                <button class="bg-gradient-to-r from-pink-500/20 via-purple-500/20 to-orange-500/20 border border-pink-500/40 text-pink-300 text-xs font-semibold py-2 rounded-lg flex items-center justify-center gap-1.5 shadow-sm">
+                  <span>📸</span> Instagram Reels
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label class="text-xs font-mono text-gray-400 block mb-1">Privacy & Reel Sharing</label>
+              <select id="privacy-select" class="w-full bg-gray-800 border border-gray-700 text-xs rounded-lg px-3 py-2 text-gray-200 focus:outline-none focus:border-purple-500">
+                <option value="private" selected>🔒 Private / Draft</option>
+                <option value="public">🌍 Public (Share to Main Feed & Reels)</option>
+              </select>
+            </div>
+
+            <div class="p-3 rounded-xl bg-purple-500/5 border border-purple-500/20 text-xs text-purple-300 space-y-1">
+              <div class="font-semibold flex items-center gap-1.5">
+                <span>⚡</span> Dual Multi-Platform Publishing
+              </div>
+              <p class="text-[11px] text-gray-400">
+                Uses <code class="text-red-400 font-mono">uploader.py</code> (YouTube Data API v3) + <code class="text-pink-400 font-mono">instagram_uploader.py</code> (Instagrapi mobile client).
+              </p>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2">
+              <button onclick="triggerUploadAll('youtube')" class="bg-red-600 hover:bg-red-500 text-white font-semibold text-xs py-2.5 rounded-xl shadow-lg shadow-red-600/20 transition">
+                Upload All to YouTube
+              </button>
+              <button onclick="triggerUploadAll('instagram')" class="bg-gradient-to-r from-pink-600 to-purple-600 hover:from-pink-500 hover:to-purple-500 text-white font-semibold text-xs py-2.5 rounded-xl shadow-lg shadow-pink-600/20 transition">
+                Upload All to Instagram
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- SYSTEM METRICS -->
+        <div class="bg-gray-900/50 border border-gray-800 rounded-2xl p-5 shadow-xl space-y-3">
+          <h3 class="font-bold text-xs font-mono uppercase tracking-wider text-gray-400">Engine Stats</h3>
+          <div class="space-y-2 text-xs">
+            <div class="flex items-center justify-between p-2 rounded-lg bg-gray-800/40">
+              <span class="text-gray-400">Whisper Backend</span>
+              <span class="font-mono text-emerald-400">CUDA (GPU Float16)</span>
+            </div>
+            <div class="flex items-center justify-between p-2 rounded-lg bg-gray-800/40">
+              <span class="text-gray-400">FFmpeg Output</span>
+              <span class="font-mono text-white">1080x1920 @ 60fps</span>
+            </div>
+            <div class="flex items-center justify-between p-2 rounded-lg bg-gray-800/40">
+              <span class="text-gray-400">Caption Style</span>
+              <span class="font-mono text-yellow-300">Karaoke (.ass) Yellow Highlight</span>
+            </div>
+            <div class="flex items-center justify-between p-2 rounded-lg bg-gray-800/40">
+              <span class="text-gray-400">Framing Fallback</span>
+              <span class="font-mono text-purple-300">Gaussian BoxBlur Fill</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- RECENT ACTIVITY LOG -->
+        <div class="bg-gray-900/50 border border-gray-800 rounded-2xl p-5 shadow-xl space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="font-bold text-xs font-mono uppercase tracking-wider text-gray-400">Live Terminal Log</h3>
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+          </div>
+          <div id="log-terminal" class="bg-black/60 rounded-xl p-3 font-mono text-[11px] text-gray-400 h-44 overflow-y-auto space-y-1 border border-gray-800/60">
+            <div class="text-emerald-400">[01:38:23] Ingest complete: 720p60 MP4 (2.18 GB)</div>
+            <div class="text-blue-400">[01:52:50] CUDA transcription active: isL0EoUff1A.mp4</div>
+            <div class="text-purple-400">[01:55:49] Auto-uploader initialized (pipeline/uploader.py)</div>
+            <div class="text-yellow-400">[01:56:00] Dashboard live on http://localhost:5500</div>
+          </div>
+        </div>
+
+      </div>
+
+    </div>
+
+  </main>
+
+  <script>
+    async function fetchState() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const data = await res.json();
+        updateUI(data);
+      } catch (err) {
+        // Fallback to static mock if server not running
+      }
+    }
+
+    function updateUI(data) {
+      if (data.video_title) {
+        document.getElementById('video-title').textContent = data.video_title;
+      }
+      if (data.duration_formatted) {
+        document.getElementById('video-duration').textContent = '⏱ ' + data.duration_formatted;
+      }
+      if (data.video_id) {
+        document.getElementById('video-id').textContent = 'ID: ' + data.video_id;
+      }
+      if (data.clips && data.clips.length > 0) {
+        renderClips(data.clips);
+      }
+      if (data.rendered && data.rendered.length > 0) {
+        renderGallery(data.rendered);
+      }
+    }
+
+    function renderClips(clips) {
+      const container = document.getElementById('clips-list');
+      document.getElementById('clip-count-pill').textContent = clips.length + ' Clips';
+      container.innerHTML = clips.map((c, i) => `
+        <div class="p-4 rounded-xl bg-gray-800/30 border border-gray-800 hover:border-purple-500/30 transition flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div class="space-y-1">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-mono font-bold text-purple-400">CLIP #${i+1}</span>
+              <span class="text-xs font-mono px-2 py-0.5 rounded bg-purple-500/10 text-purple-300 font-semibold border border-purple-500/20">
+                Score: ${(c.score * 100).toFixed(1)}
+              </span>
+              <span class="text-xs text-gray-400 font-mono">${c.start_fmt || c.start + 's'} ➔ ${c.end_fmt || c.end + 's'} (${c.duration}s)</span>
+            </div>
+            <div class="text-sm font-semibold text-white">"${c.hook_text || c.title}"</div>
+            <div class="text-xs text-purple-300 font-mono">${c.suggested_title || ''}</div>
+          </div>
+          <div class="flex items-center gap-2">
+            <button class="text-xs bg-purple-600 hover:bg-purple-500 text-white px-3 py-1.5 rounded-lg transition font-medium">
+              Render Short
+            </button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderGallery(rendered) {
+      const container = document.getElementById('rendered-gallery');
+      document.getElementById('rendered-count-badge').textContent = rendered.length + ' Rendered';
+      if (!rendered || rendered.length === 0) {
+        container.innerHTML = '<div class="col-span-2 text-center py-8 text-gray-500 text-xs">No rendered clips yet.</div>';
+        return;
+      }
+      container.innerHTML = rendered.map((r, i) => `
+        <div class="bg-gray-800/40 border border-gray-800 hover:border-gray-700 rounded-xl p-3.5 space-y-3" id="card-${i}">
+          <div class="aspect-[9/16] bg-black rounded-lg overflow-hidden relative flex items-center justify-center border border-gray-800 shadow-inner">
+            <video src="/clips/${r.filename}" controls class="w-full h-full object-cover"></video>
+          </div>
+          <div>
+            <div class="text-xs font-bold text-white truncate" title="${r.filename}">${r.filename}</div>
+            <div class="flex items-center justify-between text-[11px] text-gray-400 font-mono mt-1">
+              <span>${r.size_mb} MB</span>
+              <span>1080x1920</span>
+              <span class="text-emerald-400 font-semibold">✓ 9:16 Ready</span>
+            </div>
+          </div>
+
+          <!-- DIRECT CLICK-TO-UPLOAD BUTTONS -->
+          <div class="space-y-1.5 pt-1">
+            <div class="grid grid-cols-2 gap-1.5">
+              <button onclick="directUpload('${r.filename}', 'youtube', ${i})" class="bg-red-600/90 hover:bg-red-500 text-white text-[11px] font-semibold py-1.5 px-2 rounded-lg flex items-center justify-center gap-1 transition shadow-sm">
+                <span>▶</span> YouTube
+              </button>
+              <button onclick="directUpload('${r.filename}', 'instagram', ${i})" class="bg-gradient-to-r from-pink-600 to-purple-600 hover:from-pink-500 hover:to-purple-500 text-white text-[11px] font-semibold py-1.5 px-2 rounded-lg flex items-center justify-center gap-1 transition shadow-sm">
+                <span>📸</span> Instagram
+              </button>
+            </div>
+            <button onclick="directUpload('${r.filename}', 'both', ${i})" class="w-full bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-bold py-1.5 rounded-lg flex items-center justify-center gap-1.5 transition shadow-sm">
+              <span>🚀</span> Publish to Both Platforms
+            </button>
+          </div>
+
+          <div id="status-${i}" class="text-[10px] font-mono text-center text-gray-400 hidden"></div>
+        </div>
+      `).join('');
+    }
+
+    async function directUpload(filename, platform, index) {
+      const statusDiv = document.getElementById('status-' + index);
+      if (statusDiv) {
+        statusDiv.classList.remove('hidden');
+        statusDiv.innerHTML = '<span class="text-yellow-400 animate-pulse">⏳ Dispatched to ' + platform.toUpperCase() + ' uploader...</span>';
+      }
+
+      try {
+        const res = await fetch('/api/upload-direct', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: filename,
+            platform: platform,
+            title: filename.replace('.mp4', '') + ' #Shorts #Reels',
+            privacy: 'public'
+          })
+        });
+        const data = await res.json();
+        if (statusDiv) {
+          statusDiv.innerHTML = '<span class="text-emerald-400 font-semibold">✓ ' + platform.toUpperCase() + ' Upload Started!</span>';
+        }
+      } catch (err) {
+        if (statusDiv) {
+          statusDiv.innerHTML = '<span class="text-red-400">Upload error: ' + err.message + '</span>';
+        }
+      }
+    }
+
+    function triggerUploadAll(platform) {
+      fetch('/api/upload-all?target=' + encodeURIComponent(platform), { method: 'POST' });
+      alert('Batch upload to ' + platform.toUpperCase() + ' triggered for all clips!');
+    }
+
+    // Auto-refresh every 3s
+    setInterval(fetchState, 3000);
+    fetchState();
+  </script>
+
+</body>
+</html>

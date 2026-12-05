@@ -1,0 +1,37 @@
+# Secrets, Tokens & Cookies (NEVER commit)
+client_secrets.json
+youtube_token.json
+instagram_session.json
+instagram_config.json
+cookies.txt
+.env
+*.token
+*.session
+
+# Media Outputs & Working Files
+temp_work/
+final_clips/
+pipeline_state.json
+*.mp4
+*.wav
+*.mp3
+*.mkv
+*.webm
+*.ass
+*.srt
+
+# Python Artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Unrelated Workspace / IDE / Build Files
+.vscode/
+build/
+*.java
+*.c
+*.class
+*.exe
+*.o
+code.txt

@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""
+transcribe.py — High-Speed faster-whisper word-level transcription with live progress & checkpointing.
+Outputs: <video>_transcript.json (word timestamps) + <video>_transcript.srt
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+
+# Ensure ffmpeg on PATH
+import shutil
+if not shutil.which("ffmpeg"):
+    local_app = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/WinGet/Packages"
+    for p in local_app.glob("**/ffmpeg.exe"):
+        os.environ["PATH"] = str(p.parent) + os.pathsep + os.environ.get("PATH", "")
+        break
+
+def extract_audio(video_path: Path, temp_audio_path: Path):
+    """Extract audio to 16kHz mono WAV for lightning-fast faster-whisper ingestion."""
+    print(f"[Transcribe] Extracting audio stream from {video_path.name}...")
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", str(video_path),
+        "-vn",
+        "-acodec", "pcm_s16le",
+        "-ar", "16000",
+        "-ac", "1",
+        str(temp_audio_path)
+    ]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"[Transcribe] Audio extracted ({round(temp_audio_path.stat().st_size / (1024*1024), 1)} MB)")
+
+
+def transcribe(input_path: str, output_path: str, model_size: str = "base", language: str = None):
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        print("[ERROR] faster-whisper not installed. Run: pip install faster-whisper")
+        sys.exit(1)
+
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Fast audio extraction
+    temp_wav = input_path.parent / f"{input_path.stem}_audio16k.wav"
+    if not temp_wav.exists():
+        extract_audio(input_path, temp_wav)
+    audio_source = temp_wav if temp_wav.exists() else input_path
+
+    # Detect compute device
+    try:
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        compute_type = "float16" if device == "cuda" else "int8"
+    except ImportError:
+        device = "cpu"
+        compute_type = "int8"
+
+    print(f"[Transcribe] Loading faster-whisper '{model_size}' on {device.upper()} ({compute_type})...")
+    model = WhisperModel(model_size, device=device, compute_type=compute_type)
+
+    print(f"[Transcribe] Transcribing with word timestamps (beam_size=1, VAD filter enabled)...")
+    t0 = time.time()
+
+    segments, info = model.transcribe(
+        str(audio_source),
+        language=language,
+        word_timestamps=True,
+        vad_filter=True,
+        vad_parameters=dict(min_silence_duration_ms=400),
+        beam_size=1,
+    )
+
+    total_duration = info.duration or 1
+    print(f"[Transcribe] Detected language: {info.language.upper()} (confidence: {info.language_probability:.2f})")
+    print(f"[Transcribe] Audio length: {int(total_duration // 3600):02d}:{int((total_duration % 3600) // 60):02d}:{int(total_duration % 60):02d}")
+
+    words = []
+    srt_lines = []
+    seg_index = 1
+    last_log_time = time.time()
+
+    for seg in segments:
+        if seg.words:
+            for w in seg.words:
+                words.append({
+                    "word": w.word.strip(),
+                    "start": round(w.start, 3),
+                    "end": round(w.end, 3),
+                })
+
+        # SRT format
+        def fmt(t):
+            h = int(t // 3600); m = int((t % 3600) // 60); s = int(t % 60); ms = int((t % 1) * 1000)
+            return f"{h:02}:{m:02}:{s:02},{ms:03}"
+        srt_lines.append(f"{seg_index}\n{fmt(seg.start)} --> {fmt(seg.end)}\n{seg.text.strip()}\n")
+        seg_index += 1
+
+        # Periodic console logging every 10 seconds
+        if time.time() - last_log_time > 10:
+            pct = min(100.0, (seg.end / total_duration) * 100)
+            print(f"[Transcribe] Progress: {pct:.1f}% ({int(seg.end)}s / {int(total_duration)}s) — {len(words)} words decoded")
+            last_log_time = time.time()
+
+    elapsed = round(time.time() - t0, 1)
+    print(f"[Transcribe] ✅ Transcription finished in {elapsed}s! Total words: {len(words)}")
+
+    # Clean up temp WAV
+    if temp_wav.exists():
+        try:
+            temp_wav.unlink()
+        except Exception:
+            pass
+
+    # Save word-level JSON
+    result = {
+        "language": info.language,
+        "language_probability": round(info.language_probability, 4),
+        "duration": info.duration,
+        "words": words,
+    }
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False, indent=2)
+    print(f"[Transcribe] Saved JSON → {output_path}")
+
+    # Save SRT
+    srt_path = output_path.with_suffix(".srt")
+    with open(srt_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(srt_lines))
+    print(f"[Transcribe] Saved SRT → {srt_path}")
+
+    return result
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Transcribe video with faster-whisper")
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--model", default="base")
+    parser.add_argument("--lang", default=None)
+    args = parser.parse_args()
+    transcribe(args.input, args.output, model_size=args.model, language=args.lang)
