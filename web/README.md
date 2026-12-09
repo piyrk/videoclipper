@@ -68,6 +68,8 @@ default; override with `VITE_API_URL` (e.g. in `web/frontend/.env`).
 | POST | `/api/auth/logout` | Clear the session |
 | POST | `/api/jobs/{id}/refresh-stats` | Refresh YouTube stats (views/likes/comments) for the job's published clips; the outcome lands on the job's `stats_status` |
 | GET | `/api/insights` | Published-clip performance bucketed by opening pattern, with sample sizes and the qualifying boost pattern (if any) |
+| GET | `/api/feedback/summary` | Series 6 feedback-dataset counts (total rows, per type, review split, clips with outcome labels) |
+| GET | `/api/feedback/export` | Series 6: download the feedback dataset (`feedback.jsonl`) |
 | GET / POST | `/api/monitors` | List / add channel monitors. Adding one only sets a baseline — it never creates a job |
 | PATCH / DELETE | `/api/monitors/{id}` | Enable/disable or switch a monitor's mode / remove it |
 | POST | `/api/monitors/{id}/clip-latest` | Explicitly clip the monitor's baseline video |
@@ -388,6 +390,81 @@ score × 100 and `cat` = the tag score for the candidate's category:
 Reweighting applies to the review-mode candidate list. Auto mode's
 ordering is decided inside the pipeline run itself, so it is unchanged
 (auto-mode clips still receive tags afterwards, for display).
+
+## Model brain (Series 6)
+
+Series 6 deepens the model's senses and starts collecting the data a
+future learned ranker will train on.
+
+**Visual signals.** The backend runs the pipeline with
+`--visual-signals` (a scorer flag; CLI/default behaviour is unchanged
+without it). Each scored candidate then also carries:
+
+- `scene_cuts_per_min` — ffmpeg scene detection (`select='gt(scene,0.4)'`
+  at width 480) over the source; the cut list is cached beside the
+  transcript cache (`<stem>_cuts.json`) and recomputed only when the
+  source file changes. Per candidate: cuts/minute inside its range.
+- `expression` — a 0–100 face-expression-**energy** score from
+  MediaPipe FaceMesh landmark geometry on sampled frames (≤2 fps, only
+  inside candidate ranges, width 480, at most 600 frames per video):
+  `100 · (0.55 · smile + 0.45 · openness)`, where *smile* maps mouth
+  width (0.34→0, 0.50→1 of face width) and mouth-corner lift
+  (0→0, 0.025→1 of face height), and *openness* maps the variation and
+  mean of the mouth-open ratio. It measures expressive motion — it is
+  **not emotion recognition**. Candidates show an "Expressive" badge
+  at ≥ 60.
+
+Both signals are best-effort: unavailable (no face, no MediaPipe,
+ffmpeg failure) → null, never a failed run.
+
+**LLM rubric.** The same single batched tagging call now also grades
+each candidate as a standalone short: `rubric = {hook, standalone,
+payoff, replay}` (0–100 each; hook = first-3-seconds pull, standalone
+= makes sense without the full video, payoff = satisfying peak or
+ending, replay = would rewatch/share). Candidate cards show the four
+grades as mini bars. A candidate the model didn't grade has no rubric
+(null) and everything behaves as in Series 5.
+
+**final_score v2.** The Series 5 formula (above) stays as the base —
+call its clamped result `v1`. Then, only when the new data is present:
+
+- with rubric grades: `final = 0.7 · v1 + 0.3 · rubric_mean`
+  (mean of the graded axes)
+- `+4` when `expression ≥ 60`, `+3` when `scene_cuts_per_min ≥ 8`
+- clamped to 0–100
+
+When neither rubric nor visual signals are present, v2 reproduces the
+v1 numbers exactly. Auto mode is unchanged (pipeline order; tags and
+rubric still computed afterwards for display).
+
+**Feedback dataset.** Every decision and outcome is appended to
+`web/backend/data/feedback.jsonl` (one JSON object per line; appends
+are locked + fsynced, and reads skip a torn final line). Event types:
+
+| type | when | label semantics |
+|---|---|---|
+| `review_decision` | a review-mode user picks — **one row per candidate**, picked and rejected alike | `selected` is the human's label; `label_source: "review"` |
+| `auto_outcome` | an auto-mode (or monitor/live/fallback) job completes — one row per rendered clip | `selected: true`, `label_source: "auto"` — the machine's own pick |
+| `publish` | a clip reaches `published` on a platform | carries `platform` + `url` |
+| `performance` | a stats refresh stores a clip's numbers | the outcome label: `views`, `likes`, `comments`, `fetched_at` |
+
+Candidate/clip rows carry a **feature snapshot** (`features`):
+`start`, `end`, `duration`, `hook_title`, `base_score`, `final_score`
+(null for auto/published clips — they were never reweighted), `tags`
+(incl. `rubric`), `signals` (`reaction`, `replay_heat`,
+`scene_cuts_per_min`, `expression`), `focus`, `source_type`.
+
+The join key is **`clip_key` = `sha1("<job_id>|<start:.2f>|<end:.2f>")[:12]`**,
+present on every row whose range is known (publish/performance rows
+included) — a future ranker joins features → decisions → outcomes on
+it. Known gap: rows for clips whose record has no start/end (very old
+jobs) carry `clip_key: null` and cannot be joined.
+
+Access: `GET /api/feedback/summary` (counts: total, per type, review
+selected/rejected split, distinct clips with a performance row — the
+Jobs list's Insights card shows the labelled-example count) and
+`GET /api/feedback/export` (the raw JSONL as a download). Both sit
+behind the same optional admin gate as the rest of the API.
 
 ## Telegram notifications (optional)
 

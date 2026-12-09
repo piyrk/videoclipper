@@ -21,12 +21,27 @@ export interface JobOptions {
   selection_mode: 'review' | 'auto'
 }
 
-/** Series 5: the LLM's scene classification of a candidate or clip. */
+/** Series 6: the LLM's standalone-short rubric for a candidate —
+ * each axis 0-100 or null when ungraded. */
+export interface CandidateRubric {
+  /** First-3-seconds pull. */
+  hook: number | null
+  /** Makes sense without the full video. */
+  standalone: number | null
+  /** Satisfying peak or ending inside the clip. */
+  payoff: number | null
+  /** Would rewatch or share. */
+  replay: number | null
+}
+
+/** Series 5: the LLM's scene classification of a candidate or clip.
+ * Series 6: may also carry rubric grades from the same batched call. */
 export interface CandidateTags {
   category: 'comedy' | 'emotional' | 'shocking' | 'insightful' | 'general'
   /** 0-100 — how strongly it fits its category. */
   score: number
   reason: string
+  rubric?: CandidateRubric | null
 }
 
 /** Series 5: non-LLM signals for one review candidate. */
@@ -37,6 +52,12 @@ export interface CandidateSignals {
   /** Max most-replayed heat (0-1) overlapping the range; null when
    * the platform exposed no heatmap for this video. */
   replay_heat: number | null
+  /** Series 6: scene cuts per minute inside the range; null when
+   * scene detection was unavailable. */
+  scene_cuts_per_min: number | null
+  /** Series 6: face-expression energy 0-100 (landmark-geometry
+   * heuristic — NOT emotion recognition); null when unavailable. */
+  expression: number | null
 }
 
 /** Series 5: one scored candidate of a job paused in review mode. */
@@ -373,6 +394,20 @@ export interface Insights {
 
 export function getInsights(): Promise<Insights> {
   return request<Insights>('/api/insights')
+}
+
+/** Series 6: feedback-dataset counts (the future ranker's training
+ * data — review decisions, auto outcomes, publishes, performance). */
+export interface FeedbackSummary {
+  total_rows: number
+  by_type: Record<string, number>
+  review_decisions: { selected: number; rejected: number }
+  /** Distinct clips carrying at least one performance (outcome) row. */
+  labelled_clips: number
+}
+
+export function getFeedbackSummary(): Promise<FeedbackSummary> {
+  return request<FeedbackSummary>('/api/feedback/summary')
 }
 
 // ── Series 3: channel monitors ──────────────────────────────────────────────

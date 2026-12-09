@@ -10,6 +10,16 @@ from app import app
 
 client = TestClient(app)
 
+# Series 6: the whole suite runs against a throwaway feedback store so
+# smoke jobs never pollute the real training dataset (feedback.jsonl).
+import tempfile as _tf_top
+from pathlib import Path as _Path_top
+
+import feedback as _feedback_top
+
+_feedback_top.FEEDBACK_FILE = (
+    _Path_top(_tf_top.mkdtemp(prefix="clipper_smoke_")) / "feedback.jsonl")
+
 r = client.get("/api/health")
 print("GET /api/health ->", r.status_code, r.json())
 assert r.status_code == 200 and r.json()["status"] == "ok"
@@ -1323,5 +1333,407 @@ finally:
     for _jid in _s5_jobs:
         client.delete(f"/api/jobs/{_jid}")
 print("SERIES 5 CHECKS PASSED")
+
+# ── Series 6: model brain (feedback dataset + visual signals + rubric) ──
+import hashlib as _hashlib6
+
+import feedback as _fb6
+
+# A) Pure functions: clip_key, torn-line-tolerant reads, summary counts.
+assert _fb6.clip_key("job1", 4.5, 8.5) == _fb6.clip_key("job1", 4.50, 8.50)
+assert _fb6.clip_key("job1", 4.5, 8.5) == _hashlib6.sha1(
+    b"job1|4.50|8.50").hexdigest()[:12]
+assert _fb6.clip_key("job1", None, 8.5) is None
+_fb6_dir = tempfile.mkdtemp(prefix="s6_feedback_")
+_fb6_orig = _fb6.FEEDBACK_FILE
+_fb6.FEEDBACK_FILE = Path(_fb6_dir) / "feedback.jsonl"
+try:
+    assert _fb6.append_rows([
+        {"type": "review_decision", "clip_key": "k1", "selected": True},
+        {"type": "review_decision", "clip_key": "k2", "selected": False},
+        {"type": "performance", "clip_key": "k1", "views": 5},
+        {"type": "auto_outcome", "clip_key": "k3", "selected": True},
+    ]) == 4
+    with open(_fb6.FEEDBACK_FILE, "a", encoding="utf-8") as _fh:
+        _fh.write('{"type": "performance", "clip_key": "tor')  # torn tail
+    assert len(_fb6.read_rows()) == 4  # torn line skipped, rest intact
+    _sum = _fb6.summary()
+    assert _sum["total_rows"] == 4 and _sum["labelled_clips"] == 1, _sum
+    assert _sum["review_decisions"] == {"selected": 1, "rejected": 1}
+    assert _sum["by_type"]["auto_outcome"] == 1
+finally:
+    _fb6.FEEDBACK_FILE = _fb6_orig
+    _shutil.rmtree(_fb6_dir, ignore_errors=True)
+print("S6 feedback store OK (clip_key stable, torn tail tolerated, summary)")
+
+# A2) Rubric parser: clamping, partial axes, absent/garbage → no key.
+_rb = llm._parse_candidate_tags(
+    '[{"id": "1", "category": "comedy", "score": 90, "reason": "funny",'
+    '  "rubric": {"hook": 80, "standalone": 70, "payoff": 140, "replay": -3}},'
+    ' {"id": "2", "category": "general", "score": 10, "reason": "meh",'
+    '  "rubric": {"hook": 55}},'
+    ' {"id": "3", "category": "general", "score": 10, "reason": "none"},'
+    ' {"id": "4", "category": "general", "score": 10, "reason": "junk",'
+    '  "rubric": "nope"}]',
+    {"1", "2", "3", "4"})
+assert _rb["1"]["rubric"] == {"hook": 80, "standalone": 70,
+                              "payoff": 100, "replay": 0}, _rb["1"]
+assert _rb["2"]["rubric"] == {"hook": 55, "standalone": None,
+                              "payoff": None, "replay": None}
+assert "rubric" not in _rb["3"] and "rubric" not in _rb["4"]
+print("S6 rubric parser OK (clamp, partial axes, absent/garbage inert)")
+
+# A3) final_score v2: v1 values reproduced exactly without Series 6
+# data; rubric blend + signal nudges land on hand-computed values.
+_fs6 = backend._final_score
+assert _fs6("comedy", 80, {"category": "comedy", "score": 90},
+            {"reaction": True, "replay_heat": 0.5}) == 94.5  # v1 intact
+_tags_rb = {"category": "comedy", "score": 80,
+            "rubric": {"hook": 50, "standalone": 50, "payoff": 50, "replay": 50}}
+assert _fs6("comedy", 80, _tags_rb, {}) == 71.0        # 0.7*80 + 0.3*50
+assert _fs6("mixed", 80, _tags_rb, {}) == 71.0         # blend in mixed too
+assert _fs6("comedy", 80, _tags_rb, {"expression": 60}) == 75.0   # +4
+assert _fs6("comedy", 80, _tags_rb, {"expression": 59.9}) == 71.0
+assert _fs6("comedy", 80, _tags_rb,
+            {"expression": 75, "scene_cuts_per_min": 8}) == 78.0  # +4 +3
+assert _fs6("comedy", 80, _tags_rb, {"scene_cuts_per_min": 7.9}) == 71.0
+print("S6 final_score v2 OK (v1 compat, rubric blend, nudges, thresholds)")
+
+# B) Visual signals: canned-output parser, synthetic-landmark geometry,
+# and the REAL ffmpeg scene detector on a white/black/white video.
+import visual_signals as _vs6
+
+_canned = (
+    "[Parsed_metadata_1 @ 0x1] frame:0    pts:4096    pts_time:4.096\n"
+    "[Parsed_metadata_1 @ 0x1] lavfi.scene_score=0.512000\n"
+    "junk line\n"
+    "[Parsed_metadata_1 @ 0x1] frame:1    pts:8192    pts_time:8.5\n"
+    "[Parsed_metadata_1 @ 0x1] lavfi.scene_score=0.210000\n"
+    "[Parsed_metadata_1 @ 0x1] frame:2    pts:12000   pts_time:12.25\n"
+    "[Parsed_metadata_1 @ 0x1] lavfi.scene_score=0.900000\n")
+assert _vs6.parse_scene_cut_times(_canned, 0.4) == [4.096, 12.25]
+
+
+def _face6(mouth_w, lift, lip_gap):
+    pts = [(0.5, 0.5)] * 468
+    pts[234] = (0.30, 0.50); pts[454] = (0.70, 0.50)
+    pts[10] = (0.50, 0.15); pts[152] = (0.50, 0.85)
+    pts[61] = (0.50 - mouth_w / 2, 0.68 - lift)
+    pts[291] = (0.50 + mouth_w / 2, 0.68 - lift)
+    pts[13] = (0.50, 0.68 - lip_gap / 2); pts[14] = (0.50, 0.68 + lip_gap / 2)
+    pts[105] = (0.40, 0.38); pts[159] = (0.40, 0.44)
+    pts[334] = (0.60, 0.38); pts[386] = (0.60, 0.44)
+    return pts
+
+
+_neutral6 = [_vs6.frame_metrics(_face6(0.145, 0.0, 0.008)) for _ in range(6)]
+_anim6 = [_vs6.frame_metrics(_face6(0.20, 0.016, g))
+          for g in (0.01, 0.05, 0.02, 0.06, 0.015, 0.055)]
+assert _vs6.aggregate_expression(_neutral6) < 30
+assert _vs6.aggregate_expression(_anim6) > 60
+assert _vs6.aggregate_expression([]) is None
+print("S6 geometry OK (neutral low, animated/smiling high, empty -> None)")
+
+_ws6 = Path(tempfile.mkdtemp(prefix="s6_visual_"))
+for _name, _color in (("w1", "white"), ("b", "black"), ("w2", "white")):
+    _sp.run([_ffmpeg, "-y", "-f", "lavfi",
+             "-i", f"color=c={_color}:size=320x240:duration=2:rate=10",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             str(_ws6 / f"seg_{_name}.mp4")],
+            check=True, capture_output=True)
+(_ws6 / "list.txt").write_text(
+    "file 'seg_w1.mp4'\nfile 'seg_b.mp4'\nfile 'seg_w2.mp4'\n",
+    encoding="utf-8")
+_sp.run([_ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i",
+         str(_ws6 / "list.txt"), "-f", "lavfi", "-i",
+         "sine=frequency=440:duration=6", "-shortest", "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", str(_ws6 / "wbw.mp4")],
+        check=True, capture_output=True)
+_cuts6 = _vs6.detect_scene_cuts(str(_ws6 / "wbw.mp4"))
+print("real scene cuts ->", _cuts6)
+assert _cuts6 is not None and len(_cuts6) >= 2
+assert any(abs(t - 2.0) < 0.3 for t in _cuts6)
+assert any(abs(t - 4.0) < 0.3 for t in _cuts6)
+_cache6 = _ws6 / "wbw_cuts.json"
+_vs6.save_cuts_cache(_cache6, str(_ws6 / "wbw.mp4"), _cuts6)
+assert _vs6.load_cuts_cache(_cache6, str(_ws6 / "wbw.mp4")) == _cuts6
+print("S6 scene detection OK (real ffmpeg cuts at 2s/4s, cache round-trip)")
+
+# B2) Scorer integration: keys present with a visual context,
+# byte-identical output without one; then the real scorer CLI with
+# --visual-signals (cuts real here; expression null — this sandbox has
+# no cv2/mediapipe, which is exactly the designed degradation).
+_words6 = [{"word": f"w{i}", "start": round(i * 0.45, 2),
+            "end": round(i * 0.45 + 0.4, 2)} for i in range(240)]
+_off6 = _scorer.find_best_clips({"words": _words6}, top_n=3)
+assert all("scene_cuts_per_min" not in c and "expression" not in c
+           for c in _off6)
+
+
+class _FakeSampler6:
+    def metrics_for(self, start, end):
+        return [_vs6.frame_metrics(_face6(0.20, 0.016, 0.05))
+                for _ in range(4)]
+
+    def close(self):
+        pass
+
+
+_on6 = _scorer.find_best_clips(
+    {"words": _words6}, top_n=3,
+    visual={"cuts": [10.0, 30.0, 50.0, 70.0, 90.0],
+            "sampler": _FakeSampler6()})
+assert _on6 and all("scene_cuts_per_min" in c and "expression" in c
+                    for c in _on6)
+assert [c["score"] for c in _on6] == [c["score"] for c in _off6]
+assert all(c["expression"] and c["expression"] > 0 for c in _on6)
+print("S6 scorer integration OK (keys on with context, identical scores)")
+
+(_ws6 / "wbw_transcript.json").write_text(_json.dumps(
+    {"language": "en", "duration": 6.0, "words": [
+        {"word": f"word{i}" + ("." if i % 4 == 3 else ""),
+         "start": round(i * 0.09, 2), "end": round(i * 0.09 + 0.08, 2)}
+        for i in range(66)]}), encoding="utf-8")
+for _suffix, _extra in (("off", []), ("on", ["--visual-signals"])):
+    _proc6 = _sp.run(
+        [_sys.executable,
+         str(backend.REPO_ROOT / "pipeline" / "score_clips.py"),
+         "--transcript", str(_ws6 / "wbw_transcript.json"),
+         "--output", str(_ws6 / f"scored_{_suffix}.json"),
+         "--video", str(_ws6 / "wbw.mp4"), "--top-n", "2",
+         "--min-duration", "2", "--max-duration", "6", *_extra],
+        capture_output=True, text=True, timeout=300)
+    assert _proc6.returncode == 0, _proc6.stdout[-1500:] + _proc6.stderr[-500:]
+_cli_off = _json.loads((_ws6 / "scored_off.json").read_text(encoding="utf-8"))
+_cli_on = _json.loads((_ws6 / "scored_on.json").read_text(encoding="utf-8"))
+assert _cli_off and len(_cli_off) == len(_cli_on)
+assert all("scene_cuts_per_min" not in c for c in _cli_off)
+assert all("scene_cuts_per_min" in c and "expression" in c for c in _cli_on)
+assert [c["score"] for c in _cli_off] == [c["score"] for c in _cli_on]
+assert (_ws6 / "wbw_cuts.json").exists()  # cuts cached beside transcript
+print("S6 scorer CLI OK (flag adds keys + cuts cache, scores unchanged)")
+_shutil.rmtree(_ws6, ignore_errors=True)
+
+# C) End-to-end with a Series 6 fake pipeline (scored entries carry the
+# visual signals): review decisions + auto outcomes land in the
+# feedback store with clip_keys; export + summary serve them.
+_FAKE6 = _FAKE5.replace("s5fake", "s6fake").replace(
+    '"hook_text": "the secret hook nobody expected"}',
+    '"hook_text": "the secret hook nobody expected",\n'
+    '     "scene_cuts_per_min": 3.0, "expression": 40.0}')
+_FAKE6 = _FAKE6.replace(
+    '"hook_text": "why did this happen?", "reaction": True}',
+    '"hook_text": "why did this happen?", "reaction": True,\n'
+    '     "scene_cuts_per_min": 10.0, "expression": 72.0}')
+_FAKE6 = _FAKE6.replace(
+    '"hook_text": "5 things you missed today"}',
+    '"hook_text": "5 things you missed today",\n'
+    '     "scene_cuts_per_min": None, "expression": None}')
+assert "s6fake" in _FAKE6 and '"expression": 72.0' in _FAKE6
+_fake6_dir = tempfile.mkdtemp(prefix="fake6_pipeline_")
+_fake6_path = os.path.join(_fake6_dir, "fake6_pipeline.py")
+with open(_fake6_path, "w", encoding="utf-8") as _fh:
+    _fh.write(_FAKE6)
+
+
+def _fb_rows_for(job_id, rtype=None):
+    return [r for r in _fb6.read_rows()
+            if r.get("job_id") == job_id
+            and (rtype is None or r.get("type") == rtype)]
+
+
+_s6_jobs: list = []
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = _fake6_path
+os.environ.pop("GEMINI_API_KEY", None)
+try:
+    # Review mode, comedy focus, no key. v2 finals: cand2 = 82.8 (v1)
+    # + 4 (expression 72) + 3 (cuts 10/min) = 89.8; cand3 = 66.8;
+    # cand1 = 52.4 (expression 40 / cuts 3 earn no nudges).
+    _k1 = _post_s5_job({"num_clips": 1, "selection_mode": "review",
+                        "focus": "comedy"})
+    _s6_jobs.append(_k1)
+    _job = _wait_status(_k1, ("awaiting_selection", "failed"))
+    assert _job["status"] == "awaiting_selection", _job
+    _by_id = {c["candidate_id"]: c for c in _job["candidates"]}
+    assert _by_id["2"]["final_score"] == 89.8, _by_id["2"]
+    assert _by_id["3"]["final_score"] == 66.8, _by_id["3"]
+    assert _by_id["1"]["final_score"] == 52.4, _by_id["1"]
+    assert _by_id["2"]["signals"]["expression"] == 72.0
+    assert _by_id["2"]["signals"]["scene_cuts_per_min"] == 10.0
+    assert _by_id["1"]["signals"]["expression"] == 40.0
+    assert _by_id["3"]["signals"]["expression"] is None
+    assert [c["candidate_id"] for c in _job["candidates"]] == ["2", "3", "1"]
+    print("S6 review signals OK (visual signals plumbed, v2 finals 89.8/66.8/52.4)")
+
+    # The pick writes one review_decision row PER CANDIDATE.
+    r = client.post(f"/api/jobs/{_k1}/select",
+                    json={"candidate_ids": ["2"]})
+    assert r.status_code == 202, r.text
+    _rows = _fb_rows_for(_k1, "review_decision")
+    assert len(_rows) == 3, _rows
+    _sel = {row["candidate_id"]: row for row in _rows}
+    assert _sel["2"]["selected"] is True
+    assert _sel["1"]["selected"] is False and _sel["3"]["selected"] is False
+    assert all(row["label_source"] == "review" for row in _rows)
+    assert _sel["2"]["clip_key"] == _fb6.clip_key(_k1, 4.5, 8.5)
+    _feat = _sel["2"]["features"]
+    assert _feat["focus"] == "comedy" and _feat["source_type"] == "youtube"
+    assert _feat["base_score"] == 70.0 and _feat["final_score"] == 89.8
+    assert _feat["signals"]["expression"] == 72.0
+    assert _feat["signals"]["reaction"] is True
+    print("S6 review_decision rows OK (3 rows, flags, clip_key, snapshot)")
+    _job = _wait_status(_k1, ("done", "failed"), timeout=180)
+    assert _job["status"] == "done", _job.get("error")
+    assert _fb_rows_for(_k1, "auto_outcome") == []  # reviewed, not auto
+    print("S6 reviewed job OK (no auto_outcome rows for a human pick)")
+
+    # Auto mode: the machine's picks are recorded as auto_outcome.
+    _k2 = _post_s5_job({"num_clips": 1, "selection_mode": "auto"})
+    _s6_jobs.append(_k2)
+    _job = _wait_status(_k2, ("done", "failed"))
+    assert _job["status"] == "done", _job
+    _rows = _fb_rows_for(_k2, "auto_outcome")
+    assert len(_rows) == 1 and len(_job["clips"]) == 1, _rows
+    _clip = _job["clips"][0]
+    assert _rows[0]["selected"] is True
+    assert _rows[0]["label_source"] == "auto"
+    assert _rows[0]["clip_key"] == _fb6.clip_key(
+        _k2, _clip["start"], _clip["end"])
+    assert _rows[0]["features"]["base_score"] == round(_clip["score"] * 100, 1)
+    assert _rows[0]["features"]["final_score"] is None
+    assert _rows[0]["features"]["signals"]["expression"] == 40.0
+    print("S6 auto_outcome rows OK (machine picks labelled 'auto')")
+
+    # Export + summary endpoints serve the same store.
+    r = client.get("/api/feedback/summary")
+    assert r.status_code == 200, r.text
+    _summary = r.json()
+    assert _summary["total_rows"] == len(_fb6.read_rows())
+    assert _summary["by_type"]["review_decision"] >= 3
+    assert _summary["by_type"]["auto_outcome"] >= 1
+    r = client.get("/api/feedback/export")
+    assert r.status_code == 200
+    _exported = [_json.loads(ln) for ln in r.text.splitlines() if ln.strip()]
+    assert len(_exported) == _summary["total_rows"]
+    print("S6 feedback endpoints OK (summary counts match, export streams)")
+
+    # Stubbed Gemini WITH rubric: grades land on candidates and the v2
+    # blend moves the finals (cand1: v1 74.9 -> 0.7*74.9+0.3*100 = 82.4;
+    # cand2: v1 69.3 -> 63.5, + 4 + 3 nudges = 70.5; cand3: 60.8).
+    _tag_payload6 = [
+        {"id": "1", "category": "comedy", "score": 100,
+         "reason": "pure punchline energy throughout",
+         "rubric": {"hook": 100, "standalone": 100, "payoff": 100,
+                    "replay": 100}},
+        {"id": "2", "category": "comedy", "score": 40,
+         "reason": "mildly amusing question hook",
+         "rubric": {"hook": 50, "standalone": 50, "payoff": 50,
+                    "replay": 50}},
+        {"id": "3", "category": "insightful", "score": 80,
+         "reason": "useful list of missed details"},
+    ]
+    _tag_body6 = {"candidates": [{"content": {"parts": [
+        {"text": _json.dumps(_tag_payload6)}]}}]}
+
+    class _FakeResp6:
+        def read(self):
+            return _json.dumps(_tag_body6).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    _orig_urlopen6 = _urlreq.urlopen
+    _urlreq.urlopen = lambda req, timeout=None: _FakeResp6()
+    os.environ["GEMINI_API_KEY"] = "smoke-test-key"
+    try:
+        _k3 = _post_s5_job({"num_clips": 1, "selection_mode": "review",
+                            "focus": "comedy"})
+        _s6_jobs.append(_k3)
+        _job = _wait_status(_k3, ("awaiting_selection", "failed"))
+        assert _job["status"] == "awaiting_selection", _job
+        _by_id = {c["candidate_id"]: c for c in _job["candidates"]}
+        assert _by_id["1"]["tags"]["rubric"]["hook"] == 100
+        assert _by_id["1"]["final_score"] == 82.4, _by_id["1"]
+        assert _by_id["2"]["final_score"] == 70.5, _by_id["2"]
+        assert _by_id["3"]["final_score"] == 60.8, _by_id["3"]
+        assert _by_id["3"]["tags"]["rubric"] is None
+        print("S6 rubric E2E OK (grades on candidates, v2 finals 82.4/70.5/60.8)")
+    finally:
+        _urlreq.urlopen = _orig_urlopen6
+        os.environ.pop("GEMINI_API_KEY", None)
+finally:
+    os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
+    for _jid in _s6_jobs:
+        client.delete(f"/api/jobs/{_jid}")
+
+# D) Publish + performance rows: a fabricated published clip joins the
+# dataset on the same clip_key its features will carry.
+_pub6_id = "smokeseries6pub"
+_pub6_dir = backend.OUTPUTS_DIR / _pub6_id
+_pub6_dir.mkdir(parents=True, exist_ok=True)
+(_pub6_dir / "clip1.mp4").write_bytes(b"fake mp4 bytes")
+_pub6_job = {
+    "id": _pub6_id, "source_type": "youtube",
+    "source": "https://www.youtube.com/watch?v=INVALID0000",
+    "source_path": None, "video_id": "INVALID0000",
+    "thumbnail_url": None, "embed_url": None,
+    "status": "done", "step": "Complete", "error": None,
+    "created_at": 1700000000.0, "started_at": 1700000000.0,
+    "finished_at": 1700000060.0,
+    "options": {"num_clips": 1, "language": None, "model": "base"},
+    "clips": [{"clip_id": "1", "title": "S6 publish clip", "score": 0.5,
+               "duration": 4.0, "filename": "clip1.mp4", "size_mb": 0.1,
+               "tracking_mode": None, "start": 1.0, "end": 5.0}],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs[_pub6_id] = _pub6_job
+    backend._save_jobs(_jobs)
+
+
+class _FakeProc6:
+    stdout = "Uploading...\nhttps://youtube.com/shorts/ABCDEFGHIJK\n"
+    stderr = ""
+    returncode = 0
+
+
+_orig_run6 = backend.subprocess.run
+backend.subprocess.run = lambda *a, **kw: _FakeProc6()
+try:
+    backend._run_publish(_pub6_id, "1", "youtube")
+finally:
+    backend.subprocess.run = _orig_run6
+_pub_rows = _fb_rows_for(_pub6_id, "publish")
+assert len(_pub_rows) == 1, _pub_rows
+assert _pub_rows[0]["platform"] == "youtube"
+assert _pub_rows[0]["url"] == "https://youtube.com/shorts/ABCDEFGHIJK"
+assert _pub_rows[0]["clip_key"] == _fb6.clip_key(_pub6_id, 1.0, 5.0)
+assert _pub_rows[0]["features"]["base_score"] == 50.0
+print("S6 publish row OK (platform, url, clip_key, feature snapshot)")
+
+_token6 = backend.REPO_ROOT / "youtube_token.json"
+_token6.write_text("{}", encoding="utf-8")
+_orig_stats6 = backend._youtube_stats_via_fetch_stats
+backend._youtube_stats_via_fetch_stats = lambda ids: {
+    "ABCDEFGHIJK": {"views": 1234, "likes": 56, "comments": 7,
+                    "fetched_at": 1700000100.0}}
+try:
+    r = client.post(f"/api/jobs/{_pub6_id}/refresh-stats")
+    assert r.status_code == 200, r.text
+finally:
+    backend._youtube_stats_via_fetch_stats = _orig_stats6
+    _token6.unlink(missing_ok=True)
+_perf_rows = _fb_rows_for(_pub6_id, "performance")
+assert len(_perf_rows) == 1, _perf_rows
+assert _perf_rows[0]["views"] == 1234 and _perf_rows[0]["likes"] == 56
+assert _perf_rows[0]["clip_key"] == _pub_rows[0]["clip_key"]  # joins!
+assert client.get("/api/feedback/summary").json()["labelled_clips"] >= 1
+r = client.delete(f"/api/jobs/{_pub6_id}")
+assert r.status_code == 204
+print("S6 performance row OK (outcome label joins the publish row's key)")
+print("SERIES 6 CHECKS PASSED")
 
 print("SMOKE TEST PASSED")

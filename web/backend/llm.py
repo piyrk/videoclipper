@@ -170,13 +170,42 @@ Source video: __SOURCE__
 Candidates (id, opening words, then what is said):
 __ITEMS__
 
-For EVERY candidate, judge what kind of moment it mostly is and how strongly it fits that kind.
+For EVERY candidate, judge what kind of moment it mostly is and how strongly it fits that kind. Also grade it as a standalone short on four axes (the "rubric"):
+- "hook": 0-100 — the pull of the first 3 seconds (would a scroller stop?)
+- "standalone": 0-100 — makes complete sense without having seen the full video
+- "payoff": 0-100 — a satisfying peak or ending inside the clip (punchline lands, point proven, reveal delivered)
+- "replay": 0-100 — a viewer would rewatch it or share it
 Reply with ONLY a JSON array — no markdown fences, no commentary — one object per candidate, each with exactly these keys:
 - "id": the candidate id, copied exactly
 - "category": one of "comedy", "emotional", "shocking", "insightful", "general" — "comedy" for jokes/punchlines/funny moments, "insightful" for teaching or a genuinely useful idea, "emotional" for heartfelt or moving moments, "shocking" for surprising reveals, "general" when none fits strongly
 - "score": integer 0-100 — how strongly this candidate fits its chosen category (100 = a textbook example)
 - "reason": at most 12 words, plain language, why
+- "rubric": an object with exactly the keys "hook", "standalone", "payoff", "replay", each an integer 0-100 as defined above
 """
+
+RUBRIC_AXES = ("hook", "standalone", "payoff", "replay")
+
+
+def _parse_rubric(raw) -> dict | None:
+    """Parse one candidate's rubric object into
+    {hook, standalone, payoff, replay} with each axis an int 0-100 or
+    None. Returns None when the model supplied nothing usable — the
+    caller then treats the candidate as ungraded on the rubric."""
+    if not isinstance(raw, dict):
+        return None
+    rubric: dict = {}
+    usable = False
+    for axis in RUBRIC_AXES:
+        value = raw.get(axis)
+        try:
+            value = int(round(float(value)))
+        except (TypeError, ValueError):
+            value = None
+        if value is not None:
+            value = max(0, min(100, value))
+            usable = True
+        rubric[axis] = value
+    return rubric if usable else None
 
 
 def _parse_candidate_tags(raw: str, wanted_ids: set) -> dict:
@@ -184,7 +213,13 @@ def _parse_candidate_tags(raw: str, wanted_ids: set) -> dict:
 
     Defensive like _parse_clip_text: unknown categories collapse to
     "general", scores clamp to 0-100, unknown ids are dropped. Raises
-    LLMError only when the answer is not a JSON array at all."""
+    LLMError only when the answer is not a JSON array at all.
+
+    Series 6: when the model also graded a candidate on the rubric, the
+    tag dict gains a "rubric" key ({hook, standalone, payoff, replay},
+    axes int 0-100 or None). The key is ABSENT when no usable rubric
+    came back — older responses keep exactly their Series 5 shape.
+    """
     text = (raw or "").strip()
     text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s*```$", "", text)
@@ -209,11 +244,15 @@ def _parse_candidate_tags(raw: str, wanted_ids: set) -> dict:
         except (TypeError, ValueError):
             score = 0
         reason_words = str(entry.get("reason") or "").split()
-        tags[cid] = {
+        tag = {
             "category": category,
             "score": max(0, min(100, score)),
             "reason": " ".join(reason_words[:12]),
         }
+        rubric = _parse_rubric(entry.get("rubric"))
+        if rubric is not None:
+            tag["rubric"] = rubric
+        tags[cid] = tag
     return tags
 
 
@@ -222,8 +261,10 @@ def tag_candidates(items: list, source_title: str = "") -> dict:
 
     `items` is [{id, hook, excerpt}]. Returns {id: {category, score,
     reason}} — a candidate the model skipped is simply absent from the
-    result (callers treat absent as untagged). Raises NotConfiguredError
-    when no key is set and LLMError on any other failure.
+    result (callers treat absent as untagged). Series 6: a tag dict may
+    also carry "rubric" ({hook, standalone, payoff, replay}) when the
+    model graded that candidate. Raises NotConfiguredError when no key
+    is set and LLMError on any other failure.
     """
     if not configured():
         raise NotConfiguredError(NOT_CONFIGURED_HINT)

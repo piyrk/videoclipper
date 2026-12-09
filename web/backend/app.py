@@ -46,6 +46,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import feedback  # Series 6: append-only feedback dataset (ranker training data)
 import llm  # Series 2: Gemini-backed AI text (stdlib-only provider layer)
 
 # ── Paths ────────────────────────────────────────────────────────────────────
@@ -151,11 +152,25 @@ class ClipStats(BaseModel):
     fetched_at: float = 0.0
 
 
+class RubricScores(BaseModel):
+    """Series 6: the LLM's standalone-short rubric for one candidate —
+    each axis 0-100 or null when the model didn't grade it.
+    hook = first-3-seconds pull; standalone = makes sense without the
+    full video; payoff = satisfying peak/ending; replay = would
+    rewatch/share."""
+    hook: Optional[int] = None
+    standalone: Optional[int] = None
+    payoff: Optional[int] = None
+    replay: Optional[int] = None
+
+
 class CandidateTags(BaseModel):
-    """Series 5: the LLM's scene classification for one candidate/clip."""
+    """Series 5: the LLM's scene classification for one candidate/clip.
+    Series 6: may also carry the rubric grades (same batched call)."""
     category: str  # comedy | emotional | shocking | insightful | general
     score: int     # 0-100 — how strongly it fits its category
     reason: str = ""
+    rubric: Optional[RubricScores] = None
 
 
 class CandidateSignals(BaseModel):
@@ -168,6 +183,12 @@ class CandidateSignals(BaseModel):
     # Max YouTube most-replayed heat overlapping the range (0-1); null
     # when the platform exposed no heatmap for this video.
     replay_heat: Optional[float] = None
+    # Series 6 visual signals (pipeline --visual-signals): scene cuts
+    # per minute inside the range, and a 0-100 face-expression-energy
+    # heuristic (landmark geometry — NOT emotion recognition). Null
+    # when the signal was unavailable for this candidate.
+    scene_cuts_per_min: Optional[float] = None
+    expression: Optional[float] = None
 
 
 class CandidateOut(BaseModel):
@@ -978,6 +999,11 @@ def _run_job(job_id: str) -> None:
         cmd += ["--stop-after-scoring"]
     if job["source_type"] == "youtube":
         cmd += ["--fetch-heatmap"]
+    # Series 6: visual signals for every web job (both source types —
+    # the scorer works on the local media file either way). The flag
+    # only ADDS keys to the scored output; scores are unchanged, and
+    # every signal degrades to null when unavailable.
+    cmd += ["--visual-signals"]
     cmd += ["--output-dir", str(out_dir)]
 
     _update_job(job_id, status="running", started_at=time.time(), step="Starting",
@@ -1055,6 +1081,10 @@ def _run_job(job_id: str) -> None:
         _generate_thumbnails(job_id)
         _update_job(job_id, status="done", finished_at=time.time(),
                     step="Complete", error=None)
+        # Series 6: this path only completes jobs nobody reviewed
+        # (auto mode / monitor / live / two-pass fallback) — record the
+        # machine's picks in the feedback dataset.
+        _record_auto_outcomes(job_id)
         _notify_job_finished(_get_job(job_id) or {})
         # Series 5: scene-tag the finished clips in the background
         # (auto mode's counterpart of the review-mode tagging).
@@ -1089,30 +1119,52 @@ def _final_score(focus: str, base: float, tags: Optional[dict],
     """Focus reweighting (documented in web/README.md). `base` and the
     tag score are on the 0-100 scale.
 
-    mixed → base, untouched. comedy/educational → blend base with the
-    category score (strongly when the category matches the focus —
-    comedy / insightful — weakly otherwise), then add signal bonuses:
-    +6 for a reaction spike, +8 x replay heat when present. Clamped to
-    0-100. Bonuses apply with or without tags: the signals are real even
-    when no LLM is configured.
+    v1 (Series 5): mixed → base, untouched. comedy/educational → blend
+    base with the category score (strongly when the category matches
+    the focus — comedy / insightful — weakly otherwise), then add
+    signal bonuses: +6 for a reaction spike, +8 x replay heat when
+    present. Bonuses apply with or without tags: the signals are real
+    even when no LLM is configured.
+
+    v2 (Series 6) layers on top of the CLAMPED v1 result, and only when
+    the new data is actually present (so every Series 5 value is
+    reproduced exactly when it is not): when the tags carry rubric
+    grades, final = 0.7 * v1 + 0.3 * rubric_mean (mean of the graded
+    axes); then +4 when the expression-energy signal is >= 60 and +3
+    when scene cuts run at >= 8/minute. Clamped to 0-100.
     """
     base = float(base or 0)
     signals = signals or {}
     if focus not in ("comedy", "educational"):
-        return round(max(0.0, min(100.0, base)), 1)
-    target = "comedy" if focus == "comedy" else "insightful"
-    score = base
-    if tags:
-        cat_score = float(tags.get("score") or 0)
-        if tags.get("category") == target:
-            score = 0.55 * base + 0.45 * cat_score
-        else:
-            score = 0.7 * base + 0.3 * cat_score * 0.5
-    if signals.get("reaction"):
-        score += 6
-    heat = signals.get("replay_heat")
-    if heat is not None:
-        score += 8 * float(heat)
+        score = base
+    else:
+        target = "comedy" if focus == "comedy" else "insightful"
+        score = base
+        if tags:
+            cat_score = float(tags.get("score") or 0)
+            if tags.get("category") == target:
+                score = 0.55 * base + 0.45 * cat_score
+            else:
+                score = 0.7 * base + 0.3 * cat_score * 0.5
+        if signals.get("reaction"):
+            score += 6
+        heat = signals.get("replay_heat")
+        if heat is not None:
+            score += 8 * float(heat)
+    score = max(0.0, min(100.0, score))  # the Series 5 (v1) result
+
+    # ── v2 adjustments (inert unless the Series 6 data is present) ──
+    rubric = (tags or {}).get("rubric") or {}
+    axes = [float(rubric[a]) for a in ("hook", "standalone", "payoff", "replay")
+            if rubric.get(a) is not None]
+    if axes:
+        score = 0.7 * score + 0.3 * (sum(axes) / len(axes))
+    expression = signals.get("expression")
+    if expression is not None and float(expression) >= 60:
+        score += 4
+    cuts = signals.get("scene_cuts_per_min")
+    if cuts is not None and float(cuts) >= 8:
+        score += 3
     return round(max(0.0, min(100.0, score)), 1)
 
 
@@ -1214,6 +1266,13 @@ def _enter_review(job_id: str) -> None:
             continue
         full_excerpt = _clip_transcript_excerpt(job_id, {"start": start, "end": end})
         reaction = c.get("reaction")
+
+        def _num(value):
+            try:
+                return float(value) if value is not None else None
+            except (TypeError, ValueError):
+                return None
+
         candidates.append({
             "candidate_id": str(i + 1),
             "start": start,
@@ -1227,6 +1286,10 @@ def _enter_review(job_id: str) -> None:
             "signals": {
                 "reaction": reaction if isinstance(reaction, bool) else None,
                 "replay_heat": _heatmap_replay(heatmap, start, end),
+                # Series 6 visual signals, present on the scored entry
+                # only when the pipeline ran with --visual-signals.
+                "scene_cuts_per_min": _num(c.get("scene_cuts_per_min")),
+                "expression": _num(c.get("expression")),
             },
             "final_score": 0.0,
         })
@@ -1419,6 +1482,185 @@ def _run_selection_render(job_id: str, selected: list) -> None:
     finally:
         shutil.rmtree(work_root, ignore_errors=True)
         render_lock.release()
+
+
+# ── Series 6: feedback dataset ───────────────────────────────────────────────
+# Every decision and outcome lands in feedback.py's append-only store so
+# a future learned ranker has something to train on. All recorders are
+# best-effort: the dataset must never break a job, a publish or a stats
+# refresh, so each one swallows its own failures.
+
+def _feature_snapshot(job: dict, *, start, end, duration, hook_title,
+                      base_score, final_score, tags, signals) -> dict:
+    """The one feature-snapshot shape shared by every feedback row
+    (documented in web/README.md)."""
+    tags = tags or None
+    return {
+        "start": start,
+        "end": end,
+        "duration": duration,
+        "hook_title": hook_title,
+        "base_score": base_score,
+        "final_score": final_score,
+        "tags": tags,
+        "rubric": (tags or {}).get("rubric"),
+        "signals": signals or {},
+        "focus": (job.get("options") or {}).get("focus", "mixed"),
+        "source_type": job.get("source_type"),
+    }
+
+
+def _scored_entry_for(job_id: str, start, end, index=None) -> Optional[dict]:
+    """The snapshotted scored-clips entry for a range — reaction and
+    the Series 6 visual signals live there, not on the clip record.
+    Matched by range first, then by position (render order = scored
+    order). None when unfindable."""
+    if start is None or end is None:
+        return None
+    try:
+        scored = json.loads(
+            (OUTPUTS_DIR / job_id / "scored_clips.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(scored, list):
+        return None
+    for entry in scored:
+        try:
+            if (abs(float(entry["start"]) - float(start)) < 0.01
+                    and abs(float(entry["end"]) - float(end)) < 0.01):
+                return entry
+        except (KeyError, TypeError, ValueError):
+            continue
+    if index is not None and 0 <= index < len(scored):
+        return scored[index]
+    return None
+
+
+def _clip_snapshot(job: dict, clip: dict, index=None) -> dict:
+    """Feature snapshot for a finished clip record, enriched from the
+    snapshotted scored data (signals) + heatmap when findable. The
+    clip's final_score is None — auto/published clips were never
+    focus-reweighted; their base_score is the pipeline's own."""
+    start, end = clip.get("start"), clip.get("end")
+    entry = _scored_entry_for(job["id"], start, end, index)
+
+    def _num(value):
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    reaction = entry.get("reaction") if entry else None
+    signals = {
+        "reaction": reaction if isinstance(reaction, bool) else None,
+        "replay_heat": (_heatmap_replay(_load_heatmap(job["id"]), start, end)
+                        if start is not None and end is not None else None),
+        "scene_cuts_per_min": _num(entry.get("scene_cuts_per_min")) if entry else None,
+        "expression": _num(entry.get("expression")) if entry else None,
+    }
+    base = clip.get("score")
+    return _feature_snapshot(
+        job, start=start, end=end, duration=clip.get("duration"),
+        hook_title=clip.get("title"),
+        base_score=round(float(base) * 100, 1) if base is not None else None,
+        final_score=None, tags=clip.get("tags"), signals=signals)
+
+
+def _record_review_decisions(job: dict, picked_ids) -> None:
+    """One review_decision row PER CANDIDATE (picked and rejected
+    alike) with the feature snapshot as it stood at decision time."""
+    try:
+        picked = set(picked_ids)
+        rows = []
+        for cand in job.get("candidates") or []:
+            rows.append({
+                "type": "review_decision",
+                "clip_key": feedback.clip_key(
+                    job["id"], cand.get("start"), cand.get("end")),
+                "job_id": job["id"],
+                "candidate_id": cand.get("candidate_id"),
+                "selected": cand.get("candidate_id") in picked,
+                "label_source": "review",
+                "features": _feature_snapshot(
+                    job, start=cand.get("start"), end=cand.get("end"),
+                    duration=cand.get("duration"),
+                    hook_title=cand.get("hook_title"),
+                    base_score=cand.get("base_score"),
+                    final_score=cand.get("final_score"),
+                    tags=cand.get("tags"), signals=cand.get("signals")),
+            })
+        feedback.append_rows(rows)
+    except Exception:
+        pass
+
+
+def _record_auto_outcomes(job_id: str) -> None:
+    """One auto_outcome row per clip of a job that completed end-to-end
+    (auto mode, monitor/live jobs, review fallbacks) — the machine's
+    own picks, labelled as such."""
+    try:
+        job = _get_job(job_id)
+        if job is None:
+            return
+        rows = []
+        for i, clip in enumerate(job.get("clips") or []):
+            rows.append({
+                "type": "auto_outcome",
+                "clip_key": feedback.clip_key(
+                    job_id, clip.get("start"), clip.get("end")),
+                "job_id": job_id,
+                "clip_id": clip.get("clip_id"),
+                "selected": True,
+                "label_source": "auto",
+                "features": _clip_snapshot(job, clip, index=i),
+            })
+        feedback.append_rows(rows)
+    except Exception:
+        pass
+
+
+def _record_publish(job_id: str, clip_id: str, platform: str, url) -> None:
+    """A publish row when a clip reaches 'published', with the clip's
+    feature snapshot when findable."""
+    try:
+        job = _get_job(job_id)
+        if job is None:
+            return
+        clips = job.get("clips") or []
+        clip = next((c for c in clips if c["clip_id"] == clip_id), None)
+        if clip is None:
+            return
+        feedback.append_row({
+            "type": "publish",
+            "clip_key": feedback.clip_key(
+                job_id, clip.get("start"), clip.get("end")),
+            "job_id": job_id,
+            "clip_id": clip_id,
+            "platform": platform,
+            "url": url,
+            "features": _clip_snapshot(job, clip, index=clips.index(clip)),
+        })
+    except Exception:
+        pass
+
+
+def _record_performance(job_id: str, clip: dict, stats: dict) -> None:
+    """A performance (outcome-label) row for one clip whose stats were
+    just refreshed."""
+    try:
+        feedback.append_row({
+            "type": "performance",
+            "clip_key": feedback.clip_key(
+                job_id, clip.get("start"), clip.get("end")),
+            "job_id": job_id,
+            "clip_id": clip.get("clip_id"),
+            "views": stats.get("views"),
+            "likes": stats.get("likes"),
+            "comments": stats.get("comments"),
+            "fetched_at": stats.get("fetched_at"),
+        })
+    except Exception:
+        pass
 
 
 _dispatcher = threading.Thread(target=_dispatcher_loop, daemon=True,
@@ -1954,6 +2196,9 @@ def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
                 "message": None, "published_at": None}
         full.update(state)
         _update_clip_publish(job_id, clip_id, platform, full)
+        # Series 6: a successful publish joins the feedback dataset.
+        if full.get("status") == "published":
+            _record_publish(job_id, clip_id, platform, full.get("url"))
 
     job = _get_job(job_id)
     clip = next((c for c in (job or {}).get("clips", []) if c["clip_id"] == clip_id), None)
@@ -2313,6 +2558,9 @@ def select_candidates(job_id: str, payload: SelectRequest) -> JobOut:
     if unknown:
         raise HTTPException(422, f"Unknown candidate id(s): {', '.join(unknown)}")
     selected = [by_id[cid] for cid in payload.candidate_ids]
+    # Series 6: the pick itself is training data — one row per
+    # candidate, picked AND rejected, snapshotted at decision time.
+    _record_review_decisions(job, payload.candidate_ids)
     _update_job(job_id, status="running", step="Rendering", error=None)
     threading.Thread(target=_run_selection_render, args=(job_id, selected),
                      daemon=True, name=f"select-{job_id}").start()
@@ -2460,6 +2708,29 @@ def get_insights() -> dict:
     return _insights_summary()
 
 
+# ── Series 6: feedback dataset access ────────────────────────────────────────
+@app.get("/api/feedback/summary")
+def feedback_summary() -> dict:
+    """Dataset counts: total rows, per-type counts, the review
+    selected/rejected split, and how many distinct clips carry an
+    outcome (performance) label. See feedback.py + web/README.md."""
+    return feedback.summary()
+
+
+@app.get("/api/feedback/export")
+def feedback_export():
+    """Download the whole feedback dataset as JSONL (one event per
+    line). An empty dataset downloads as an empty file. Same auth
+    posture as every other /api route (the Series 4 gate)."""
+    if feedback.FEEDBACK_FILE.exists():
+        return FileResponse(feedback.FEEDBACK_FILE,
+                            media_type="application/x-ndjson",
+                            filename="feedback.jsonl")
+    return Response(
+        content="", media_type="application/x-ndjson",
+        headers={"Content-Disposition": 'attachment; filename="feedback.jsonl"'})
+
+
 # ── YouTube stats refresh (fetch_stats.py's mechanism) ───────────────────────
 def _youtube_stats_via_fetch_stats(video_ids: list[str]) -> Optional[dict]:
     """Fetch statistics for the given video ids using
@@ -2547,6 +2818,7 @@ def refresh_stats(job_id: str) -> JobOut:
                                   "run pipeline/youtube_auth.py to sign in again.")
         return _job_out(_get_job(job_id) or job)
 
+    refreshed: list[tuple[dict, dict]] = []
     with _store_lock:
         jobs = _load_jobs()
         stored = jobs.get(job_id)
@@ -2556,7 +2828,11 @@ def refresh_stats(job_id: str) -> JobOut:
                             if cid == clip["clip_id"]), None)
                 if vid and vid in fetched:
                     clip["stats"] = fetched[vid]
+                    refreshed.append((dict(clip), fetched[vid]))
             _save_jobs(jobs)
+    # Series 6: refreshed stats are the dataset's outcome labels.
+    for _clip, _stats in refreshed:
+        _record_performance(job_id, _clip, _stats)
     _update_job(job_id, stats_status="done", stats_message=None)
     return _job_out(_get_job(job_id) or job)
 

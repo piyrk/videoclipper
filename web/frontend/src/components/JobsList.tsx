@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { deleteJob, getInsights, listClients, listJobs } from '../api'
-import type { Client, Insights, Job, JobStatus } from '../api'
+import { deleteJob, getFeedbackSummary, getInsights, listClients, listJobs } from '../api'
+import type { Client, FeedbackSummary, Insights, Job, JobStatus } from '../api'
 import { ProgressBar } from './Progress'
 import { celebrateJob } from './Celebration'
 
@@ -61,6 +61,8 @@ const PATTERN_LABELS: Record<string, string> = {
  * pattern, with sample sizes — the data behind the opt-in scoring bias. */
 function InsightsCard() {
   const [insights, setInsights] = useState<Insights | null>(null)
+  // Series 6: feedback-dataset size, shown as one line in this card.
+  const [feedbackSummary, setFeedbackSummary] = useState<FeedbackSummary | null>(null)
 
   useEffect(() => {
     let live = true
@@ -72,6 +74,13 @@ function InsightsCard() {
         .catch(() => {
           /* insights are best-effort UI; the jobs list matters more */
         })
+      getFeedbackSummary()
+        .then((d) => {
+          if (live) setFeedbackSummary(d)
+        })
+        .catch(() => {
+          /* the training-data line is best-effort too */
+        })
     }
     load()
     const t = setInterval(load, 15000)
@@ -82,6 +91,11 @@ function InsightsCard() {
   }, [])
 
   if (!insights) return null
+
+  const labelledExamples = feedbackSummary
+    ? (feedbackSummary.by_type.review_decision ?? 0) +
+      (feedbackSummary.by_type.auto_outcome ?? 0)
+    : 0
 
   return (
     <div className="card surface-tint mt-6 p-5">
@@ -121,6 +135,14 @@ function InsightsCard() {
               : 'No pattern qualifies for the scoring bias yet (needs a bucket at 1.5× the overall average from at least 3 clips).'}
           </p>
         </>
+      )}
+      {feedbackSummary && (
+        <p className="mt-3 border-t border-ink/10 pt-3 font-mono text-xs text-ink-muted">
+          Training data: {labelledExamples} labelled example
+          {labelledExamples === 1 ? '' : 's'}
+          {feedbackSummary.labelled_clips > 0 &&
+            ` · ${feedbackSummary.labelled_clips} clip${feedbackSummary.labelled_clips === 1 ? '' : 's'} with outcomes`}
+        </p>
       )}
     </div>
   )

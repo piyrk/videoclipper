@@ -16,6 +16,11 @@ used only for the reaction-spike heuristic (`detect_reaction`): a sharp
 loudness rise in a candidate's last 40%, preceded by a brief quiet dip,
 is flagged on the clip as "reaction". It is a heuristic signal for the
 review UI — not a laughter detector — and never changes any score here.
+
+Series 6 adds opt-in visual signals (--visual-signals, computed by
+visual_signals.py): each selected clip gains "scene_cuts_per_min" and
+"expression" keys (null when a signal is unavailable). Without the flag
+the keys are absent and output is byte-identical to before.
 """
 import argparse, json, math, re, statistics
 from pathlib import Path
@@ -369,7 +374,8 @@ def _snap_edges(words: list, start_i: int, end_i: int,
 
 def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
                     top_n: int = 7, energy: list = None,
-                    insight_boost: str = None, energy_fine: list = None) -> list:
+                    insight_boost: str = None, energy_fine: list = None,
+                    visual: dict = None) -> list:
     words = transcript["words"]
     if not words:
         return []
@@ -462,6 +468,22 @@ def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
         for c in selected:
             c["reaction"] = detect_reaction(energy_fine, c["start"], c["end"])
 
+    # Series 6: visual signals on the FINAL ranges, only when a visual
+    # context was supplied ({"cuts": [...]|None, "sampler": obj|None}).
+    # Keys are absent otherwise — output unchanged. Never fatal: any
+    # failure inside attach leaves the plain scored clips.
+    if visual is not None:
+        try:
+            import visual_signals
+            visual_signals.attach_visual_signals(
+                selected, cuts=visual.get("cuts"),
+                sampler=visual.get("sampler"))
+        except Exception as exc:
+            print(f"[Score][WARN] Visual signals failed ({exc}) — continuing without them")
+            for c in selected:
+                c.setdefault("scene_cuts_per_min", None)
+                c.setdefault("expression", None)
+
     # Clean up internal fields
     for c in selected:
         c.pop("word_start_idx", None)
@@ -484,6 +506,12 @@ if __name__ == "__main__":
                         help="Series 3, opt-in: multiply the score of candidates whose "
                              "opening matches this pattern (question/number/statement) "
                              "by 1.25. Absent = scoring exactly as before.")
+    parser.add_argument("--visual-signals", action="store_true",
+                        help="Series 6, opt-in: add scene_cuts_per_min (ffmpeg scene "
+                             "detection, cached beside the transcript cache) and "
+                             "expression (MediaPipe FaceMesh geometry heuristic) to "
+                             "each selected clip. Requires --video. Absent = output "
+                             "exactly as before.")
     args = parser.parse_args()
 
     with open(args.transcript, encoding="utf-8") as f:
@@ -500,9 +528,40 @@ if __name__ == "__main__":
             # Series 5: the fine track only feeds the reaction heuristic.
             energy_fine = compute_energy_track_fine(args.video)
 
+    # Series 6 visual context — built only when explicitly requested.
+    # The cuts list is cached beside the transcript cache and recomputed
+    # only when the source changes; the FaceMesh sampler is lazy and
+    # budget-capped (see visual_signals.py). Every failure degrades to
+    # null signals, never to a failed run.
+    visual = None
+    if args.visual_signals:
+        if not args.video:
+            print("[Score][WARN] --visual-signals needs --video — skipping visual signals")
+        else:
+            import visual_signals
+            transcript_path = Path(args.transcript)
+            stem = transcript_path.name
+            if stem.endswith("_transcript.json"):
+                stem = stem[: -len("_transcript.json")]
+            else:
+                stem = transcript_path.stem
+            cuts_cache = transcript_path.with_name(f"{stem}_cuts.json")
+            cuts = visual_signals.load_cuts_cache(cuts_cache, args.video)
+            if cuts is None:
+                cuts = visual_signals.detect_scene_cuts(args.video)
+                if cuts is not None:
+                    visual_signals.save_cuts_cache(cuts_cache, args.video, cuts)
+                    print(f"[Score] Scene cuts detected: {len(cuts)} (cached → {cuts_cache.name})")
+                else:
+                    print("[Score][WARN] Scene-cut detection unavailable — cuts signal null")
+            else:
+                print(f"[Score] Scene cuts from cache: {len(cuts)} ({cuts_cache.name})")
+            visual = {"cuts": cuts,
+                      "sampler": visual_signals.FrameSampler(args.video)}
+
     clips = find_best_clips(transcript, args.min_duration, args.max_duration, args.top_n,
                             energy=energy, insight_boost=args.insight_boost,
-                            energy_fine=energy_fine)
+                            energy_fine=energy_fine, visual=visual)
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as f:

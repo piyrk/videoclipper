@@ -281,6 +281,9 @@ def _score_params(args) -> dict:
         # of the cache key — a boosted run must never reuse (or poison)
         # an unboosted cached result, and vice versa.
         "insight_boost": getattr(args, "insight_boost", None),
+        # Series 6: visual signals add keys to the scored output, so the
+        # flag is part of the cache key for the same reason.
+        "visual_signals": bool(getattr(args, "visual_signals", False)),
     }
 
 
@@ -487,6 +490,12 @@ Examples:
                              "(when the platform exposes one) into "
                              "<output-dir>/heatmap.json. Adds --write-info-json "
                              "to the download. URL input only; default off.")
+    parser.add_argument("--visual-signals", action="store_true",
+                        help="Series 6: pass --visual-signals to the scorer so "
+                             "each candidate gains scene_cuts_per_min + "
+                             "expression keys (best-effort; null when a signal "
+                             "is unavailable). Default off — scoring output is "
+                             "unchanged without it.")
     args = parser.parse_args()
 
     t_start = time.time()
@@ -607,6 +616,8 @@ Examples:
             # Series 3 insight bias — passed only when explicitly set, so
             # the scorer invocation is identical to before by default.
             *(["--insight-boost", args.insight_boost] if args.insight_boost else []),
+            # Series 6 visual signals — same opt-in pattern.
+            *(["--visual-signals"] if args.visual_signals else []),
             # Pack B: lets the scorer add its audio-energy component; if the
             # audio can't be decoded it falls back to text-only scoring.
             # Pack C15: in two-pass mode this is the audio file — PyAV

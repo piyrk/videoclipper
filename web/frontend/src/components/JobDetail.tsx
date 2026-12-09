@@ -32,6 +32,46 @@ function TagChip({ tags }: { tags: CandidateTags }) {
   )
 }
 
+const RUBRIC_AXES: { key: 'hook' | 'standalone' | 'payoff' | 'replay'; label: string; hint: string }[] = [
+  { key: 'hook', label: 'Hook', hint: 'Pull of the first 3 seconds' },
+  { key: 'standalone', label: 'Standalone', hint: 'Makes sense without the full video' },
+  { key: 'payoff', label: 'Payoff', hint: 'Satisfying peak or ending inside the clip' },
+  { key: 'replay', label: 'Replay', hint: 'Would rewatch or share' },
+]
+
+/** Series 6: the LLM rubric as four mini labelled bars (candidates
+ * only — finished clips keep just their category tag). Axes the model
+ * didn't grade are skipped; no rubric at all renders nothing. */
+function RubricBars({ tags }: { tags: CandidateTags }) {
+  const rubric = tags.rubric
+  if (!rubric) return null
+  const axes = RUBRIC_AXES.filter((a) => rubric[a.key] != null)
+  if (axes.length === 0) return null
+  return (
+    <span className="mt-2.5 block max-w-sm space-y-1">
+      {axes.map(({ key, label, hint }) => {
+        const value = rubric[key] as number
+        return (
+          <span key={key} className="flex items-center gap-2" title={hint}>
+            <span className="w-[4.7rem] shrink-0 font-mono text-[10px] uppercase tracking-wide text-ink-muted">
+              {label}
+            </span>
+            <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-ink/10">
+              <span
+                className="block h-full rounded-full bg-[linear-gradient(90deg,#34d399,#047857)]"
+                style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
+              />
+            </span>
+            <span className="w-6 shrink-0 text-right font-mono text-[11px] text-ink-muted">
+              {Math.round(value)}
+            </span>
+          </span>
+        )
+      })}
+    </span>
+  )
+}
+
 const PUBLISH_PLATFORMS: { key: PublishPlatform; label: string }[] = [
   { key: 'youtube', label: 'YouTube' },
   { key: 'instagram', label: 'Instagram' },
@@ -448,7 +488,9 @@ function CandidatesPanel({
                   )}
                   {(cand.tags ||
                     cand.signals.reaction ||
-                    cand.signals.replay_heat != null) && (
+                    cand.signals.replay_heat != null ||
+                    (cand.signals.expression != null &&
+                      cand.signals.expression >= 60)) && (
                     <span className="mt-2 flex flex-wrap items-center gap-1.5">
                       {cand.tags && <TagChip tags={cand.tags} />}
                       {cand.signals.reaction && (
@@ -467,6 +509,15 @@ function CandidatesPanel({
                           Replay heat {Math.round(cand.signals.replay_heat * 100)}%
                         </span>
                       )}
+                      {cand.signals.expression != null &&
+                        cand.signals.expression >= 60 && (
+                          <span
+                            className="rounded-full bg-rose-100 px-2 py-0.5 font-mono text-[11px] font-medium text-rose-900"
+                            title="Face-expression energy from landmark geometry (mouth/brow movement) — a heuristic signal, not emotion recognition"
+                          >
+                            Expressive · {Math.round(cand.signals.expression)}
+                          </span>
+                        )}
                     </span>
                   )}
                   {cand.tags?.reason && (
@@ -474,6 +525,7 @@ function CandidatesPanel({
                       {cand.tags.reason}
                     </span>
                   )}
+                  {cand.tags && <RubricBars tags={cand.tags} />}
                 </span>
               </label>
             </li>
