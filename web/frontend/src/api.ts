@@ -18,6 +18,7 @@ export interface Clip {
   duration: number
   filename: string
   size_mb: number | null
+  tracking_mode: string | null
 }
 
 export interface Job {
@@ -32,6 +33,23 @@ export interface Job {
   finished_at: number | null
   options: JobOptions
   clips: Clip[]
+  video_id: string | null
+  thumbnail_url: string | null
+  embed_url: string | null
+  steps: string[]
+  step_index: number
+  step_label: string | null
+  elapsed_seconds: number
+}
+
+/** Client-side twin of the backend parser — used only for the live
+ * thumbnail preview on the New Job form. Returns null if unparseable. */
+export function parseYouTubeId(url: string): string | null {
+  const m =
+    /youtube\.com\/watch\?[^#]*\bv=([A-Za-z0-9_-]{11})/.exec(url) ??
+    /youtube\.com\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/.exec(url) ??
+    /youtu\.be\/([A-Za-z0-9_-]{11})/.exec(url)
+  return m ? m[1] : null
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {

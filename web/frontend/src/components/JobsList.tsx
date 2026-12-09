@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { deleteJob, listJobs } from '../api'
 import type { Job, JobStatus } from '../api'
+import { ProgressBar } from './Progress'
 
 const STATUS_STYLES: Record<JobStatus, string> = {
   queued: 'bg-amber-100 text-amber-900',
@@ -78,6 +79,21 @@ export default function JobsList({ onOpen }: Props) {
         <ul className="mt-6 space-y-3">
           {jobs.map((job) => (
             <li key={job.id} className="card flex flex-wrap items-center gap-3 p-4">
+              {job.thumbnail_url ? (
+                <img
+                  src={job.thumbnail_url}
+                  alt=""
+                  loading="lazy"
+                  className="aspect-video w-24 shrink-0 rounded-md object-cover"
+                />
+              ) : (
+                <span className="flex aspect-video w-24 shrink-0 items-center justify-center rounded-md bg-ink/5 text-ink-faint">
+                  <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+                    <rect x="3" y="5" width="18" height="14" rx="2" />
+                    <path d="M10 9.5v5l4.5-2.5z" fill="currentColor" stroke="none" />
+                  </svg>
+                </span>
+              )}
               <div className="min-w-0 flex-1">
                 <p className="truncate font-medium" title={job.source}>
                   {job.source}
@@ -86,6 +102,9 @@ export default function JobsList({ onOpen }: Props) {
                   {job.source_type} · {new Date(job.created_at * 1000).toLocaleString()} ·{' '}
                   {job.clips.length} clip{job.clips.length === 1 ? '' : 's'}
                 </p>
+                {(job.status === 'running' || job.status === 'queued') && (
+                  <ProgressBar job={job} className="mt-2 max-w-xs" />
+                )}
                 {job.status === 'failed' && job.error && (
                   <p className="mt-1 line-clamp-2 text-sm text-red-800">{job.error}</p>
                 )}

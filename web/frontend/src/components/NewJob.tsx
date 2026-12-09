@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { createUploadJob, createYouTubeJob } from '../api'
+import { createUploadJob, createYouTubeJob, parseYouTubeId } from '../api'
 import type { Job } from '../api'
 
 interface Props {
@@ -35,6 +35,7 @@ export default function NewJob({ onCreated }: Props) {
   }
 
   const canSubmit = !busy && (mode === 'youtube' ? url.trim().length > 0 : file !== null)
+  const previewId = mode === 'youtube' ? parseYouTubeId(url.trim()) : null
 
   return (
     <section className="card mx-auto max-w-2xl p-6 sm:p-8">
@@ -132,6 +133,20 @@ export default function NewJob({ onCreated }: Props) {
             </select>
           </div>
         </div>
+
+        {previewId && (
+          <figure>
+            <img
+              src={`https://i.ytimg.com/vi/${previewId}/hqdefault.jpg`}
+              alt="Thumbnail of the video that will be clipped"
+              className="aspect-video w-full rounded-lg border border-ink/10 object-cover"
+              loading="lazy"
+            />
+            <figcaption className="mt-1.5 font-mono text-xs text-ink-muted">
+              This video will be clipped into Shorts.
+            </figcaption>
+          </figure>
+        )}
 
         {error && (
           <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-red-800">

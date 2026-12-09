@@ -20,6 +20,8 @@ Run:
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -72,6 +74,10 @@ class ClipOut(BaseModel):
     duration: float
     filename: str
     size_mb: Optional[float] = None
+    # How the clip was framed, from render_summary.json: "MediaPipe Face
+    # Tracked", "Blurred Background Fill (1080x1920)" or "Existing Render".
+    # Shown as a badge in the UI so a fallback is visible, not silent.
+    tracking_mode: Optional[str] = None
 
 
 class JobOut(BaseModel):
@@ -86,6 +92,86 @@ class JobOut(BaseModel):
     finished_at: Optional[float] = None
     options: JobOptions
     clips: list[ClipOut] = []
+    # YouTube presentation (null for uploads / unparseable URLs)
+    video_id: Optional[str] = None
+    thumbnail_url: Optional[str] = None
+    embed_url: Optional[str] = None
+    # Step-based progress (the pipeline exposes no percentages)
+    steps: list[str] = []
+    step_index: int = -1  # -1 queued · 0..len-1 current step · len(steps) done
+    step_label: Optional[str] = None  # raw label from pipeline_state.json
+    elapsed_seconds: float = 0.0
+
+
+# ── YouTube helpers ──────────────────────────────────────────────────────────
+_YT_PATTERNS = (
+    re.compile(r"youtube\.com/watch\?[^#]*\bv=([A-Za-z0-9_-]{11})"),
+    re.compile(r"youtube\.com/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})"),
+    re.compile(r"youtu\.be/([A-Za-z0-9_-]{11})"),
+)
+
+
+def parse_youtube_id(url: str) -> Optional[str]:
+    """Extract the 11-char video id from watch / youtu.be / shorts URLs.
+    Extra params (e.g. &list=…) are ignored."""
+    for pattern in _YT_PATTERNS:
+        m = pattern.search(url or "")
+        if m:
+            return m.group(1)
+    return None
+
+
+def _youtube_fields(url: str) -> dict:
+    vid = parse_youtube_id(url)
+    if not vid:
+        return {"video_id": None, "thumbnail_url": None, "embed_url": None}
+    return {
+        "video_id": vid,
+        "thumbnail_url": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        "embed_url": f"https://www.youtube-nocookie.com/embed/{vid}",
+    }
+
+
+# ── Progress model ───────────────────────────────────────────────────────────
+# Canonical step labels shown in the UI. Aligned with what the pipeline
+# actually writes to pipeline_state.json (run_pipeline.py, current_step 1..5):
+#   1 "Ingesting" · 2 "Transcribing (faster-whisper)" ·
+#   3 "Scoring clip candidates" · 4 "Rendering 9:16 Shorts" ·
+#   5 "Cleaning up" (→ surfaced here as "Finalizing") ·
+#   complete: "Complete". Failure labels ("Download failed",
+#   "Transcription failed", "Scoring failed", "Rendering failed",
+#   "Input file not found") map back to the step they belong to.
+PIPELINE_STEPS = ["Ingesting", "Transcribing", "Scoring", "Rendering", "Finalizing"]
+
+
+def _step_index_for(raw_label: Optional[str], status: str) -> int:
+    if status == "done":
+        return len(PIPELINE_STEPS)
+    if status == "queued":
+        return -1
+    if not raw_label:
+        return 0 if status == "running" else -1
+    label = raw_label.lower()
+    if "complete" in label:
+        return len(PIPELINE_STEPS)
+    if "cleaning" in label or "finaliz" in label:
+        return 4
+    if "render" in label:
+        return 3
+    if "scor" in label:
+        return 2
+    if "transcri" in label:
+        return 1
+    # "Ingesting", "Starting", "Download failed", "Input file not found", …
+    return 0
+
+
+def _elapsed_seconds(job: dict) -> float:
+    start = job.get("started_at") or job.get("created_at")
+    if not start:
+        return 0.0
+    end = job.get("finished_at") or time.time()
+    return round(max(0.0, end - start), 1)
 
 
 # ── Job store (JSON file + lock) ─────────────────────────────────────────────
@@ -124,7 +210,16 @@ def _get_job(job_id: str) -> Optional[dict]:
 
 
 def _job_out(job: dict) -> JobOut:
-    return JobOut(**{k: job[k] for k in JobOut.model_fields if k in job})
+    data = {k: job[k] for k in JobOut.model_fields if k in job}
+    if job.get("source_type") == "youtube":
+        # Derive presentation fields if an older record doesn't store them.
+        stored = {k: job.get(k) for k in ("video_id", "thumbnail_url", "embed_url")}
+        data.update(stored if stored["video_id"] else _youtube_fields(job.get("source", "")))
+    data["steps"] = PIPELINE_STEPS
+    data["step_index"] = _step_index_for(job.get("step"), job.get("status", "queued"))
+    data["step_label"] = job.get("step")
+    data["elapsed_seconds"] = _elapsed_seconds(job)
+    return JobOut(**data)
 
 
 # ── Pipeline execution (single worker, sequential) ───────────────────────────
@@ -180,6 +275,7 @@ def _collect_clips(job_id: str) -> list[dict]:
             "duration": float(c.get("duration", 0)),
             "filename": c["filename"],
             "size_mb": c.get("size_mb"),
+            "tracking_mode": c.get("tracking_mode"),
         })
     return clips
 
@@ -204,11 +300,21 @@ def _run_job(job_id: str) -> None:
 
     _update_job(job_id, status="running", started_at=time.time(), step="Starting")
     log_path = LOG_DIR / f"{job_id}.log"
+    # Force UTF-8 in the child: on Windows the default console encoding
+    # (cp1252/charmap) crashes the pipeline the moment it — or yt-dlp /
+    # faster-whisper — prints a non-ASCII character (✓, emoji, …), killing
+    # the job instantly with exit code 1. PYTHONUTF8/PYTHONIOENCODING make
+    # the manual `set PYTHONUTF8=1` workaround unnecessary, and decoding the
+    # pipe as UTF-8 with errors="replace" protects this parent too.
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     try:
         with open(log_path, "w", encoding="utf-8") as log:
             proc = subprocess.Popen(
-                cmd, cwd=str(REPO_ROOT),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                cmd, cwd=str(REPO_ROOT), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
             )
             assert proc.stdout is not None
             for line in proc.stdout:  # stream to log; poll state file for step
@@ -218,8 +324,9 @@ def _run_job(job_id: str) -> None:
                     _update_job(job_id, step=step)
             return_code = proc.wait()
     except Exception as exc:  # subprocess failed to even start
+        # Keep the last step ("Starting") so the UI can show where it died.
         _update_job(job_id, status="failed", finished_at=time.time(),
-                    error=f"Could not start pipeline: {exc}", step=None)
+                    error=f"Could not start pipeline: {exc}")
         return
 
     if return_code == 0:
@@ -233,7 +340,8 @@ def _run_job(job_id: str) -> None:
             tail = " | ".join(lines[-3:])[:500]
         except OSError:
             pass
-        _update_job(job_id, status="failed", finished_at=time.time(), step=None,
+        # Keep the last live step so the stepper can mark where it failed.
+        _update_job(job_id, status="failed", finished_at=time.time(),
                     error=f"Pipeline exited with code {return_code}. {tail}")
 
 
@@ -286,6 +394,7 @@ async def create_job(request: Request) -> JobOut:
     """Create a job. Accepts JSON (youtube) or multipart form (upload)."""
     content_type = request.headers.get("content-type", "")
     source_path: Optional[str] = None
+    yt_fields = {"video_id": None, "thumbnail_url": None, "embed_url": None}
 
     if content_type.startswith("multipart/form-data"):
         form = await request.form()
@@ -322,12 +431,14 @@ async def create_job(request: Request) -> JobOut:
         source = payload.url
         source_type = "youtube"
         options = payload.options
+        yt_fields = _youtube_fields(source)
 
     job = {
         "id": job_id,
         "source_type": source_type,
         "source": source,
         "source_path": source_path,
+        **yt_fields,
         "status": "queued",
         "step": None,
         "error": None,

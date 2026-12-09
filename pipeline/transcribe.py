@@ -58,20 +58,32 @@ def transcribe(input_path: str, output_path: str, model_size: str = "base", lang
     compute_type = "float16" if device == "cuda" else "int8"
     print(f"[Transcribe] Compute device: {device.upper()} ({compute_type})")
 
-    print(f"[Transcribe] Loading faster-whisper '{model_size}' on {device.upper()} ({compute_type})...")
-    model = WhisperModel(model_size, device=device, compute_type=compute_type)
+    def _attempt(dev, ctype):
+        print(f"[Transcribe] Loading faster-whisper '{model_size}' on {dev.upper()} ({ctype})...")
+        m = WhisperModel(model_size, device=dev, compute_type=ctype)
+        print(f"[Transcribe] Transcribing with word timestamps (beam_size=1, VAD filter enabled)...")
+        segs, inf = m.transcribe(
+            str(audio_source),
+            language=language,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=400),
+            beam_size=1,
+        )
+        # Materialise inside the attempt: a missing cuBLAS/cuDNN DLL only
+        # surfaces when the encoder actually runs, not at model load.
+        return list(segs), inf
 
-    print(f"[Transcribe] Transcribing with word timestamps (beam_size=1, VAD filter enabled)...")
     t0 = time.time()
-
-    segments, info = model.transcribe(
-        str(audio_source),
-        language=language,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=400),
-        beam_size=1,
-    )
+    try:
+        segments, info = _attempt(device, compute_type)
+    except RuntimeError as e:
+        msg = str(e).lower()
+        if device == "cuda" and ("cublas" in msg or "cudnn" in msg or "cuda" in msg):
+            print(f"[Transcribe] ⚠️ CUDA failed ({e}). Falling back to CPU (int8) — slower, but it will complete.")
+            segments, info = _attempt("cpu", "int8")
+        else:
+            raise
 
     total_duration = info.duration or 1
     print(f"[Transcribe] Detected language: {info.language.upper()} (confidence: {info.language_probability:.2f})")

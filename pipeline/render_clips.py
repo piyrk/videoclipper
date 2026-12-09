@@ -158,9 +158,14 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
     frames_read = 0
     frames_with_face = 0
 
+    # Full-range model (model_selection=1): tuned for faces up to ~5 m away,
+    # i.e. a speaker who is small in a wide tutorial / slide shot. The
+    # short-range model (0) only reliably finds large, close-up faces, so a
+    # talking-head video with slides routinely fell through to the blur
+    # fallback even though a real face was on screen.
     try:
         mp_face = mp.solutions.face_detection
-        with mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.5) as detector:
+        with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
             for t in sample_times:
                 cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
                 ret, frame = cap.read()
@@ -236,11 +241,19 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
         )
         cmd += ["-vf", vf]
     else:
+        # Blur-background fill: the blurred source fills the whole 9:16
+        # frame, and the foreground shows the ENTIRE source frame letterboxed
+        # inside it (scaled to the 1080 width, centred vertically), with the
+        # blur visible above and below. The old filter scaled the foreground
+        # to the full 1920 height instead (scale=-2:1080), which made it
+        # 1920 px wide on a 1080 px canvas — FFmpeg's centred overlay then
+        # cropped ~420 px off the left AND the right, so slide text and the
+        # speaker at the frame edges were cut out of every fallback clip.
         vf = (
             f"[0:v]split=2[bg][fg];"
             f"[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
             f"crop=1080:1920,boxblur=25:5[blurred];"
-            f"[fg]scale=-2:1080[scaled];"
+            f"[fg]scale=1080:-2[scaled];"
             f"[blurred][scaled]overlay=(W-w)/2:(H-h)/2,"
             f"ass={ass_filter_path}[outv]"
         )
@@ -314,7 +327,7 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         if crop:
             print(f"[Render] Face found at x={crop['x']}, y={crop['y']} — smart crop enabled")
         else:
-            print(f"[Render] No face detected — using blurred center-crop fallback")
+            print(f"[Render] No face detected — using blurred-background fill (full frame letterboxed)")
 
         # Output filename
         out_name = f"{video_stem}_clip{idx:02d}_score{score_str}.mp4"

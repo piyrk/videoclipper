@@ -24,6 +24,17 @@ assert r.status_code == 202
 job_id = r.json()["id"]
 assert r.json()["status"] in ("queued", "running")
 
+# v2 fields: YouTube presentation + step progress model
+created = r.json()
+assert created["video_id"] == "INVALID0000", created["video_id"]
+assert created["thumbnail_url"] == "https://i.ytimg.com/vi/INVALID0000/hqdefault.jpg"
+assert created["embed_url"] == "https://www.youtube-nocookie.com/embed/INVALID0000"
+assert created["steps"] == ["Ingesting", "Transcribing", "Scoring", "Rendering", "Finalizing"]
+assert created["step_index"] in (-1, 0), created["step_index"]
+assert "step_label" in created
+assert isinstance(created["elapsed_seconds"], (int, float)) and created["elapsed_seconds"] >= 0
+print("v2 fields OK -> video_id:", created["video_id"], "| steps:", created["steps"])
+
 status = None
 for _ in range(60):  # up to ~2 min for the pipeline to fail on its own
     time.sleep(2)
@@ -39,6 +50,8 @@ assert r.status_code == 200 and any(j["id"] == job_id for j in r.json())
 
 job = client.get(f"/api/jobs/{job_id}").json()
 print("job error (expected pipeline failure):", (job["error"] or "")[:160])
+assert job["video_id"] == "INVALID0000" and job["steps"] and job["elapsed_seconds"] >= 0
+print("failed-job v2 fields OK -> step_index:", job["step_index"], "| elapsed:", job["elapsed_seconds"])
 
 r = client.delete(f"/api/jobs/{job_id}")
 print("DELETE /api/jobs/{id} ->", r.status_code)
