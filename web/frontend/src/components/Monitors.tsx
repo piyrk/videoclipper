@@ -163,7 +163,7 @@ export default function Monitors({ onOpen }: Props) {
   return (
     <section className="mx-auto max-w-4xl">
       <p className="eyebrow">Automation</p>
-      <h1 className="mt-2 text-3xl font-semibold tracking-tight">Monitors &amp; live</h1>
+      <h1 className="mt-2 text-4xl font-bold tracking-tight">Monitors &amp; live</h1>
       <p className="mt-2 text-ink-muted">
         Watch channels for new uploads and clip livestreams as they air.
         Nothing here runs on its own by default: monitors only flag new
@@ -180,15 +180,15 @@ export default function Monitors({ onOpen }: Props) {
       <div className="card mt-6 p-5">
         <p className="eyebrow">Live mode</p>
         {activeSession ? (
-          <div className="mt-3">
+          <div className="stage mt-3 p-4 text-white sm:p-5">
             <p className="font-medium">
-              <span className="mr-2 inline-flex items-center gap-1.5 rounded-full bg-red-100 px-2.5 py-1 font-mono text-xs font-medium text-red-900">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" aria-hidden />
+              <span className="mr-2 inline-flex items-center gap-1.5 rounded-full bg-red-500/90 px-2.5 py-1 font-mono text-xs font-medium text-white shadow-[0_0_0_1px_rgba(255,255,255,0.15),0_6px_16px_-6px_rgba(220,38,38,0.8)]">
+                <span className="status-dot" aria-hidden />
                 {activeSession.status}
               </span>
               <span className="break-all">{activeSession.url}</span>
             </p>
-            <p className="mt-2 font-mono text-xs text-ink-muted">
+            <p className="num mt-2 text-xs text-white/65">
               {activeSession.windows_done} window
               {activeSession.windows_done === 1 ? '' : 's'} clipped ·{' '}
               {Math.round(activeSession.processed_until)}s processed · started{' '}
@@ -220,7 +220,7 @@ export default function Monitors({ onOpen }: Props) {
             >
               {busyKey === `stop:${activeSession.id}` ? 'Stopping…' : 'Stop session'}
             </button>
-            <p className="mt-2 text-sm text-ink-muted">
+            <p className="mt-2 text-sm text-white/60">
               Stopping processes one last window if at least 60s is unclipped.
             </p>
           </div>
@@ -423,13 +423,13 @@ export default function Monitors({ onOpen }: Props) {
 
       {/* ── Monitor list ─────────────────────────────────────────────── */}
       {monitors.length === 0 ? (
-        <div className="card mt-6 p-8 text-center text-ink-muted">
+        <div className="empty-state mt-6">
           No monitors yet. Add a channel above to get started.
         </div>
       ) : (
         <ul className="mt-6 space-y-3">
           {monitors.map((m) => (
-            <li key={m.id} className="card p-4">
+            <li key={m.id} className="card card-hover p-4 sm:p-5">
               <div className="flex flex-wrap items-center gap-3">
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-medium" title={m.channel_input}>
@@ -504,7 +504,7 @@ export default function Monitors({ onOpen }: Props) {
                   </p>
                   <ul className="mt-2 space-y-2">
                     {m.pending_videos.map((v) => (
-                      <li key={v.video_id} className="flex flex-wrap items-center gap-3">
+                      <li key={v.video_id} className="flex flex-wrap items-center gap-3 rounded-xl bg-brand-50/60 px-3 py-2 ring-1 ring-brand-700/10 transition-[background-color] duration-200 hover:bg-brand-50">
                         <span className="min-w-0 flex-1 truncate text-sm" title={v.title ?? v.url}>
                           {v.title ?? v.url}
                         </span>

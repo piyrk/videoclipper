@@ -3,6 +3,8 @@ import { apiUrl, clipFileUrl, generateText, getJob, publishClip, refreshStats, s
 import type { CandidateTags, Clip, Job, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
+import Waveform from './Waveform'
+import { celebrateJob } from './Celebration'
 
 const CATEGORY_LABELS: Record<string, string> = {
   comedy: 'Comedy',
@@ -10,6 +12,14 @@ const CATEGORY_LABELS: Record<string, string> = {
   shocking: 'Shocking',
   insightful: 'Insightful',
   general: 'General',
+}
+
+/** Restyle: colour-coded score pill classes (presentation only — the
+ * score value itself is untouched). Works on the 0..100 scale. */
+function scorePillClass(score100: number): string {
+  if (score100 >= 70) return 'score-pill score-high'
+  if (score100 >= 45) return 'score-pill score-mid'
+  return 'score-pill score-low'
 }
 
 /** Series 5: the scene-tag chip (category + fit score) shown on
@@ -402,10 +412,10 @@ function CandidatesPanel({
           return (
             <li key={cand.candidate_id}>
               <label
-                className={`flex cursor-pointer gap-3 rounded-lg border p-3.5 transition ${
+                className={`flex cursor-pointer gap-3 rounded-xl border p-4 shadow-[0_1px_2px_rgba(28,42,33,0.04)] transition-[border-color,background-color,box-shadow,transform] duration-200 ease-out ${
                   checked
-                    ? 'border-brand-700 bg-brand-50'
-                    : 'border-ink/10 bg-white hover:border-ink/25'
+                    ? 'border-brand-700 bg-[linear-gradient(160deg,#ecfdf5,#ffffff)] shadow-lift'
+                    : 'border-ink/10 bg-white hover:-translate-y-px hover:border-ink/25 hover:shadow-lift'
                 }`}
               >
                 <input
@@ -420,7 +430,7 @@ function CandidatesPanel({
                       {cand.hook_title}
                     </span>
                     <span
-                      className="rounded-full bg-brand-100 px-2.5 py-1 font-mono text-xs font-medium text-brand-800"
+                      className={scorePillClass(cand.final_score)}
                       title="Final score — the hook score re-weighted for your focus, tags and signals"
                     >
                       {cand.final_score.toFixed(0)}
@@ -470,7 +480,7 @@ function CandidatesPanel({
           )
         })}
       </ul>
-      <div className="sticky bottom-4 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-ink/10 bg-white/95 p-3 shadow-sm backdrop-blur">
+      <div className="sticky bottom-4 mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-ink/10 bg-white/95 p-3 shadow-lift backdrop-blur">
         <button type="button" className="btn-secondary" onClick={selectTopN}>
           Select top {Math.min(wanted, candidates.length)}
         </button>
@@ -502,6 +512,169 @@ function CandidatesPanel({
   )
 }
 
+/** Extras pack — THEATER MODE. A full-screen lightbox over the clip
+ * grid: the 9:16 player large on a blurred dark backdrop, and a side
+ * panel that reuses the card's OWN sections (AiTextSection,
+ * PublishControls, TrimControls) with the card's OWN handlers and
+ * pending state — no business logic is duplicated; the clip object is
+ * the same polled record the card renders. Closes on backdrop click,
+ * the ✕ button, or Escape; focus lands on ✕ on open and returns to
+ * the invoking element on close. */
+function TheaterOverlay({
+  job,
+  clip,
+  publishPending,
+  textBusy,
+  trimPending,
+  onPublish,
+  onSaveText,
+  onTrim,
+  onClose,
+}: {
+  job: Job
+  clip: Clip
+  publishPending: string | null
+  textBusy: boolean
+  trimPending: string | null
+  onPublish: (clipId: string, platform: PublishPlatform) => void
+  onSaveText: (
+    clipId: string,
+    text: { title: string; description: string; hashtags: string[] },
+  ) => void
+  onTrim: (clipId: string, startDelta: number, endDelta: number) => void
+  onClose: () => void
+}) {
+  const closeRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null
+    closeRef.current?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.body.style.overflow = prevOverflow
+      previouslyFocused?.focus?.()
+    }
+  }, [onClose])
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/85 p-3 backdrop-blur-md sm:p-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Theater mode: ${clip.title}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+    >
+      <div className="flex max-h-full w-full max-w-5xl flex-col gap-4 overflow-y-auto lg:flex-row lg:overflow-visible">
+        {/* Player stage */}
+        <div className="stage relative mx-auto flex w-full max-w-[440px] shrink-0 items-center overflow-hidden lg:mx-0">
+          <video
+            className="aspect-[9/16] max-h-[86vh] w-full object-cover"
+            src={clipFileUrl(job.id, clip.clip_id)}
+            poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
+            controls
+            autoPlay
+            playsInline
+          />
+          <span className={`${scorePillClass(clip.score * 100)} absolute right-3 top-3 z-10`}>
+            {Math.round(clip.score * 100)}
+          </span>
+        </div>
+
+        {/* Action panel — same sections, same handlers as the card */}
+        <div className="card max-h-[86vh] w-full overflow-y-auto p-5 lg:w-[380px] lg:shrink-0">
+          <div className="flex items-start gap-2">
+            <h2 className="min-w-0 flex-1 text-lg font-semibold leading-snug">{clip.title}</h2>
+            <button
+              ref={closeRef}
+              type="button"
+              aria-label="Close theater mode"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-ink/15 bg-white text-ink transition-[border-color,color,box-shadow,transform] duration-200 hover:-translate-y-px hover:border-brand-700 hover:text-brand-700 hover:shadow-lift active:translate-y-px"
+              onClick={onClose}
+            >
+              <svg viewBox="0 0 12 12" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+                <path d="M2 2l8 8M10 2l-8 8" strokeLinecap="round" />
+              </svg>
+            </button>
+          </div>
+          <p className="num mt-1 text-xs text-ink-muted">
+            {clip.duration.toFixed(0)}s
+            {clip.size_mb != null ? ` · ${clip.size_mb.toFixed(1)} MB` : ''}
+          </p>
+          {clip.stats && (
+            <p className="num mt-1 text-xs text-ink-muted">
+              {clip.stats.views.toLocaleString()} views
+              {clip.stats.likes != null ? ` · ${clip.stats.likes.toLocaleString()} likes` : ''}
+              {clip.stats.comments != null
+                ? ` · ${clip.stats.comments.toLocaleString()} comments`
+                : ''}
+            </p>
+          )}
+          {clip.tracking_mode && (
+            <p className="mt-2">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11px] font-medium ${
+                  clip.tracking_mode.includes('Face Tracked')
+                    ? 'bg-brand-100 text-brand-800'
+                    : 'bg-ink/5 text-ink-muted'
+                }`}
+                title={clip.tracking_mode}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    clip.tracking_mode.includes('Face Tracked') ? 'bg-brand-700' : 'bg-ink-faint'
+                  }`}
+                  aria-hidden
+                />
+                {clip.tracking_mode.includes('Face Tracked')
+                  ? 'Face tracked'
+                  : clip.tracking_mode.includes('Blurred')
+                    ? 'Blurred background'
+                    : 'Previously rendered'}
+              </span>
+            </p>
+          )}
+          {clip.tags && (
+            <p className="mt-2 flex flex-wrap items-center gap-1.5">
+              <TagChip tags={clip.tags} />
+              {clip.tags.reason && (
+                <span className="text-xs italic text-ink-muted">{clip.tags.reason}</span>
+              )}
+            </p>
+          )}
+          <Waveform src={clipFileUrl(job.id, clip.clip_id)} className="mt-3" />
+          <a
+            className="btn-primary mt-3 w-full"
+            href={clipFileUrl(job.id, clip.clip_id)}
+            download={clip.filename}
+          >
+            Download clip
+          </a>
+          {clip.thumbnail_url && (
+            <a
+              className="mt-2 block text-center text-xs font-medium text-brand-700 hover:underline"
+              href={apiUrl(clip.thumbnail_url)}
+              download
+            >
+              Download thumbnail
+            </a>
+          )}
+          <AiTextSection clip={clip} saving={textBusy} onSave={onSaveText} />
+          <PublishControls clip={clip} pendingKey={publishPending} onPublish={onPublish} />
+          <TrimControls clip={clip} pending={trimPending === clip.clip_id} onTrim={onTrim} />
+        </div>
+      </div>
+    </div>
+  )
+}
+
 interface Props {
   jobId: string
   onBack: () => void
@@ -514,8 +687,8 @@ function SourceCard({ job }: { job: Job }) {
 
   if (job.source_type === 'youtube' && job.embed_url) {
     return (
-      <div className="card mt-5 overflow-hidden">
-        <div className="relative aspect-video w-full bg-ink">
+      <div className="stage mt-5 overflow-hidden p-2.5 pb-0">
+        <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-black">
           {play ? (
             <iframe
               className="absolute inset-0 h-full w-full"
@@ -538,8 +711,8 @@ function SourceCard({ job }: { job: Job }) {
                   className="absolute inset-0 h-full w-full object-cover"
                 />
               )}
-              <span className="absolute inset-0 flex items-center justify-center bg-ink/20 transition group-hover:bg-ink/30">
-                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-brand-700 text-white shadow-lg transition group-hover:scale-105">
+              <span className="absolute inset-0 flex items-center justify-center bg-ink/20 transition-[background-color] duration-200 group-hover:bg-ink/30">
+                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-[linear-gradient(135deg,#10b981,#047857)] text-white shadow-glow transition-transform duration-200 ease-out group-hover:scale-110">
                   <svg viewBox="0 0 24 24" className="ml-1 h-7 w-7" fill="currentColor" aria-hidden>
                     <path d="M8 5.5v13l11-6.5z" />
                   </svg>
@@ -548,7 +721,7 @@ function SourceCard({ job }: { job: Job }) {
             </button>
           )}
         </div>
-        <p className="truncate px-4 py-3 font-mono text-xs text-ink-muted" title={job.source}>
+        <p className="truncate px-2 py-3 font-mono text-xs text-white/60" title={job.source}>
           Source · {job.source}
         </p>
       </div>
@@ -557,7 +730,7 @@ function SourceCard({ job }: { job: Job }) {
 
   return (
     <div className="card mt-5 flex items-center gap-4 p-5">
-      <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-700">
+      <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-[linear-gradient(135deg,#ecfdf5,#d1fae5)] text-brand-700 shadow-[inset_0_0_0_1px_rgba(4,120,87,0.15)]">
         <svg viewBox="0 0 24 24" className="h-7 w-7" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
           <rect x="3" y="5" width="18" height="14" rx="2" />
           <path d="M10 9.5v5l4.5-2.5z" fill="currentColor" stroke="none" />
@@ -581,6 +754,11 @@ export default function JobDetail({ jobId, onBack }: Props) {
   const [trimPending, setTrimPending] = useState<string | null>(null)
   const [statsBusy, setStatsBusy] = useState(false)
   const [selectBusy, setSelectBusy] = useState(false)
+  // Extras pack: theater mode shows one clip full-screen. Only the id
+  // is stored — the clip object is re-derived from the polled job on
+  // every render, so publish/AI/trim state stays live inside the
+  // lightbox exactly as on the card.
+  const [theaterClipId, setTheaterClipId] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -709,6 +887,26 @@ export default function JobDetail({ jobId, onBack }: Props) {
     return () => clearInterval(t)
   }, [active, refresh])
 
+  // Extras pack: celebrate the active → done/failed crossing of the
+  // job being watched (toast; confetti only on done — celebrateJob
+  // handles both, and fires at most once per job per session).
+  const prevStatus = useRef<Job['status'] | null>(null)
+  useEffect(() => {
+    if (!job) return
+    const prev = prevStatus.current
+    prevStatus.current = job.status
+    if (
+      (prev === 'running' || prev === 'queued') &&
+      (job.status === 'done' || job.status === 'failed')
+    ) {
+      celebrateJob(job, job.status, () => {
+        document
+          .getElementById('clips-grid')
+          ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      })
+    }
+  }, [job])
+
   // Tick the elapsed clock every second while the job is active, anchored
   // to the server's elapsed_seconds at the last fetch.
   const anchor = useRef({ elapsed: 0, at: Date.now() })
@@ -725,6 +923,13 @@ export default function JobDetail({ jobId, onBack }: Props) {
     ? anchor.current.elapsed + (active ? (Date.now() - anchor.current.at) / 1000 : 0)
     : 0
 
+  // The theater clip is looked up fresh from the polled job each render
+  // (null once the job/clip disappears), never a stale copy.
+  const theaterClip =
+    job && theaterClipId
+      ? (job.clips.find((c) => c.clip_id === theaterClipId) ?? null)
+      : null
+
   return (
     <section className="mx-auto max-w-6xl">
       <button type="button" className="btn-secondary" onClick={onBack}>
@@ -736,12 +941,23 @@ export default function JobDetail({ jobId, onBack }: Props) {
           {error}
         </p>
       )}
-      {!job && !error && <p className="mt-6 text-ink-muted">Loading…</p>}
+      {!job && !error && (
+        <div className="mt-6" role="status" aria-label="Loading job">
+          <div className="skeleton h-8 w-2/3" />
+          <div className="skeleton mt-4 aspect-video w-full" />
+          <div className="mt-5 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="skeleton aspect-[9/16]" />
+            <div className="skeleton aspect-[9/16]" />
+            <div className="skeleton hidden aspect-[9/16] lg:block" />
+          </div>
+          <p className="sr-only">Loading…</p>
+        </div>
+      )}
 
       {job && (
         <>
           <div className="mt-5 flex flex-wrap items-center gap-3">
-            <h1 className="min-w-0 flex-1 truncate text-2xl font-semibold tracking-tight" title={job.source}>
+            <h1 className="min-w-0 flex-1 truncate text-3xl font-bold tracking-tight" title={job.source}>
               {job.source}
             </h1>
             <StatusBadge status={job.status} step={job.step} />
@@ -824,7 +1040,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
           )}
 
           {job.status === 'done' && job.clips.length > 0 && (
-            <div className="card mt-6 flex flex-wrap items-center gap-3 p-4">
+            <div className="card surface-tint mt-6 flex flex-wrap items-center gap-3 p-4">
               <div className="min-w-0 flex-1">
                 <p className="font-medium">AI titles &amp; descriptions</p>
                 <p className="text-sm text-ink-muted">
@@ -889,27 +1105,66 @@ export default function JobDetail({ jobId, onBack }: Props) {
               </div>
             )}
 
-          <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+          <div id="clips-grid" className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {job.clips.map((clip) => (
-              <article key={clip.clip_id} className="card overflow-hidden">
-                <video
-                  className="aspect-[9/16] w-full bg-ink object-cover"
-                  src={clipFileUrl(job.id, clip.clip_id)}
-                  poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
-                  controls
-                  preload="metadata"
-                />
-                <div className="p-4">
-                  <div className="flex items-start gap-2">
-                    <h2 className="min-w-0 flex-1 font-medium leading-snug">{clip.title}</h2>
-                    <span className="rounded-full bg-brand-100 px-2.5 py-1 font-mono text-xs font-medium text-brand-800">
-                      {Math.round(clip.score * 100)}
-                    </span>
+              <article key={clip.clip_id} className="card card-hover group overflow-hidden">
+                {/* Video-first media hero: the 9:16 preview IS the card.
+                    Score pill sits on the media; a gradient scrim at the
+                    bottom carries the hook title + duration (kept clear
+                    of the native control bar). Hovering starts a muted
+                    preview; leaving pauses only a hover-started preview,
+                    never a playback the user started themselves. */}
+                <div className="stage relative overflow-hidden rounded-none shadow-none">
+                  <video
+                    className="aspect-[9/16] w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.02]"
+                    src={clipFileUrl(job.id, clip.clip_id)}
+                    poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
+                    controls
+                    preload="metadata"
+                    playsInline
+                    onMouseEnter={(e) => {
+                      const v = e.currentTarget
+                      if (v.paused) {
+                        v.dataset.hoverPlay = '1'
+                        v.muted = true
+                        void v.play().catch(() => {})
+                      }
+                    }}
+                    onMouseLeave={(e) => {
+                      const v = e.currentTarget
+                      if (v.dataset.hoverPlay) {
+                        delete v.dataset.hoverPlay
+                        v.pause()
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label="Open in theater mode"
+                    title="Theater mode"
+                    className="absolute left-3 top-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-black/55 px-3 font-mono text-[11px] font-medium text-white shadow-sm backdrop-blur-sm transition-[background-color,transform] duration-200 hover:scale-[1.04] hover:bg-black/70"
+                    onClick={() => setTheaterClipId(clip.clip_id)}
+                  >
+                    <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden>
+                      <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    Theater
+                  </button>
+                  <span className={`${scorePillClass(clip.score * 100)} absolute right-3 top-3 z-10`}>
+                    {Math.round(clip.score * 100)}
+                  </span>
+                  <div className="media-scrim pointer-events-none absolute inset-x-0 bottom-0 z-10 p-4 pb-12">
+                    <h2 className="line-clamp-2 font-semibold leading-snug text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.45)]">
+                      {clip.title}
+                    </h2>
+                    <p className="num mt-1 text-xs text-white/75">
+                      {clip.duration.toFixed(0)}s
+                      {clip.size_mb != null ? ` · ${clip.size_mb.toFixed(1)} MB` : ''}
+                    </p>
                   </div>
-                  <p className="mt-1 font-mono text-xs text-ink-muted">
-                    {clip.duration.toFixed(0)}s
-                    {clip.size_mb != null ? ` · ${clip.size_mb.toFixed(1)} MB` : ''}
-                  </p>
+                </div>
+                <div className="p-4">
+                  <Waveform src={clipFileUrl(job.id, clip.clip_id)} className="mb-2" />
                   {clip.stats && (
                     <p className="mt-1 font-mono text-xs text-ink-muted">
                       {clip.stats.views.toLocaleString()} views
@@ -986,6 +1241,20 @@ export default function JobDetail({ jobId, onBack }: Props) {
               </article>
             ))}
           </div>
+
+          {theaterClip && (
+            <TheaterOverlay
+              job={job}
+              clip={theaterClip}
+              publishPending={publishPending}
+              textBusy={textBusy}
+              trimPending={trimPending}
+              onPublish={(clipId, platform) => void handlePublish(clipId, platform)}
+              onSaveText={(clipId, text) => void handleSaveText(clipId, text)}
+              onTrim={(clipId, sd, ed) => void handleTrim(clipId, sd, ed)}
+              onClose={() => setTheaterClipId(null)}
+            />
+          )}
         </>
       )}
     </section>

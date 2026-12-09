@@ -5,6 +5,7 @@ import JobDetail from './components/JobDetail'
 import Monitors from './components/Monitors'
 import Clients from './components/Clients'
 import Login from './components/Login'
+import { CelebrationToasts } from './components/Celebration'
 import { fetchMe, logout, setUnauthorizedHandler } from './api'
 import type { AuthState, Job } from './api'
 
@@ -61,10 +62,18 @@ export default function App() {
 
   return (
     <div className="min-h-screen">
-      <header className="border-b border-ink/10 bg-paper">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-4 sm:px-6">
-          <p className="text-xl font-bold tracking-tight">
-            Universal <span className="text-brand-700">Clipper</span>
+      <header className="sticky top-0 z-40 border-b border-ink/10 bg-paper/85 shadow-[0_1px_0_rgba(255,255,255,0.7)_inset,0_12px_32px_-24px_rgba(28,42,33,0.35)] backdrop-blur-md">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-3 px-4 py-3.5 sm:px-6">
+          <p className="flex items-center gap-2.5 text-xl font-bold tracking-tight">
+            <span
+              className="flex h-9 w-9 items-center justify-center rounded-xl bg-[linear-gradient(135deg,#10b981_0%,#047857_60%,#065f46_100%)] shadow-glow"
+              aria-hidden
+            >
+              <svg viewBox="0 0 24 24" className="ml-0.5 h-[18px] w-[18px]" fill="white">
+                <path d="M8 5.5v13l11-6.5z" />
+              </svg>
+            </span>
+            Universal <span className="-ml-1.5 bg-[linear-gradient(120deg,#059669,#047857)] bg-clip-text text-transparent">Clipper</span>
           </p>
           {!gated && (
             <nav className="ml-auto flex gap-2" aria-label="Main">
@@ -110,9 +119,13 @@ export default function App() {
         </div>
       </header>
 
-      <main className="px-4 py-8 sm:px-6">
+      <main className="px-4 py-8 sm:px-6 sm:py-10">
         {auth === null ? (
-          <p className="mt-6 text-center text-ink-muted">Loading…</p>
+          <div className="mx-auto max-w-2xl" role="status" aria-label="Loading">
+            <div className="skeleton h-8 w-48" />
+            <div className="skeleton mt-4 h-40 w-full" />
+            <p className="sr-only">Loading…</p>
+          </div>
         ) : gated ? (
           <Login onLoggedIn={setAuth} />
         ) : (
@@ -128,9 +141,14 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-ink/10 py-6 text-center font-mono text-xs text-ink-muted">
+      <footer className="border-t border-ink/10 bg-white/40 py-6 text-center font-mono text-xs text-ink-muted">
         Universal Clipper — long videos in, vertical Shorts out.
       </footer>
+
+      {/* Job-complete toasts + confetti (extras pack). Views that poll
+          job statuses fire celebrateJob() on active→done/failed
+          transitions; this host only renders what they send. */}
+      <CelebrationToasts />
     </div>
   )
 }

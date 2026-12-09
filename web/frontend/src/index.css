@@ -5,33 +5,131 @@
 @layer base {
   body {
     @apply bg-paper text-ink font-sans antialiased;
+    /* Very subtle dealt tint so the light chrome feels layered, not flat:
+       a whisper of emerald top-left and warm paper falloff. */
+    background-image:
+      radial-gradient(720px 320px at 12% -80px, rgba(4, 120, 87, 0.07), transparent 70%),
+      radial-gradient(900px 420px at 88% -120px, rgba(16, 185, 129, 0.05), transparent 70%),
+      linear-gradient(180deg, #fdfcf9 0%, #faf9f6 320px);
+    background-attachment: fixed;
   }
   /* Visible focus ring everywhere — never outline-none without a replacement */
   :focus-visible {
     outline: 2px solid #047857;
     outline-offset: 2px;
   }
+  ::selection {
+    background: rgba(4, 120, 87, 0.18);
+  }
+  /* Reduced motion: every decorative animation/transition in the restyle
+     rests. Functional state still changes instantly. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
 }
 
 @layer components {
+  /* Primary action: emerald gradient, soft emerald shadow, hover lift,
+     press-down. Transitions name their properties — never transition-all. */
   .btn-primary {
-    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-brand-700 px-5 py-2.5
-      font-medium text-white transition hover:bg-brand-800 active:translate-y-px
-      disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl px-5 py-2.5
+      font-medium text-white shadow-[0_1px_2px_rgba(4,120,87,0.35),0_10px_20px_-10px_rgba(4,120,87,0.55)]
+      transition-[background-color,box-shadow,transform] duration-200 ease-out
+      hover:-translate-y-px hover:shadow-[0_2px_4px_rgba(4,120,87,0.35),0_16px_28px_-10px_rgba(4,120,87,0.6)]
+      active:translate-y-px active:shadow-[0_1px_2px_rgba(4,120,87,0.35)]
+      disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0;
+    background-image: linear-gradient(135deg, #059669 0%, #047857 55%, #065f46 100%);
+  }
+  .btn-primary:hover {
+    background-image: linear-gradient(135deg, #10b981 0%, #059669 55%, #047857 100%);
   }
   .btn-secondary {
-    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-ink/15
-      bg-white px-5 py-2.5 font-medium text-ink transition hover:border-brand-700 hover:text-brand-700
-      active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50;
+    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-ink/15
+      bg-white px-5 py-2.5 font-medium text-ink shadow-[0_1px_2px_rgba(28,42,33,0.05)]
+      transition-[border-color,color,box-shadow,transform,background-color] duration-200 ease-out
+      hover:-translate-y-px hover:border-brand-700 hover:text-brand-700 hover:shadow-lift
+      active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0;
   }
+  /* Layered surface: hairline border + two-layer soft shadow, one radius
+     step larger than before. */
   .card {
-    @apply rounded-xl border border-ink/10 bg-white shadow-[0_1px_2px_rgba(28,42,33,0.05)];
+    @apply rounded-2xl border border-ink/10 bg-white shadow-card;
+  }
+  /* A card the pointer can act on: gentle lift + deeper shadow on hover. */
+  .card-hover {
+    @apply transition-[box-shadow,transform,border-color] duration-200 ease-out
+      hover:-translate-y-0.5 hover:border-ink/15 hover:shadow-lift;
+  }
+  /* The dark cinematic stage: video/player surfaces sit on deep ink so
+     the content glows against the light chrome. */
+  .stage {
+    @apply rounded-2xl bg-ink shadow-stage;
+    background-image:
+      radial-gradient(640px 260px at 50% -40px, rgba(16, 185, 129, 0.16), transparent 70%),
+      linear-gradient(180deg, #243528 0%, #1c2a21 45%, #131e17 100%);
   }
   .field {
-    @apply min-h-[44px] w-full rounded-lg border border-ink/15 bg-white px-3.5 py-2.5 text-ink
-      placeholder:text-ink-faint;
+    @apply min-h-[44px] w-full rounded-xl border border-ink/15 bg-white px-3.5 py-2.5 text-ink
+      shadow-[inset_0_1px_2px_rgba(28,42,33,0.04)]
+      transition-[border-color,box-shadow] duration-200 ease-out
+      placeholder:text-ink-faint hover:border-ink/25
+      focus:border-brand-600 focus:shadow-[0_0_0_3px_rgba(4,120,87,0.15)];
   }
   .eyebrow {
     @apply font-mono text-xs font-medium uppercase tracking-[0.14em] text-brand-700;
+  }
+  /* Section surface: a very subtle tinted panel grouping related fields. */
+  .surface-tint {
+    @apply rounded-2xl border border-brand-700/10 p-4 sm:p-5;
+    background-image: linear-gradient(160deg, rgba(236, 253, 245, 0.75), rgba(250, 249, 246, 0.4));
+  }
+  /* Friendly empty state: dashed panel, one line, consistent everywhere. */
+  .empty-state {
+    @apply rounded-2xl border-2 border-dashed border-ink/15 bg-white/60 p-8 text-center text-ink-muted;
+  }
+  /* Loading placeholder shimmer (used only where a loading state exists). */
+  .skeleton {
+    @apply animate-shimmer rounded-xl bg-[linear-gradient(90deg,rgba(28,42,33,0.06)_25%,rgba(28,42,33,0.12)_50%,rgba(28,42,33,0.06)_75%)] bg-[length:800px_100%];
+  }
+  /* Colour-coded score pill that sits ON clip media. Score is data, the
+     colour is presentation: emerald = strong, amber = mid, neutral = low. */
+  .score-pill {
+    @apply inline-flex items-center rounded-full px-2.5 py-1 font-mono text-xs font-semibold shadow-sm backdrop-blur-sm;
+  }
+  .score-high {
+    @apply bg-brand-600/95 text-white;
+  }
+  .score-mid {
+    @apply bg-amber-400/95 text-amber-950;
+  }
+  .score-low {
+    @apply bg-white/85 text-ink-soft;
+  }
+  /* Gradient scrim at the bottom of clip media: carries title + duration. */
+  .media-scrim {
+    background-image: linear-gradient(
+      180deg,
+      transparent 0%,
+      rgba(10, 18, 13, 0.35) 45%,
+      rgba(10, 18, 13, 0.88) 100%
+    );
+  }
+  /* Small status dot with a soft pulse for live/running states. */
+  .status-dot {
+    @apply h-1.5 w-1.5 animate-pulse rounded-full bg-current;
+  }
+}
+
+@layer utilities {
+  /* Numbers everywhere: tabular mono so counts never jitter. */
+  .num {
+    @apply font-mono tabular-nums;
   }
 }

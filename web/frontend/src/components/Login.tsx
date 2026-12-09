@@ -35,9 +35,17 @@ export default function Login({ onLoggedIn }: Props) {
   }
 
   return (
-    <section className="card mx-auto mt-10 max-w-md p-6 sm:p-8">
-      <p className="eyebrow">Admin access</p>
-      <h1 className="mt-2 text-2xl font-semibold tracking-tight">
+    <section className="card mx-auto mt-10 max-w-md p-6 shadow-lift sm:p-8">
+      <span
+        className="flex h-11 w-11 items-center justify-center rounded-xl bg-[linear-gradient(135deg,#10b981_0%,#047857_60%,#065f46_100%)] shadow-glow"
+        aria-hidden
+      >
+        <svg viewBox="0 0 24 24" className="ml-0.5 h-5 w-5" fill="white">
+          <path d="M8 5.5v13l11-6.5z" />
+        </svg>
+      </span>
+      <p className="eyebrow mt-5">Admin access</p>
+      <h1 className="mt-2 text-3xl font-bold tracking-tight">
         This Clipper is password-protected
       </h1>
       <p className="mt-2 text-ink-muted">

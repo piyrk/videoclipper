@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { deleteJob, getInsights, listClients, listJobs } from '../api'
 import type { Client, Insights, Job, JobStatus } from '../api'
 import { ProgressBar } from './Progress'
+import { celebrateJob } from './Celebration'
 
 /** Series 4: the workspace chip shown on job rows/headers. */
 export function ClientBadge({ job }: { job: Job }) {
@@ -26,9 +27,7 @@ export function StatusBadge({ status, step }: { status: JobStatus; step?: string
     <span
       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-xs font-medium ${STATUS_STYLES[status]}`}
     >
-      {status === 'running' && (
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" aria-hidden />
-      )}
+      {status === 'running' && <span className="status-dot" aria-hidden />}
       {status === 'awaiting_selection' ? 'awaiting selection' : status}
       {status === 'running' && step ? ` · ${step}` : ''}
     </span>
@@ -85,7 +84,7 @@ function InsightsCard() {
   if (!insights) return null
 
   return (
-    <div className="card mt-6 p-5">
+    <div className="card surface-tint mt-6 p-5">
       <p className="eyebrow">Performance insights</p>
       {insights.total_clips_with_stats === 0 ? (
         <p className="mt-2 text-sm text-ink-muted">
@@ -139,14 +138,31 @@ export default function JobsList({ onOpen }: Props) {
   const [clients, setClients] = useState<Client[]>([])
   const [clientFilter, setClientFilter] = useState('all')
 
+  // Extras pack: remember the last-seen status per job so a poll that
+  // observes an active → done/failed crossing can fire the celebration
+  // toast (celebrateJob itself guarantees once-per-job-per-session).
+  // The first load only seeds the map — nothing celebrates on arrival.
+  const prevStatusById = useRef(new Map<string, JobStatus>())
+
   const refresh = useCallback(async () => {
     try {
-      setJobs(await listJobs())
+      const data = await listJobs()
+      for (const job of data) {
+        const prev = prevStatusById.current.get(job.id)
+        prevStatusById.current.set(job.id, job.status)
+        if (
+          (prev === 'running' || prev === 'queued') &&
+          (job.status === 'done' || job.status === 'failed')
+        ) {
+          celebrateJob(job, job.status, () => onOpen(job))
+        }
+      }
+      setJobs(data)
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not reach the backend')
     }
-  }, [])
+  }, [onOpen])
 
   useEffect(() => {
     listClients()
@@ -179,10 +195,37 @@ export default function JobsList({ onOpen }: Props) {
     await refresh()
   }
 
+  // Header stats — derived only from the jobs this component already
+  // fetched; no extra requests.
+  const totalClips = jobs.reduce((n, j) => n + j.clips.length, 0)
+  const totalPublished = jobs.reduce(
+    (n, j) =>
+      n +
+      j.clips.filter(
+        (c) =>
+          c.publish.youtube.status === 'published' ||
+          c.publish.instagram.status === 'published',
+      ).length,
+    0,
+  )
+
   return (
     <section className="mx-auto max-w-4xl">
       <p className="eyebrow">Jobs</p>
-      <h1 className="mt-2 text-3xl font-semibold tracking-tight">Your clipping jobs</h1>
+      <h1 className="mt-2 text-4xl font-bold tracking-tight">Your clipping jobs</h1>
+      {jobs.length > 0 && (
+        <p className="mt-4 flex flex-wrap gap-2" aria-label="Totals">
+          <span className="inline-flex items-center gap-2 rounded-full border border-ink/10 bg-white px-3.5 py-1.5 text-sm shadow-card">
+            Jobs <span className="num font-semibold text-brand-800">{jobs.length}</span>
+          </span>
+          <span className="inline-flex items-center gap-2 rounded-full border border-ink/10 bg-white px-3.5 py-1.5 text-sm shadow-card">
+            Clips made <span className="num font-semibold text-brand-800">{totalClips}</span>
+          </span>
+          <span className="inline-flex items-center gap-2 rounded-full border border-ink/10 bg-white px-3.5 py-1.5 text-sm shadow-card">
+            Published <span className="num font-semibold text-brand-800">{totalPublished}</span>
+          </span>
+        </p>
+      )}
 
       {error && (
         <p role="alert" className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-red-800">
@@ -215,26 +258,26 @@ export default function JobsList({ onOpen }: Props) {
       )}
 
       {jobs.length === 0 && !error ? (
-        <div className="card mt-6 p-8 text-center text-ink-muted">
+        <div className="empty-state mt-6">
           No jobs yet. Start one from the “New Job” tab.
         </div>
       ) : visibleJobs.length === 0 ? (
-        <div className="card mt-6 p-8 text-center text-ink-muted">
+        <div className="empty-state mt-6">
           No jobs for this client yet.
         </div>
       ) : (
         <ul className="mt-6 space-y-3">
           {visibleJobs.map((job) => (
-            <li key={job.id} className="card flex flex-wrap items-center gap-3 p-4">
+            <li key={job.id} className="card card-hover group flex flex-wrap items-center gap-3 p-4">
               {job.thumbnail_url ? (
                 <img
                   src={job.thumbnail_url}
                   alt=""
                   loading="lazy"
-                  className="aspect-video w-24 shrink-0 rounded-md object-cover"
+                  className="aspect-video w-28 shrink-0 rounded-lg object-cover shadow-[0_6px_16px_-8px_rgba(28,42,33,0.45)] ring-1 ring-ink/10 transition-transform duration-200 ease-out group-hover:scale-[1.03]"
                 />
               ) : (
-                <span className="flex aspect-video w-24 shrink-0 items-center justify-center rounded-md bg-ink/5 text-ink-faint">
+                <span className="flex aspect-video w-28 shrink-0 items-center justify-center rounded-lg bg-ink text-ink-faint ring-1 ring-ink/10">
                   <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
                     <rect x="3" y="5" width="18" height="14" rx="2" />
                     <path d="M10 9.5v5l4.5-2.5z" fill="currentColor" stroke="none" />

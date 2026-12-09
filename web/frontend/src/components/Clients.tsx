@@ -117,7 +117,7 @@ export default function Clients() {
   return (
     <section className="mx-auto max-w-4xl">
       <p className="eyebrow">Workspaces</p>
-      <h1 className="mt-2 text-3xl font-semibold tracking-tight">Clients</h1>
+      <h1 className="mt-2 text-4xl font-bold tracking-tight">Clients</h1>
       <p className="mt-2 text-ink-muted">
         A client is the brand or channel owner whose videos you clip. Their
         default caption style is applied to new jobs and monitors, and you
@@ -197,13 +197,13 @@ export default function Clients() {
       </form>
 
       {clients.length === 0 ? (
-        <div className="card mt-6 p-8 text-center text-ink-muted">
+        <div className="empty-state mt-6">
           No clients yet. Jobs without a client are simply “personal”.
         </div>
       ) : (
         <ul className="mt-6 space-y-3">
           {clients.map((client) => (
-            <li key={client.id} className="card p-4">
+            <li key={client.id} className="card card-hover p-4 sm:p-5">
               {editId === client.id ? (
                 <div className="space-y-4">
                   <div className="grid gap-4 sm:grid-cols-2">
@@ -283,7 +283,7 @@ export default function Clients() {
               ) : (
                 <div className="flex flex-wrap items-center gap-3">
                   <span
-                    className="h-8 w-8 shrink-0 rounded-md border border-ink/10"
+                    className="h-10 w-10 shrink-0 rounded-xl border border-ink/10 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.35),0_4px_10px_-4px_rgba(28,42,33,0.4)]"
                     style={{ backgroundColor: client.default_brand_color ?? '#ffff00' }}
                     title={`Brand colour ${client.default_brand_color ?? 'default'}`}
                     aria-hidden

@@ -96,9 +96,9 @@ export default function NewJob({ onCreated }: Props) {
   const previewId = mode === 'youtube' ? parseYouTubeId(url.trim()) : null
 
   return (
-    <section className="card mx-auto max-w-2xl p-6 sm:p-8">
+    <section className="card mx-auto max-w-2xl overflow-hidden p-6 sm:p-8">
       <p className="eyebrow">New job</p>
-      <h1 className="mt-2 text-3xl font-semibold tracking-tight">
+      <h1 className="mt-2 text-4xl font-bold tracking-tight">
         Turn a long video into Shorts
       </h1>
       <p className="mt-2 text-ink-muted">
@@ -258,7 +258,8 @@ export default function NewJob({ onCreated }: Props) {
           </div>
         </div>
 
-        <div className="grid gap-5 sm:grid-cols-2">
+        <div className="surface-tint">
+          <div className="grid gap-5 sm:grid-cols-2">
           <div>
             <label htmlFor="focus" className="mb-1.5 block font-medium">
               Focus
@@ -319,16 +320,17 @@ export default function NewJob({ onCreated }: Props) {
             </span>
           </label>
         </div>
+        </div>
 
         {previewId && (
-          <figure>
+          <figure className="stage overflow-hidden p-2.5">
             <img
               src={`https://i.ytimg.com/vi/${previewId}/hqdefault.jpg`}
               alt="Thumbnail of the video that will be clipped"
-              className="aspect-video w-full rounded-lg border border-ink/10 object-cover"
+              className="aspect-video w-full rounded-xl object-cover"
               loading="lazy"
             />
-            <figcaption className="mt-1.5 font-mono text-xs text-ink-muted">
+            <figcaption className="px-1.5 pb-1 pt-2.5 font-mono text-xs text-white/70">
               This video will be clipped into Shorts.
             </figcaption>
           </figure>

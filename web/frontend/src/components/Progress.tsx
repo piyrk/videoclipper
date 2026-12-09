@@ -27,7 +27,7 @@ export function progressFraction(
 export function ProgressBar({ job, className = '' }: { job: Job; className?: string }) {
   return (
     <div
-      className={`h-2 overflow-hidden rounded-full bg-ink/10 ${className}`}
+      className={`h-2.5 overflow-hidden rounded-full bg-ink/10 shadow-[inset_0_1px_2px_rgba(28,42,33,0.12)] ${className}`}
       role="progressbar"
       aria-valuemin={0}
       aria-valuemax={job.steps.length}
@@ -35,9 +35,16 @@ export function ProgressBar({ job, className = '' }: { job: Job; className?: str
       aria-label="Pipeline progress"
     >
       <div
-        className="h-full rounded-full bg-brand-600 transition-[width] duration-700"
+        className="relative h-full overflow-hidden rounded-full bg-[linear-gradient(90deg,#059669,#10b981)] transition-[width] duration-700 ease-out"
         style={{ width: `${progressFraction(job) * 100}%` }}
-      />
+      >
+        {job.status === 'running' && (
+          <span
+            className="absolute inset-y-0 w-2/5 animate-bar-sheen bg-[linear-gradient(90deg,transparent,rgba(255,255,255,0.45),transparent)]"
+            aria-hidden
+          />
+        )}
+      </div>
     </div>
   )
 }
@@ -62,11 +69,11 @@ export function Stepper({ job }: { job: Job }) {
           <li key={label} className={`flex items-start ${i < job.steps.length - 1 ? 'flex-1' : ''}`}>
             <div className="flex flex-col items-center gap-1.5">
               <span
-                className={`flex h-7 w-7 items-center justify-center rounded-full border-2 font-mono text-xs font-medium ${
+                className={`flex h-8 w-8 items-center justify-center rounded-full border-2 font-mono text-xs font-medium transition-[background-color,border-color,color,box-shadow] duration-200 ${
                   done
-                    ? 'border-brand-700 bg-brand-700 text-white'
+                    ? 'border-brand-700 bg-brand-700 text-white shadow-[0_4px_10px_-4px_rgba(4,120,87,0.6)]'
                     : current
-                      ? 'border-brand-700 bg-brand-50 text-brand-800'
+                      ? 'animate-step-ping border-brand-700 bg-brand-50 text-brand-800'
                       : failedHere
                         ? 'border-red-500 bg-red-50 text-red-700'
                         : 'border-ink/15 bg-white text-ink-faint'
@@ -92,7 +99,7 @@ export function Stepper({ job }: { job: Job }) {
             </div>
             {i < job.steps.length - 1 && (
               <span
-                className={`mx-2 mt-3.5 h-0.5 flex-1 rounded ${i < job.step_index || job.status === 'done' ? 'bg-brand-600' : 'bg-ink/10'}`}
+                className={`mx-2 mt-4 h-0.5 flex-1 rounded ${i < job.step_index || job.status === 'done' ? 'bg-[linear-gradient(90deg,#047857,#10b981)]' : 'bg-ink/10'}`}
                 aria-hidden
               />
             )}
