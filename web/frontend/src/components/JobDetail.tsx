@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { clipFileUrl, getJob, publishClip } from '../api'
+import { apiUrl, clipFileUrl, generateText, getJob, publishClip, trimClip, updateClipText } from '../api'
 import type { Clip, Job, PublishPlatform } from '../api'
 import { StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
@@ -92,6 +92,235 @@ function PublishControls({
   )
 }
 
+/** AI publish text for a clip: generated title/description/hashtags with
+ * an inline editor. The publish flow prefers this text when present. */
+function AiTextSection({
+  clip,
+  saving,
+  onSave,
+}: {
+  clip: Clip
+  saving: boolean
+  onSave: (
+    clipId: string,
+    text: { title: string; description: string; hashtags: string[] },
+  ) => void
+}) {
+  const ai = clip.ai_text
+  const [editing, setEditing] = useState(false)
+  const [title, setTitle] = useState('')
+  const [description, setDescription] = useState('')
+  const [tags, setTags] = useState('')
+
+  function startEdit() {
+    setTitle(ai.title ?? clip.title)
+    setDescription(ai.description ?? '')
+    setTags((ai.hashtags ?? []).join(' '))
+    setEditing(true)
+  }
+
+  function save() {
+    onSave(clip.clip_id, {
+      title: title.trim(),
+      description: description.trim(),
+      hashtags: tags.split(/[\s,]+/).map((t) => t.replace(/^#/, '')).filter(Boolean),
+    })
+    setEditing(false)
+  }
+
+  if (editing) {
+    return (
+      <div className="mt-3 border-t border-ink/10 pt-3">
+        <p className="eyebrow">Publish text</p>
+        <label className="mt-2 block text-xs font-medium text-ink-muted" htmlFor={`ai-title-${clip.clip_id}`}>
+          Title
+        </label>
+        <input
+          id={`ai-title-${clip.clip_id}`}
+          className="field mt-1"
+          value={title}
+          maxLength={200}
+          onChange={(e) => setTitle(e.target.value)}
+        />
+        <label className="mt-2 block text-xs font-medium text-ink-muted" htmlFor={`ai-desc-${clip.clip_id}`}>
+          Description
+        </label>
+        <textarea
+          id={`ai-desc-${clip.clip_id}`}
+          className="field mt-1"
+          rows={3}
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+        />
+        <label className="mt-2 block text-xs font-medium text-ink-muted" htmlFor={`ai-tags-${clip.clip_id}`}>
+          Hashtags (space separated)
+        </label>
+        <input
+          id={`ai-tags-${clip.clip_id}`}
+          className="field mt-1"
+          value={tags}
+          onChange={(e) => setTags(e.target.value)}
+        />
+        <div className="mt-3 flex gap-2">
+          <button type="button" className="btn-primary flex-1" disabled={saving || !title.trim()} onClick={save}>
+            {saving ? 'Saving…' : 'Save text'}
+          </button>
+          <button type="button" className="btn-secondary" onClick={() => setEditing(false)}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="mt-3 border-t border-ink/10 pt-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="eyebrow">Publish text</p>
+        <button
+          type="button"
+          className="text-xs font-medium text-brand-700 hover:underline"
+          onClick={startEdit}
+        >
+          {ai.status === 'ready' || ai.status === 'edited' ? 'Edit' : 'Write manually'}
+        </button>
+      </div>
+      {ai.status === 'generating' && (
+        <p className="mt-2 flex items-center gap-2 text-sm text-ink-muted">
+          <span className="h-3 w-3 animate-spin rounded-full border-2 border-brand-700 border-t-transparent" aria-hidden />
+          Generating…
+        </p>
+      )}
+      {ai.status === 'not_configured' && (
+        <p className="mt-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800">
+          <span className="font-semibold">AI setup needed:</span>{' '}
+          {ai.message ?? 'The language model is not configured.'}
+        </p>
+      )}
+      {ai.status === 'failed' && (
+        <p className="mt-2 break-words rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] leading-snug text-red-800">
+          <span className="font-semibold">Generation failed:</span> {ai.error}
+        </p>
+      )}
+      {(ai.status === 'ready' || ai.status === 'edited') && ai.title && (
+        <div className="mt-2">
+          <p className="font-medium leading-snug">{ai.title}</p>
+          {ai.description && (
+            <p className="mt-1 whitespace-pre-line text-sm text-ink-muted">{ai.description}</p>
+          )}
+          {ai.hashtags.length > 0 && (
+            <p className="mt-2 flex flex-wrap gap-1.5">
+              {ai.hashtags.map((t) => (
+                <span key={t} className="rounded-full bg-ink/5 px-2 py-0.5 font-mono text-[11px] text-ink-muted">
+                  #{t}
+                </span>
+              ))}
+            </p>
+          )}
+          {ai.status === 'edited' && (
+            <p className="mt-1.5 font-mono text-[11px] text-ink-faint">Edited by you</p>
+          )}
+        </div>
+      )}
+      {ai.status === 'not_generated' && (
+        <p className="mt-2 text-sm text-ink-muted">
+          Not generated yet — use the button above the clips, or write it manually.
+        </p>
+      )}
+    </div>
+  )
+}
+
+/** Trim editor-lite: shift the clip's start/end by ± seconds and
+ * re-render only this clip (background; the card polls for the result). */
+function TrimControls({
+  clip,
+  pending,
+  onTrim,
+}: {
+  clip: Clip
+  pending: boolean
+  onTrim: (clipId: string, startDelta: number, endDelta: number) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [startDelta, setStartDelta] = useState(0)
+  const [endDelta, setEndDelta] = useState(0)
+  if (clip.start == null || clip.end == null) return null
+  const rendering = clip.trim.status === 'rendering' || pending
+
+  return (
+    <div className="mt-3 border-t border-ink/10 pt-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="eyebrow">Trim</p>
+        <button
+          type="button"
+          className="text-xs font-medium text-brand-700 hover:underline"
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open ? 'Close' : 'Adjust'}
+        </button>
+      </div>
+      <p className="mt-1.5 font-mono text-[11px] text-ink-muted">
+        Source range: {clip.start.toFixed(1)}s – {clip.end.toFixed(1)}s
+      </p>
+      {clip.trim.status === 'failed' && clip.trim.error && (
+        <p className="mt-2 break-words rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] leading-snug text-red-800">
+          <span className="font-semibold">Re-render failed:</span> {clip.trim.error}
+        </p>
+      )}
+      {open && (
+        <div className="mt-2">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-ink-muted" htmlFor={`trim-start-${clip.clip_id}`}>
+                Start Δ (s)
+              </label>
+              <input
+                id={`trim-start-${clip.clip_id}`}
+                type="number"
+                step={0.5}
+                className="field mt-1"
+                value={startDelta}
+                onChange={(e) => setStartDelta(Number(e.target.value))}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink-muted" htmlFor={`trim-end-${clip.clip_id}`}>
+                End Δ (s)
+              </label>
+              <input
+                id={`trim-end-${clip.clip_id}`}
+                type="number"
+                step={0.5}
+                className="field mt-1"
+                value={endDelta}
+                onChange={(e) => setEndDelta(Number(e.target.value))}
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary mt-3 w-full"
+            disabled={rendering || (startDelta === 0 && endDelta === 0)}
+            onClick={() => onTrim(clip.clip_id, startDelta, endDelta)}
+          >
+            {rendering ? 'Re-rendering…' : 'Re-render clip'}
+          </button>
+          <p className="mt-1.5 text-[11px] leading-snug text-ink-muted">
+            Positive Δ moves the edge later, negative earlier. Only this clip is re-rendered.
+          </p>
+        </div>
+      )}
+      {!open && rendering && (
+        <p className="mt-2 flex items-center gap-2 text-sm text-ink-muted">
+          <span className="h-3 w-3 animate-spin rounded-full border-2 border-brand-700 border-t-transparent" aria-hidden />
+          Re-rendering…
+        </p>
+      )}
+    </div>
+  )
+}
+
 interface Props {
   jobId: string
   onBack: () => void
@@ -167,6 +396,8 @@ export default function JobDetail({ jobId, onBack }: Props) {
   const [job, setJob] = useState<Job | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [publishPending, setPublishPending] = useState<string | null>(null)
+  const [textBusy, setTextBusy] = useState(false)
+  const [trimPending, setTrimPending] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -196,13 +427,72 @@ export default function JobDetail({ jobId, onBack }: Props) {
     [jobId],
   )
 
+  const handleGenerateText = useCallback(async () => {
+    setTextBusy(true)
+    try {
+      setJob(await generateText(jobId))
+      setError(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start text generation')
+    } finally {
+      setTextBusy(false)
+    }
+  }, [jobId])
+
+  const handleSaveText = useCallback(
+    async (
+      clipId: string,
+      text: { title: string; description: string; hashtags: string[] },
+    ) => {
+      setTextBusy(true)
+      try {
+        setJob(await updateClipText(jobId, clipId, text))
+        setError(null)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not save the text')
+      } finally {
+        setTextBusy(false)
+      }
+    },
+    [jobId],
+  )
+
+  const handleTrim = useCallback(
+    async (clipId: string, startDelta: number, endDelta: number) => {
+      setTrimPending(clipId)
+      try {
+        setJob(
+          await trimClip(jobId, clipId, {
+            start_delta: startDelta,
+            end_delta: endDelta,
+          }),
+        )
+        setError(null)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not start the re-render')
+      } finally {
+        setTrimPending(null)
+      }
+    },
+    [jobId],
+  )
+
   const anyPublishing =
     job?.clips.some(
       (c) =>
         c.publish.youtube.status === 'publishing' ||
         c.publish.instagram.status === 'publishing',
     ) ?? false
-  const active = job?.status === 'running' || job?.status === 'queued' || anyPublishing
+  const anyGenerating =
+    job?.clips.some((c) => c.ai_text.status === 'generating') ?? false
+  const anyTrimming =
+    job?.clips.some((c) => c.trim.status === 'rendering') ?? false
+  const active =
+    job?.status === 'running' ||
+    job?.status === 'queued' ||
+    anyPublishing ||
+    anyGenerating ||
+    anyTrimming
   useEffect(() => {
     if (!active) return
     const t = setInterval(() => void refresh(), 3000)
@@ -290,12 +580,39 @@ export default function JobDetail({ jobId, onBack }: Props) {
             <p className="mt-4 text-ink-muted">The pipeline finished but produced no clips.</p>
           )}
 
+          {job.status === 'done' && job.clips.length > 0 && (
+            <div className="card mt-6 flex flex-wrap items-center gap-3 p-4">
+              <div className="min-w-0 flex-1">
+                <p className="font-medium">AI titles &amp; descriptions</p>
+                <p className="text-sm text-ink-muted">
+                  Generate a publish-ready title, description and hashtags for
+                  every clip. Publishing uses this text automatically.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={anyGenerating || textBusy}
+                onClick={() => void handleGenerateText()}
+              >
+                {anyGenerating || textBusy
+                  ? 'Generating…'
+                  : job.clips.some(
+                        (c) => c.ai_text.status === 'ready' || c.ai_text.status === 'edited',
+                      )
+                    ? 'Regenerate'
+                    : 'Generate titles & descriptions'}
+              </button>
+            </div>
+          )}
+
           <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {job.clips.map((clip) => (
               <article key={clip.clip_id} className="card overflow-hidden">
                 <video
                   className="aspect-[9/16] w-full bg-ink object-cover"
                   src={clipFileUrl(job.id, clip.clip_id)}
+                  poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
                   controls
                   preload="metadata"
                 />
@@ -337,10 +654,29 @@ export default function JobDetail({ jobId, onBack }: Props) {
                   <a className="btn-primary mt-3 w-full" href={clipFileUrl(job.id, clip.clip_id)} download={clip.filename}>
                     Download clip
                   </a>
+                  {clip.thumbnail_url && (
+                    <a
+                      className="mt-2 block text-center text-xs font-medium text-brand-700 hover:underline"
+                      href={apiUrl(clip.thumbnail_url)}
+                      download
+                    >
+                      Download thumbnail
+                    </a>
+                  )}
+                  <AiTextSection
+                    clip={clip}
+                    saving={textBusy}
+                    onSave={(clipId, text) => void handleSaveText(clipId, text)}
+                  />
                   <PublishControls
                     clip={clip}
                     pendingKey={publishPending}
                     onPublish={(clipId, platform) => void handlePublish(clipId, platform)}
+                  />
+                  <TrimControls
+                    clip={clip}
+                    pending={trimPending === clip.clip_id}
+                    onTrim={(clipId, sd, ed) => void handleTrim(clipId, sd, ed)}
                   />
                 </div>
               </article>

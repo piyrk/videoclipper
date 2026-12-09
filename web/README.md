@@ -1,9 +1,11 @@
 # Universal Clipper — Web Product (MVP)
 
 A web UI + API around the existing CLI pipeline (`pipeline/run_pipeline.py`).
-The pipeline itself is untouched: the backend starts it as a subprocess with
-the same flags you would use on the command line, and reads the clips from a
-per-job output directory.
+The backend starts the pipeline as a subprocess with the same flags you
+would use on the command line, and reads the clips from a per-job output
+directory. (Series 2 added two optional, default-off flags to the pipeline
+— `--caption-template` / `--brand-color` — purely as pass-throughs to the
+renderer; with defaults every invocation is identical to before.)
 
 ## Layout
 
@@ -49,10 +51,16 @@ default; override with `VITE_API_URL` (e.g. in `web/frontend/.env`).
 | GET | `/api/jobs/{id}` | Job detail incl. clips (title, hook score, duration, publish state) |
 | GET | `/api/jobs/{id}/clips/{clip_id}/file` | Stream/download one clip (Range supported, so `<video>` previews can seek) |
 | POST | `/api/jobs/{id}/clips/{clip_id}/publish` | One-click publish — JSON `{platform: "youtube" \| "instagram"}`. Runs in the background; poll the job for the clip's publish state |
+| POST | `/api/jobs/{id}/generate-text` | Generate AI title/description/hashtags for every clip (background; poll the job for each clip's `ai_text` state) |
+| PATCH | `/api/jobs/{id}/clips/{clip_id}/text` | Save user-edited publish text for one clip |
+| GET | `/api/jobs/{id}/clips/{clip_id}/thumbnail` | The clip's auto-generated thumbnail (JPEG), when one exists |
+| POST | `/api/jobs/{id}/clips/{clip_id}/trim` | Shift one clip's start/end — JSON `{start_delta, end_delta}` seconds — and re-render just that clip (background; poll the clip's `trim` state) |
 | DELETE | `/api/jobs/{id}` | Delete the job record + rendered clips. The source video is kept, per the pipeline's cleanup rules |
 
 Job options: `num_clips` (1–25, default 7), `language` (`en` / `hi` / auto),
-`model` (whisper size, JSON jobs only for now).
+`model` (whisper size, JSON jobs only for now), `caption_template`
+(`classic` / `bold` / `minimal`, default `classic`) and `brand_color`
+(hex `#RRGGBB`, default the classic yellow highlight).
 
 Job responses also carry `step_progress`: a real % *inside* the current
 step, parsed from the job's own pipeline log — transcribe progress lines
@@ -96,6 +104,45 @@ Setup is detected *before* anything runs — an unconfigured platform shows
   Graph API path; see the uploader's docstring for its extra requirement
   of a public video URL).
 
+## AI text, thumbnails, caption styles, trim (Series 2)
+
+**AI publish text.** "Generate titles & descriptions" on a finished job
+asks Gemini for a hook-style title (≤ 70 chars), a 2–3 line description
+and 5–8 hashtags per clip, grounded in the clip's hook + its actual
+transcript excerpt. Publishing prefers this text automatically; every
+clip's text can also be edited by hand in the UI. Configure with:
+
+```bash
+export GEMINI_API_KEY=<free key from Google AI Studio>
+export CLIPPER_LLM_MODEL=gemini-2.0-flash   # optional, this is the default
+```
+
+Without the key, generation reports "not configured" with that hint —
+nothing crashes. The provider lives in `web/backend/llm.py` (stdlib
+urllib only) behind a two-function surface, so another provider can
+replace Gemini later.
+
+**Auto thumbnails.** At job completion each clip gets a `thumbnail.jpg`:
+the frame at ~40% of the clip with its hook title overlaid in bold text
+on a translucent band (ffmpeg + Pillow). It is the video's poster in the
+UI and has its own download link. Any failure leaves the clip without a
+thumbnail — never a failed job.
+
+**Caption templates + brand colour.** New-job options (also CLI flags on
+`run_pipeline.py` / `render_clips.py`): `classic` (the original look),
+`bold` (larger, opaque-box, uppercase) and `minimal` (smaller, lower, no
+box), plus a brand colour that replaces the yellow energy-word
+highlight. Defaults reproduce the classic renders byte-for-byte.
+
+**Trim editor.** Each clip card can shift its start/end by ± seconds and
+re-render *only that clip*: the backend drives `render_clips.py` with a
+single-clip JSON against the transcript snapshotted into the job's
+output dir at completion, so captions rebuild from the word timestamps.
+It needs the source video to still exist (uploads: kept; YouTube jobs:
+the `temp_work/` download — two-pass jobs have no single source file,
+so trim reports unavailable for them). A render lock keeps trims and
+pipeline jobs from ever rendering at the same time.
+
 ## Telegram notifications (optional)
 
 When a job finishes, the backend can send one Telegram message
@@ -124,5 +171,5 @@ job — it is best-effort only.
 - Deleting a job removes its rendered clips but **keeps the source video**
   (uploaded file / pipeline download cache), matching Pack A cleanup rules.
 - **Publishing needs your own account setup** (files listed above) — the
-  web layer adds no credentials of its own, and upload text is basic
-  (hook title + default hashtags) until Series 2 generates richer copy.
+  web layer adds no credentials of its own. Upload text is the AI text
+  when generated/edited, otherwise the hook title + default hashtags.

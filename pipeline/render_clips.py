@@ -3,7 +3,7 @@
 render_clips.py — Smart 9:16 rendering with ASS karaoke captions + MediaPipe face tracking.
 Outputs H.264 1080x1920 MP4s to ./final_clips/
 """
-import argparse, json, os, shutil, subprocess, sys, time
+import argparse, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 # Ensure ffmpeg is discovered even if environment PATH hasn't refreshed
@@ -35,6 +35,53 @@ except Exception:
 # ASS colours are &HAABBGGRR: yellow highlight for energy words, white base.
 HIGHLIGHT_COLOUR = "&H0000FFFF&"
 BASE_COLOUR = "&H00FFFFFF&"
+
+# ─── Caption templates + brand colour (Series 2) ─────────────────────────────
+# "classic" reproduces the original look exactly; the other templates change
+# ONLY the ASS style fields listed here (font size, bold, border/box,
+# outline, shadow, bottom margin) — plus, for "bold", upper-cased caption
+# text. The highlight colour is separately parameterised (brand colour).
+CAPTION_TEMPLATES = {
+    "classic": {"fontsize": 54, "bold": -1, "border_style": 1, "outline": 4,
+                "shadow": 2, "margin_v": 45, "uppercase": False},
+    "bold":    {"fontsize": 68, "bold": -1, "border_style": 3, "outline": 2,
+                "shadow": 0, "margin_v": 60, "uppercase": True},
+    "minimal": {"fontsize": 40, "bold": 0, "border_style": 1, "outline": 2,
+                "shadow": 1, "margin_v": 30, "uppercase": False},
+}
+
+# The classic Style line, exactly as it appears in ASS_HEADER below. The
+# parameterised header is built by swapping this one line, so every other
+# byte of the header (and therefore the classic render) is unchanged.
+_CLASSIC_STYLE_LINE = ("Style: Default,Arial Black,54,&H00FFFFFF,&H0000FFFF,"
+                       "&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,15,15,45,1")
+
+
+def hex_to_ass_colour(value: str):
+    """'#FF5733' / 'FF5733' → ASS '&H003357FF&' (&HAABBGGRR, opaque).
+    Returns None for anything that isn't a 6-digit hex colour."""
+    if not value:
+        return None
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(value).strip())
+    if not m:
+        return None
+    rr, gg, bb = (m.group(1)[i:i + 2].upper() for i in (0, 2, 4))
+    return f"&H00{bb}{gg}{rr}&"
+
+
+def build_ass_header(template: str = "classic",
+                     highlight_colour: str = HIGHLIGHT_COLOUR) -> str:
+    """ASS_HEADER with the Style line parameterised by caption template and
+    highlight (brand) colour. With the defaults it returns ASS_HEADER
+    unchanged, byte for byte."""
+    t = CAPTION_TEMPLATES.get(template) or CAPTION_TEMPLATES["classic"]
+    style = (
+        f"Style: Default,Arial Black,{t['fontsize']},&H00FFFFFF,"
+        f"{highlight_colour.rstrip('&')},&H00000000,&HAA000000,{t['bold']},"
+        f"0,0,0,100,100,0,0,{t['border_style']},{t['outline']},{t['shadow']},"
+        f"2,15,15,{t['margin_v']},1"
+    )
+    return ASS_HEADER.replace(_CLASSIC_STYLE_LINE, style)
 
 # Pack B12: normalise every clip's audio to the Shorts/Reels standard.
 LOUDNORM_FILTER = "loudnorm=I=-14:TP=-1:LRA=11"
@@ -69,7 +116,9 @@ def _clean_caption_word(text: str) -> str:
     return text.replace("{", "(").replace("}", ")").replace("\\", "/")
 
 
-def build_ass_captions(words: list, clip_start: float, clip_end: float) -> str:
+def build_ass_captions(words: list, clip_start: float, clip_end: float,
+                       template: str = "classic",
+                       highlight_colour: str = HIGHLIGHT_COLOUR) -> str:
     """
     Build ASS subtitle content with karaoke word-level highlighting.
 
@@ -79,10 +128,15 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float) -> str:
     instead of fixed 7-word chunks that split mid-phrase. Energy words
     (score_clips.ENERGY_WORDS) are rendered in a highlight colour via ASS
     override tags; the \\k karaoke timing is kept intact.
+
+    Series 2: `template` / `highlight_colour` only change the header's Style
+    line (and, for the "bold" template, upper-case the caption text). The
+    defaults reproduce the pre-Series-2 output byte-for-byte.
     """
+    header = build_ass_header(template, highlight_colour)
     clip_words = [w for w in words if w["start"] >= clip_start - 0.1 and w["end"] <= clip_end + 0.1]
     if not clip_words:
-        return ASS_HEADER
+        return header
 
     # Phrase-aware grouping (min 3 / max 7 words per line)
     groups = []
@@ -100,6 +154,8 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float) -> str:
         else:
             groups.append(current)
 
+    uppercase = bool((CAPTION_TEMPLATES.get(template) or {}).get("uppercase"))
+
     lines = []
     for group in groups:
         line_start = group[0]["start"] - clip_start
@@ -109,10 +165,12 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float) -> str:
         for w in group:
             dur_cs = max(1, int((w["end"] - w["start"]) * 100))
             token = _clean_caption_word(w["word"])
+            if uppercase:
+                token = token.upper()
             lookup = w["word"].lower().strip(".,!?;:'\"()")
             if lookup in _CAPTION_ENERGY_WORDS:
                 karaoke_parts.append(
-                    f"{{\\k{dur_cs}\\c{HIGHLIGHT_COLOUR}}}{token}{{\\c{BASE_COLOUR}}}"
+                    f"{{\\k{dur_cs}\\c{highlight_colour}}}{token}{{\\c{BASE_COLOUR}}}"
                 )
             else:
                 karaoke_parts.append(f"{{\\k{dur_cs}}}{token}")
@@ -120,7 +178,7 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float) -> str:
         text = " ".join(karaoke_parts)
         lines.append(f"Dialogue: 0,{seconds_to_ass(max(0, line_start))},{seconds_to_ass(line_end)},Default,,0,0,0,,{text}")
 
-    return ASS_HEADER + "\n".join(lines) + "\n"
+    return header + "\n".join(lines) + "\n"
 
 # ─── Face Detection (MediaPipe) ───────────────────────────────────────────────
 
@@ -285,7 +343,17 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
-def render_all(video_path: str, clips_json: str, transcript_json: str, output_dir: str):
+def render_all(video_path: str, clips_json: str, transcript_json: str, output_dir: str,
+               caption_template: str = "classic", brand_color: str = None):
+    # Series 2: resolve the brand colour once; an invalid value is warned
+    # about and ignored so a typo can never break a render.
+    highlight_colour = hex_to_ass_colour(brand_color) if brand_color else None
+    if brand_color and highlight_colour is None:
+        print(f"[Render][WARN] Ignoring invalid --brand-color {brand_color!r} (want #RRGGBB)")
+    highlight_colour = highlight_colour or HIGHLIGHT_COLOUR
+    if caption_template != "classic" or highlight_colour != HIGHLIGHT_COLOUR:
+        print(f"[Render] Caption template: {caption_template} · highlight: {highlight_colour}")
+
     t_start = time.time()
     video_path = Path(video_path)
     output_dir = Path(output_dir)
@@ -311,7 +379,9 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         print(f"\n[Render] ── Clip {idx}/{len(clips)} | {start:.1f}s–{end:.1f}s | score={score:.3f}")
 
         # Build ASS captions for this clip (time-shifted to 0)
-        ass_content = build_ass_captions(words, start, end)
+        ass_content = build_ass_captions(words, start, end,
+                                         template=caption_template,
+                                         highlight_colour=highlight_colour)
 
         # Write ASS to temp_work so path is clean and relative
         temp_dir = Path("./temp_work")
@@ -385,5 +455,12 @@ if __name__ == "__main__":
     parser.add_argument("--clips", required=True, help="Clips JSON from score_clips.py")
     parser.add_argument("--transcript", required=True, help="Transcript JSON from transcribe.py")
     parser.add_argument("--output-dir", default="./final_clips/")
+    parser.add_argument("--caption-template", default="classic",
+                        choices=["classic", "bold", "minimal"],
+                        help="Caption style template (default: classic — the original look)")
+    parser.add_argument("--brand-color", default=None,
+                        help="Highlight (brand) colour for energy words, hex like #FF5733 "
+                             "(default: the classic yellow)")
     args = parser.parse_args()
-    render_all(args.video, args.clips, args.transcript, args.output_dir)
+    render_all(args.video, args.clips, args.transcript, args.output_dir,
+               caption_template=args.caption_template, brand_color=args.brand_color)

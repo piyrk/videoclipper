@@ -13,6 +13,8 @@ export default function NewJob({ onCreated }: Props) {
   const [file, setFile] = useState<File | null>(null)
   const [numClips, setNumClips] = useState(7)
   const [language, setLanguage] = useState('')
+  const [captionTemplate, setCaptionTemplate] = useState('classic')
+  const [brandColor, setBrandColor] = useState('#ffff00')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -21,7 +23,12 @@ export default function NewJob({ onCreated }: Props) {
     setError(null)
     setBusy(true)
     try {
-      const options = { num_clips: numClips, language: language || null }
+      const options = {
+        num_clips: numClips,
+        language: language || null,
+        caption_template: captionTemplate,
+        brand_color: brandColor || null,
+      }
       const job =
         mode === 'youtube'
           ? await createYouTubeJob(url.trim(), options)
@@ -131,6 +138,41 @@ export default function NewJob({ onCreated }: Props) {
               <option value="en">English</option>
               <option value="hi">Hindi</option>
             </select>
+          </div>
+        </div>
+
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div>
+            <label htmlFor="caption_template" className="mb-1.5 block font-medium">
+              Caption style
+            </label>
+            <select
+              id="caption_template"
+              className="field"
+              value={captionTemplate}
+              onChange={(e) => setCaptionTemplate(e.target.value)}
+            >
+              <option value="classic">Classic — the original look</option>
+              <option value="bold">Bold — bigger, boxed, uppercase</option>
+              <option value="minimal">Minimal — small and low</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="brand_color" className="mb-1.5 block font-medium">
+              Brand colour
+            </label>
+            <div className="flex items-center gap-3">
+              <input
+                id="brand_color"
+                type="color"
+                className="field h-11 w-16 shrink-0 cursor-pointer p-1"
+                value={brandColor}
+                onChange={(e) => setBrandColor(e.target.value)}
+              />
+              <p className="text-sm text-ink-muted">
+                Highlights the energy words in every caption.
+              </p>
+            </div>
           </div>
         </div>
 

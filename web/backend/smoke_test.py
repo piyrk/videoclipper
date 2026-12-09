@@ -169,4 +169,191 @@ r = client.delete(f"/api/jobs/{fab_id}")
 assert r.status_code == 204
 print("SERIES 1 CHECKS PASSED")
 
+# ── Series 2: AI text (stubbed Gemini) + thumbnails + trim ───────────────
+import json as _json
+import shutil as _shutil
+import subprocess as _sp
+import urllib.request as _urlreq
+
+import llm
+
+_ffmpeg = _shutil.which("ffmpeg")
+assert _ffmpeg, "ffmpeg is required for the Series 2 smoke checks"
+
+# Fabricate a 6 s source video + a finished job whose single clip covers
+# 1.0s–5.0s of it, with the persisted transcript/scored files a real job
+# would have snapshotted at completion.
+s2_id = "smokeseries2"
+s2_dir = backend.OUTPUTS_DIR / s2_id
+s2_dir.mkdir(parents=True, exist_ok=True)
+src_path = backend.TEMP_WORK_DIR / "smokesrc.mp4"
+_sp.run([_ffmpeg, "-y",
+         "-f", "lavfi", "-i", "color=c=teal:size=360x640:duration=6:rate=10",
+         "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+         "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         str(src_path)], check=True, capture_output=True)
+clip_name = "smokesrc_clip01_score50.mp4"
+_shutil.copyfile(src_path, s2_dir / clip_name)
+_words = []
+_vocab = ["the", "secret", "hook", "nobody", "expected", "this",
+          "changes", "everything", "watch", "till", "the", "end"]
+for _i, _w in enumerate(_vocab):
+    _words.append({"word": _w, "start": round(_i * 0.5, 2),
+                   "end": round(_i * 0.5 + 0.45, 2)})
+(s2_dir / "transcript.json").write_text(
+    _json.dumps({"language": "en", "duration": 6.0, "words": _words}),
+    encoding="utf-8")
+(s2_dir / "scored_clips.json").write_text(
+    _json.dumps([{"start": 1.0, "end": 5.0, "score": 0.5,
+                  "hook_text": "the secret hook nobody expected"}]),
+    encoding="utf-8")
+s2_job = {
+    "id": s2_id, "source_type": "upload", "source": "smokesrc.mp4",
+    "source_path": str(src_path), "source_title": "Smoke Source Video",
+    "video_id": None, "thumbnail_url": None, "embed_url": None,
+    "status": "done", "step": "Complete", "error": None,
+    "created_at": 1700000000.0, "started_at": 1700000000.0,
+    "finished_at": 1700000060.0,
+    "options": {"num_clips": 1, "language": None, "model": "base"},
+    "clips": [{"clip_id": "1", "title": "the secret hook nobody expected",
+               "score": 0.5, "duration": 4.0, "filename": clip_name,
+               "size_mb": 0.2, "tracking_mode": None,
+               "start": 1.0, "end": 5.0}],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs[s2_id] = s2_job
+    backend._save_jobs(_jobs)
+
+
+def _s2_clip():
+    return client.get(f"/api/jobs/{s2_id}").json()["clips"][0]
+
+
+def _poll_s2(field, done_values, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = _s2_clip()[field]["status"]
+        if value in done_values:
+            return value
+        time.sleep(0.5)
+    raise AssertionError(f"timed out waiting for {field} -> {done_values}")
+
+
+# 1) No GEMINI_API_KEY -> every clip not_configured with the hint, still 202.
+os.environ.pop("GEMINI_API_KEY", None)
+assert not llm.configured()
+r = client.post(f"/api/jobs/{s2_id}/generate-text")
+print("POST generate-text (no key) ->", r.status_code)
+assert r.status_code == 202
+status = _poll_s2("ai_text", ("not_configured", "failed"))
+ai = _s2_clip()["ai_text"]
+print("ai_text (no key) ->", ai["status"], "|", (ai["message"] or "")[:50])
+assert status == "not_configured" and ai["message"]
+
+# 2) Stubbed Gemini -> ready, with parsed + deduped hashtags.
+_ai_payload = {
+    "title": "AI Title That Hooks",
+    "description": "Line one of the description.\nLine two invites a comment.",
+    "hashtags": ["viral", "shorts", "fyp", "viral", "AI",
+                 "test", "one", "two", "three"],
+}
+_gemini_body = {"candidates": [{"content": {"parts": [
+    {"text": _json.dumps(_ai_payload)}]}}]}
+
+
+class _FakeResp:
+    def read(self):
+        return _json.dumps(_gemini_body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+_orig_urlopen = _urlreq.urlopen
+_urlreq.urlopen = lambda req, timeout=None: _FakeResp()
+os.environ["GEMINI_API_KEY"] = "smoke-test-key"
+try:
+    assert llm.configured()
+    r = client.post(f"/api/jobs/{s2_id}/generate-text")
+    assert r.status_code == 202
+    status = _poll_s2("ai_text", ("ready", "failed"))
+    ai = _s2_clip()["ai_text"]
+    print("ai_text (stubbed) ->", ai["status"], "|", ai["title"], "|", ai["hashtags"])
+    assert status == "ready"
+    assert ai["title"] == "AI Title That Hooks"
+    assert ai["hashtags"] == ["viral", "shorts", "fyp", "AI",
+                              "test", "one", "two", "three"]  # deduped, ≤ 8
+finally:
+    _urlreq.urlopen = _orig_urlopen
+    os.environ.pop("GEMINI_API_KEY", None)
+
+# 3) PATCH the text -> status 'edited', fields stored verbatim.
+r = client.patch(f"/api/jobs/{s2_id}/clips/1/text", json={
+    "title": "Edited Title", "description": "Edited description.",
+    "hashtags": ["#custom", "tag"]})
+print("PATCH clip text ->", r.status_code)
+assert r.status_code == 200
+ai = r.json()["clips"][0]["ai_text"]
+assert ai["status"] == "edited" and ai["title"] == "Edited Title"
+assert ai["hashtags"] == ["custom", "tag"]  # '#' stripped by the API
+
+# 4) The publish flow prefers ai_text; without it, the Series 1 fallback.
+_clip_rec = backend._get_job(s2_id)["clips"][0]
+_t, _d, _c = backend._publish_text(_clip_rec)
+print("publish text (ai) ->", _t, "|", _d.replace("\n", " ")[:60])
+assert _t == "Edited Title" and "Edited description." in _d
+assert "#custom" in _d and "#tag" in _c
+_t2, _d2, _c2 = backend._publish_text({"title": "Plain Hook", "ai_text": None})
+assert _t2 == "Plain Hook" and backend.DEFAULT_HASHTAGS in _d2
+assert backend.DEFAULT_HASHTAGS in _c2
+print("publish text preference OK (ai_text wins, fallback intact)")
+
+# 5) Thumbnail generation on the synthetic clip + the thumbnail route.
+backend._generate_thumbnails(s2_id)
+_clip_rec = backend._get_job(s2_id)["clips"][0]
+print("thumbnail_file ->", _clip_rec.get("thumbnail_file"))
+assert _clip_rec.get("thumbnail_file")
+assert _s2_clip()["thumbnail_url"] == f"/api/jobs/{s2_id}/clips/1/thumbnail"
+r = client.get(f"/api/jobs/{s2_id}/clips/1/thumbnail")
+print("GET thumbnail ->", r.status_code, r.headers.get("content-type"))
+assert r.status_code == 200
+assert r.headers["content-type"].startswith("image/jpeg")
+assert r.content[:2] == b"\xff\xd8"  # JPEG magic
+from PIL import Image as _Image
+import io as _io
+assert _Image.open(_io.BytesIO(r.content)).size == (360, 640)
+print("thumbnail OK (JPEG, source-sized, title overlay applied)")
+
+# 6) Trim end-to-end: shift +0.5s / +0.5s -> range 1.5–5.5, real re-render.
+r = client.post(f"/api/jobs/{s2_id}/clips/1/trim",
+                json={"start_delta": 0.5, "end_delta": 0.5})
+print("POST trim ->", r.status_code)
+assert r.status_code == 202
+assert r.json()["clips"][0]["trim"]["status"] == "rendering"
+status = _poll_s2("trim", ("idle", "failed"), timeout=180)
+_clip_now = _s2_clip()
+print("trim ->", status, "| range:", _clip_now["start"], "-", _clip_now["end"],
+      "| error:", _clip_now["trim"]["error"])
+assert status == "idle", _clip_now["trim"]
+assert _clip_now["start"] == 1.5 and _clip_now["end"] == 5.5
+assert _clip_now["duration"] == 4.0
+_ffprobe = _shutil.which("ffprobe")
+if _ffprobe:
+    _dur = float(_sp.run(
+        [_ffprobe, "-v", "error", "-show_entries", "format=duration",
+         "-of", "csv=p=0", str(s2_dir / clip_name)],
+        capture_output=True, text=True).stdout.strip())
+    print("re-rendered clip duration ->", round(_dur, 2))
+    assert abs(_dur - 4.0) < 0.6
+print("trim OK (single-clip re-render replaced the file, range updated)")
+
+r = client.delete(f"/api/jobs/{s2_id}")
+assert r.status_code == 204
+src_path.unlink(missing_ok=True)
+print("SERIES 2 CHECKS PASSED")
+
 print("SMOKE TEST PASSED")

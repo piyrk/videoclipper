@@ -247,8 +247,21 @@ def _write_score_params(stem: str, args):
         pass
 
 
+def caption_args(args) -> list:
+    """Series 2 caption-look flags for render_clips.py, shared by both
+    render paths. Only non-default values are passed, so an invocation
+    without the new flags behaves exactly as before."""
+    extra = []
+    if getattr(args, "caption_template", "classic") != "classic":
+        extra += ["--caption-template", args.caption_template]
+    if getattr(args, "brand_color", None):
+        extra += ["--brand-color", args.brand_color]
+    return extra
+
+
 def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
-                    output_dir: Path, force: bool = False) -> bool:
+                    output_dir: Path, force: bool = False,
+                    extra_render_args: list = None) -> bool:
     """Pack C15 render stage: for each scored clip, download only that
     section of the source video, render it with timestamps shifted into
     section-local time, and rename the result to the standard
@@ -306,6 +319,7 @@ def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
             "--clips", str(section_clips),
             "--transcript", str(section_transcript),
             "--output-dir", str(output_dir),
+            *(extra_render_args or []),
         ])
 
         # Genuine success is proven by this call's render_summary.json —
@@ -384,6 +398,13 @@ Examples:
     parser.add_argument("--top-n", type=int, default=7, help="Number of clips to generate")
     parser.add_argument("--no-cleanup", action="store_true", help="Keep temp files after rendering")
     parser.add_argument("--output-dir", default=str(OUTPUT_DIR), help="Output directory for clips")
+    parser.add_argument("--caption-template", default="classic",
+                        choices=["classic", "bold", "minimal"],
+                        help="Caption style template passed to render_clips.py "
+                             "(default: classic — the original look)")
+    parser.add_argument("--brand-color", default=None,
+                        help="Caption highlight (brand) colour, hex like #FF5733 "
+                             "(default: the classic yellow)")
     parser.add_argument("--two-pass", action="store_true",
                         help="URL only: download audio first, transcribe + score, then download "
                              "only the chosen clip sections (big saving on long videos). "
@@ -520,7 +541,8 @@ Examples:
         # Pack C15: download + render one section per clip. Individual
         # failures skip that clip; only "nothing rendered at all" is fatal.
         ok = render_two_pass(args.url, stem, clips, transcript_json,
-                             output_dir, force=args.force)
+                             output_dir, force=args.force,
+                             extra_render_args=caption_args(args))
         if not ok:
             write_state(status="failed", step_name="Rendering failed")
             print("[Pipeline][FATAL] Two-pass rendering produced no clips. Exiting.")
@@ -532,6 +554,7 @@ Examples:
             "--clips", str(clips_json),
             "--transcript", str(transcript_json),
             "--output-dir", str(output_dir),
+            *caption_args(args),
         ])
         if not ok:
             write_state(status="failed", step_name="Rendering failed")

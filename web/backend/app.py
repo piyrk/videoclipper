@@ -37,6 +37,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import llm  # Series 2: Gemini-backed AI text (stdlib-only provider layer)
+
 # ── Paths ────────────────────────────────────────────────────────────────────
 BACKEND_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BACKEND_DIR.parent.parent
@@ -59,6 +61,11 @@ class JobOptions(BaseModel):
     num_clips: int = Field(default=7, ge=1, le=25)
     language: Optional[str] = Field(default=None, description="en, hi, or null for auto-detect")
     model: str = Field(default="base", pattern="^(tiny|base|small|medium|large-v3)$")
+    # Series 2 caption look — the defaults reproduce pre-Series-2 renders.
+    caption_template: str = Field(default="classic", pattern="^(classic|bold|minimal)$")
+    brand_color: Optional[str] = Field(
+        default=None, pattern="^#?[0-9a-fA-F]{6}$",
+        description="Caption highlight (brand) colour, hex #RRGGBB")
 
 
 class JobCreate(BaseModel):
@@ -69,6 +76,33 @@ class JobCreate(BaseModel):
 
 class PublishRequest(BaseModel):
     platform: str = Field(pattern="^(youtube|instagram)$")
+
+
+class AiTextState(BaseModel):
+    # not_generated | generating | ready | edited | failed | not_configured
+    status: str = "not_generated"
+    title: Optional[str] = None
+    description: Optional[str] = None
+    hashtags: list[str] = []  # bare words, no leading '#'
+    error: Optional[str] = None
+    message: Optional[str] = None  # setup hint when status == "not_configured"
+
+
+class ClipTextUpdate(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=2000)
+    hashtags: list[str] = Field(default_factory=list, max_length=12)
+
+
+class TrimState(BaseModel):
+    # idle | rendering | failed
+    status: str = "idle"
+    error: Optional[str] = None
+
+
+class TrimRequest(BaseModel):
+    start_delta: float = Field(ge=-300, le=300)
+    end_delta: float = Field(ge=-300, le=300)
 
 
 class PublishState(BaseModel):
@@ -93,6 +127,17 @@ class ClipOut(BaseModel):
     tracking_mode: Optional[str] = None
     # Per-platform publish state, keyed "youtube" / "instagram".
     publish: dict[str, PublishState] = {}
+    # Series 2: the clip's range in the source video (seconds), when the
+    # scored-clips data recorded it. Powers the trim editor.
+    start: Optional[float] = None
+    end: Optional[float] = None
+    # AI-generated (or user-edited) publish text for this clip.
+    ai_text: AiTextState = AiTextState()
+    # Auto-generated thumbnail (frame + hook title), when one exists.
+    # Path-only URL — the frontend prefixes the API base.
+    thumbnail_url: Optional[str] = None
+    # Trim editor state.
+    trim: TrimState = TrimState()
 
 
 class JobOut(BaseModel):
@@ -332,11 +377,25 @@ def _job_out(job: dict) -> JobOut:
             platform: stored_publish.get(platform) or PublishState().model_dump()
             for platform in PUBLISH_PLATFORMS
         }
+        # Series 2 states get the same treatment: always present, always
+        # fully shaped, whatever the stored record happens to hold.
+        clip["ai_text"] = clip.get("ai_text") or AiTextState().model_dump()
+        clip["trim"] = clip.get("trim") or TrimState().model_dump()
+        thumb = clip.get("thumbnail_file")
+        clip["thumbnail_url"] = (
+            f"/api/jobs/{job['id']}/clips/{clip['clip_id']}/thumbnail"
+            if thumb else None)
     return JobOut(**data)
 
 
 # ── Pipeline execution (single worker, sequential) ───────────────────────────
 _job_queue: "Queue[str]" = Queue()
+
+# Anything that runs render_clips.py (the pipeline itself, or a Series 2
+# trim re-render) must hold this lock: the renderer writes its temp ASS
+# file to a fixed path under temp_work/, so two concurrent renders would
+# corrupt each other's captions.
+_RENDER_LOCK = threading.Lock()
 
 
 def _read_pipeline_step() -> Optional[str]:
@@ -366,6 +425,7 @@ def _collect_clips(job_id: str) -> list[dict]:
         return []
 
     hooks: dict[int, str] = {}
+    ranges: dict[int, tuple] = {}
     rendered = summary.get("clips", [])
     if rendered:
         stem = rendered[0]["filename"].split("_clip")[0]
@@ -375,12 +435,18 @@ def _collect_clips(job_id: str) -> list[dict]:
             for i, c in enumerate(scored, start=1):
                 if c.get("hook_text"):
                     hooks[i] = c["hook_text"]
+                # The scored list is in render order, so entry i is the
+                # source range of clip_idx i. Series 2 stores it on the
+                # clip record (AI-text excerpts + the trim editor need it).
+                if c.get("start") is not None and c.get("end") is not None:
+                    ranges[i] = (float(c["start"]), float(c["end"]))
         except (OSError, json.JSONDecodeError, TypeError):
             pass
 
     clips = []
     for c in rendered:
         idx = c.get("clip_idx", 0)
+        start, end = ranges.get(idx, (None, None))
         clips.append({
             "clip_id": str(idx),
             "title": hooks.get(idx) or f"Clip {idx}",
@@ -389,8 +455,167 @@ def _collect_clips(job_id: str) -> list[dict]:
             "filename": c["filename"],
             "size_mb": c.get("size_mb"),
             "tracking_mode": c.get("tracking_mode"),
+            "start": start,
+            "end": end,
         })
     return clips
+
+
+def _persist_job_data(job_id: str) -> None:
+    """Series 2: copy the pipeline's per-run JSONs into the job's output
+    dir and record where the source video lives.
+
+    temp_work/ is shared by every later job, so anything a finished job
+    will need again — the scored clips (ranges), the word transcript
+    (AI-text excerpts, trim caption rebuilds) — must be snapshotted into
+    the job's own directory at completion time. Best effort throughout:
+    a missing file simply disables the feature that needed it, and that
+    feature says so cleanly when used.
+    """
+    job = _get_job(job_id)
+    if job is None or not job.get("clips"):
+        return
+    out_dir = OUTPUTS_DIR / job_id
+    stem = job["clips"][0]["filename"].split("_clip")[0]
+    for name, dest_name in ((f"{stem}_clips.json", "scored_clips.json"),
+                            (f"{stem}_transcript.json", "transcript.json")):
+        src = TEMP_WORK_DIR / name
+        if src.exists():
+            try:
+                shutil.copyfile(src, out_dir / dest_name)
+            except OSError:
+                pass
+    updates: dict = {}
+    if not job.get("source_path"):
+        # Non-two-pass YouTube jobs: the default cleanup keeps the
+        # downloaded mp4 in temp_work/ under the video stem. Two-pass
+        # jobs have no single source file (only per-clip sections), so
+        # their source_path stays unset and trim reports unavailable.
+        candidate = TEMP_WORK_DIR / f"{stem}.mp4"
+        if candidate.exists():
+            updates["source_path"] = str(candidate)
+    if not job.get("source_title"):
+        try:
+            state = json.loads(PIPELINE_STATE_FILE.read_text(encoding="utf-8"))
+            if state.get("video_title"):
+                updates["source_title"] = state["video_title"]
+        except (OSError, json.JSONDecodeError):
+            pass
+    if updates:
+        _update_job(job_id, **updates)
+
+
+# ── Auto thumbnails (Series 2) ───────────────────────────────────────────────
+_THUMB_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",  # Linux
+    "C:/Windows/Fonts/arialbd.ttf",                          # Windows
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",     # macOS
+)
+
+
+def _thumb_font(size: int):
+    from PIL import ImageFont
+
+    for path in _THUMB_FONT_CANDIDATES:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)  # Pillow ≥ 10
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _make_thumbnail(job_id: str, clip: dict) -> Optional[str]:
+    """Frame at ~40% of the clip + its hook title as bold overlay text →
+    <clip stem>_thumb.jpg beside the clip. Returns the thumbnail filename,
+    or None on ANY failure — a missing thumbnail must never affect the
+    job or the clip (the UI simply shows none)."""
+    clip_path = OUTPUTS_DIR / job_id / clip["filename"]
+    if not clip_path.exists():
+        return None
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    out_dir = OUTPUTS_DIR / job_id
+    stem = Path(clip["filename"]).stem
+    frame_path = out_dir / f"{stem}_frame.jpg"
+    thumb_name = f"{stem}_thumb.jpg"
+    thumb_path = out_dir / thumb_name
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    at = max(0.1, float(clip.get("duration") or 0) * 0.4)
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-ss", f"{at:.2f}", "-i", str(clip_path),
+             "-frames:v", "1", "-q:v", "2", str(frame_path)],
+            capture_output=True, timeout=120)
+        if proc.returncode != 0 or not frame_path.exists():
+            return None
+        img = Image.open(frame_path).convert("RGB")
+        title = (clip.get("title") or "").strip()
+        if title:
+            w, h = img.size
+            overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            draw = ImageDraw.Draw(overlay)
+            font_size = max(36, w // 15)
+            font = _thumb_font(font_size)
+            # Word-wrap to ~92% of the width, at most 3 lines.
+            lines, current = [], ""
+            for word in title.split():
+                trial = f"{current} {word}".strip()
+                if draw.textlength(trial, font=font) <= w * 0.92 or not current:
+                    current = trial
+                else:
+                    lines.append(current)
+                    current = word
+                if len(lines) == 3:
+                    current = ""
+                    break
+            if current and len(lines) < 3:
+                lines.append(current)
+            if lines:
+                # Bottom-third band: translucent black strip, bold white
+                # text with a dark stroke so it reads on any frame.
+                line_h = font_size * 1.25
+                band_top = h * 0.66
+                band_h = line_h * len(lines) + font_size * 0.9
+                draw.rectangle([0, band_top, w, band_top + band_h],
+                               fill=(0, 0, 0, 150))
+                y = band_top + font_size * 0.45
+                for line in lines:
+                    tw = draw.textlength(line, font=font)
+                    draw.text(((w - tw) / 2, y), line, font=font,
+                              fill=(255, 255, 255, 255),
+                              stroke_width=max(2, font_size // 18),
+                              stroke_fill=(0, 0, 0, 255))
+                    y += line_h
+                img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+        img.save(thumb_path, "JPEG", quality=88)
+        return thumb_name
+    except Exception:
+        return None
+    finally:
+        frame_path.unlink(missing_ok=True)
+
+
+def _generate_thumbnails(job_id: str) -> None:
+    """Best-effort thumbnails for every clip of a job; records the
+    thumbnail filename on each clip that got one."""
+    job = _get_job(job_id)
+    if job is None:
+        return
+    clips = job.get("clips") or []
+    changed = False
+    for clip in clips:
+        name = _make_thumbnail(job_id, clip)
+        if name and clip.get("thumbnail_file") != name:
+            clip["thumbnail_file"] = name
+            changed = True
+    if changed:
+        _update_job(job_id, clips=clips)
 
 
 def _run_job(job_id: str) -> None:
@@ -409,6 +634,12 @@ def _run_job(job_id: str) -> None:
     cmd += ["--top-n", str(opts["num_clips"]), "--model", opts["model"]]
     if opts.get("language"):
         cmd += ["--lang", opts["language"]]
+    # Series 2 caption look — passed only when non-default, so an
+    # invocation with default options is byte-identical to before.
+    if opts.get("caption_template") and opts["caption_template"] != "classic":
+        cmd += ["--caption-template", opts["caption_template"]]
+    if opts.get("brand_color"):
+        cmd += ["--brand-color", opts["brand_color"]]
     cmd += ["--output-dir", str(out_dir)]
 
     _update_job(job_id, status="running", started_at=time.time(), step="Starting")
@@ -422,32 +653,41 @@ def _run_job(job_id: str) -> None:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    try:
-        with open(log_path, "w", encoding="utf-8") as log:
-            proc = subprocess.Popen(
-                cmd, cwd=str(REPO_ROOT), env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:  # stream to log; poll state file for step
-                log.write(line)
-                log.flush()  # keep the tail readable for in-step % parsing
-                step = _read_pipeline_step()
-                if step:
-                    _update_job(job_id, step=step)
-            return_code = proc.wait()
-    except Exception as exc:  # subprocess failed to even start
-        # Keep the last step ("Starting") so the UI can show where it died.
-        _update_job(job_id, status="failed", finished_at=time.time(),
-                    error=f"Could not start pipeline: {exc}")
-        _notify_job_finished(_get_job(job_id) or {})
-        return
+    # The render lock serialises us against Series 2 trim re-renders,
+    # which drive the same render_clips.py temp files.
+    with _RENDER_LOCK:
+        try:
+            with open(log_path, "w", encoding="utf-8") as log:
+                proc = subprocess.Popen(
+                    cmd, cwd=str(REPO_ROOT), env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:  # stream to log; poll state file for step
+                    log.write(line)
+                    log.flush()  # keep the tail readable for in-step % parsing
+                    step = _read_pipeline_step()
+                    if step:
+                        _update_job(job_id, step=step)
+                return_code = proc.wait()
+        except Exception as exc:  # subprocess failed to even start
+            # Keep the last step ("Starting") so the UI can show where it died.
+            _update_job(job_id, status="failed", finished_at=time.time(),
+                        error=f"Could not start pipeline: {exc}")
+            _notify_job_finished(_get_job(job_id) or {})
+            return
 
     if return_code == 0:
         clips = _collect_clips(job_id)
+        _update_job(job_id, clips=clips)
+        # Series 2: snapshot the run's JSONs + source location for the
+        # AI-text / trim features, then build the clips' thumbnails —
+        # all before the job flips to done, so a done job is complete.
+        _persist_job_data(job_id)
+        _generate_thumbnails(job_id)
         _update_job(job_id, status="done", finished_at=time.time(),
-                    clips=clips, step="Complete", error=None)
+                    step="Complete", error=None)
         _notify_job_finished(_get_job(job_id) or {})
     else:
         tail = ""
@@ -494,6 +734,17 @@ with _store_lock:
                     _state.update(status="failed",
                                   error="Backend restarted during publish.")
                     _changed = True
+            # Same for the Series 2 background operations.
+            _ai = _clip.get("ai_text") or {}
+            if _ai.get("status") == "generating":
+                _ai.update(status="failed",
+                           error="Backend restarted during generation.")
+                _changed = True
+            _trim = _clip.get("trim") or {}
+            if _trim.get("status") == "rendering":
+                _trim.update(status="failed",
+                             error="Backend restarted during the re-render.")
+                _changed = True
     if _changed:
         _save_jobs(_jobs)
 
@@ -529,6 +780,8 @@ async def create_job(request: Request) -> JobOut:
             num_clips=int(form.get("num_clips", 7)),
             language=form.get("language") or None,
             model=str(form.get("model", "base")),
+            caption_template=str(form.get("caption_template", "classic")),
+            brand_color=(str(form["brand_color"]) if form.get("brand_color") else None),
         )
         job_id = uuid.uuid4().hex[:12]
         dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
@@ -650,6 +903,110 @@ def _update_clip_publish(job_id: str, clip_id: str, platform: str,
         return job
 
 
+def _update_clip(job_id: str, clip_id: str, **fields) -> Optional[dict]:
+    """Merge arbitrary fields into one clip's record (Series 2 helper)."""
+    with _store_lock:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            return None
+        clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
+        if clip is None:
+            return None
+        clip.update(fields)
+        _save_jobs(jobs)
+        return job
+
+
+def _update_clip_ai_text(job_id: str, clip_id: str, state: dict) -> Optional[dict]:
+    return _update_clip(job_id, clip_id, ai_text=state)
+
+
+# ── AI text generation (Series 2) ────────────────────────────────────────────
+def _clip_transcript_excerpt(job_id: str, clip: dict) -> str:
+    """The words actually spoken inside the clip's range, from the
+    transcript snapshotted at job completion. Empty when unavailable —
+    the generator then works from the hook title alone."""
+    start, end = clip.get("start"), clip.get("end")
+    path = OUTPUTS_DIR / job_id / "transcript.json"
+    if start is None or end is None or not path.exists():
+        return ""
+    try:
+        transcript = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    words = [str(w.get("word", "")) for w in transcript.get("words", [])
+             if float(w.get("start", 0)) >= start - 0.1
+             and float(w.get("end", 0)) <= end + 0.1]
+    return " ".join(words)[:1500]
+
+
+def _run_generate_text(job_id: str) -> None:
+    """Background thread: fill ai_text for every clip of a job.
+
+    Per-clip outcomes are independent — one clip's failure never blocks
+    the others. Never raises.
+    """
+    job = _get_job(job_id)
+    if job is None:
+        return
+    clips = job.get("clips") or []
+
+    if not llm.configured():
+        for clip in clips:
+            _update_clip_ai_text(job_id, clip["clip_id"], {
+                "status": "not_configured", "title": None, "description": None,
+                "hashtags": [], "error": None, "message": llm.NOT_CONFIGURED_HINT})
+        return
+
+    for clip in clips:
+        _update_clip_ai_text(job_id, clip["clip_id"], {
+            "status": "generating", "title": None, "description": None,
+            "hashtags": [], "error": None, "message": None})
+
+    source_title = job.get("source_title") or job.get("source") or ""
+    for clip in clips:
+        try:
+            result = llm.generate_clip_text(
+                hook_title=clip.get("title") or "",
+                transcript_excerpt=_clip_transcript_excerpt(job_id, clip),
+                source_title=source_title)
+            state = {"status": "ready", "title": result["title"],
+                     "description": result["description"],
+                     "hashtags": result["hashtags"],
+                     "error": None, "message": None}
+        except llm.LLMError as exc:
+            state = {"status": "failed", "title": None, "description": None,
+                     "hashtags": [], "error": str(exc)[:300], "message": None}
+        except Exception as exc:  # a background thread must not die silently
+            state = {"status": "failed", "title": None, "description": None,
+                     "hashtags": [],
+                     "error": f"{type(exc).__name__}: {exc}"[:300],
+                     "message": None}
+        _update_clip_ai_text(job_id, clip["clip_id"], state)
+
+
+def _publish_text(clip: dict) -> tuple[str, str, str]:
+    """(title, youtube_description, instagram_caption) for a clip.
+
+    Prefers the Series 2 AI text when it is ready or user-edited; falls
+    back to the hook title + default hashtags — exactly the Series 1
+    behaviour.
+    """
+    ai = clip.get("ai_text") or {}
+    hook = clip.get("title") or ""
+    if ai.get("status") in ("ready", "edited") and ai.get("title"):
+        title = ai["title"]
+        tags = " ".join("#" + str(t).lstrip("#") for t in (ai.get("hashtags") or []))
+        body = (ai.get("description") or title).strip()
+        yt_description = f"{body}\n\n{tags}".strip()
+        ig_caption = f"{body} {tags} #Reels".strip()
+        return title, yt_description, ig_caption
+    return (hook,
+            f"{hook}\n\n{DEFAULT_HASHTAGS}",
+            f"{hook} {DEFAULT_HASHTAGS} #Reels")
+
+
 def _publish_error_tail(output: str) -> str:
     """Short human reason from uploader output: prefer an ERROR line,
     else the last non-empty line (a traceback's final line is the
@@ -680,18 +1037,23 @@ def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
         finish(error="Clip file is missing on disk")
         return
 
-    title = clip.get("title") or Path(clip["filename"]).stem
+    # Series 2: AI text wins when present; Series 1 fallback otherwise.
+    title, yt_description, ig_caption = _publish_text(clip)
+    if not title:  # no hook title at all — the old stem fallback, verbatim
+        title = Path(clip["filename"]).stem
+        yt_description = f"{title}\n\n{DEFAULT_HASHTAGS}"
+        ig_caption = f"{title} {DEFAULT_HASHTAGS} #Reels"
     if platform == "youtube":
         cmd = [sys.executable, str(YOUTUBE_UPLOADER),
                "--video", str(clip_path),
                "--title", title,
-               "--description", f"{title}\n\n{DEFAULT_HASHTAGS}",
+               "--description", yt_description,
                "--privacy", "private"]
         url_re = re.compile(r"https://youtube\.com/shorts/[A-Za-z0-9_-]+")
     else:
         cmd = [sys.executable, str(INSTAGRAM_UPLOADER),
                "--video", str(clip_path),
-               "--caption", f"{title} {DEFAULT_HASHTAGS} #Reels"]
+               "--caption", ig_caption]
         url_re = re.compile(r"https://www\.instagram\.com/reel/[A-Za-z0-9_-]+/?")
 
     # Same UTF-8 treatment as the pipeline runner (Windows console crash).
@@ -760,6 +1122,207 @@ def publish_clip(job_id: str, clip_id: str, payload: PublishRequest) -> JobOut:
     return _job_out(_get_job(job_id) or job)
 
 
+# ── AI text endpoints (Series 2) ─────────────────────────────────────────────
+@app.post("/api/jobs/{job_id}/generate-text", response_model=JobOut, status_code=202)
+def generate_text(job_id: str) -> JobOut:
+    """Kick off AI title/description/hashtag generation for every clip.
+
+    Runs in a background thread; poll GET /api/jobs/{id} for each clip's
+    ai_text state. Without GEMINI_API_KEY every clip lands in
+    not_configured with the setup hint — still a 202, never an error.
+    """
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if not job.get("clips"):
+        raise HTTPException(422, "Job has no clips yet")
+    threading.Thread(target=_run_generate_text, args=(job_id,),
+                     daemon=True, name=f"aitext-{job_id}").start()
+    return _job_out(job)
+
+
+@app.patch("/api/jobs/{job_id}/clips/{clip_id}/text", response_model=JobOut)
+def update_clip_text(job_id: str, clip_id: str, payload: ClipTextUpdate) -> JobOut:
+    """Save user-edited publish text for a clip (stored as ai_text with
+    status 'edited', so the publish flow prefers it like generated text)."""
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
+    if clip is None:
+        raise HTTPException(404, "Clip not found")
+    hashtags, seen = [], set()
+    for tag in payload.hashtags:
+        cleaned = re.sub(r"[^A-Za-z0-9_]", "", str(tag).lstrip("#"))
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            hashtags.append(cleaned)
+    _update_clip_ai_text(job_id, clip_id, {
+        "status": "edited", "title": payload.title.strip(),
+        "description": payload.description.strip(), "hashtags": hashtags,
+        "error": None, "message": None})
+    return _job_out(_get_job(job_id) or job)
+
+
+# ── Trim editor (Series 2) ───────────────────────────────────────────────────
+RENDER_SCRIPT = REPO_ROOT / "pipeline" / "render_clips.py"
+TRIM_TIMEOUT_SECONDS = 1800
+
+
+def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> None:
+    """Background thread: re-render ONE clip over a shifted range.
+
+    Reuses render_clips.py's own CLI with a single-clip JSON and the
+    job's snapshotted transcript, so captions are rebuilt from the word
+    timestamps exactly as in a full run. The rendered file replaces the
+    clip in place; duration/size/range/tracking are refreshed and a new
+    thumbnail is generated. Never raises.
+    """
+    work = OUTPUTS_DIR / job_id / f"_trim_{clip_id}"
+
+    def fail(message: str) -> None:
+        _update_clip(job_id, clip_id, trim={"status": "failed", "error": message})
+
+    if not _RENDER_LOCK.acquire(blocking=False):
+        fail("The pipeline is busy with another job — try again when it finishes.")
+        return
+    try:
+        job = _get_job(job_id)
+        clip = next((c for c in (job or {}).get("clips", [])
+                     if c["clip_id"] == clip_id), None)
+        if job is None or clip is None:
+            return
+        out_dir = OUTPUTS_DIR / job_id
+        source_path = job.get("source_path")
+        if not source_path or not Path(source_path).exists():
+            fail("The source video is no longer available, so this clip "
+                 "can't be re-rendered.")
+            return
+        transcript_path = out_dir / "transcript.json"
+        if not transcript_path.exists():
+            fail("The job's transcript wasn't kept, so captions can't be "
+                 "rebuilt for a trim.")
+            return
+
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True, exist_ok=True)
+        clips_file = work / "clips.json"
+        clips_file.write_text(json.dumps([{
+            "start": new_start, "end": new_end,
+            "score": clip.get("score", 0)}]), encoding="utf-8")
+        cmd = [sys.executable, str(RENDER_SCRIPT),
+               "--video", str(source_path),
+               "--clips", str(clips_file),
+               "--transcript", str(transcript_path),
+               "--output-dir", str(work)]
+        opts = job.get("options") or {}
+        if opts.get("caption_template") and opts["caption_template"] != "classic":
+            cmd += ["--caption-template", opts["caption_template"]]
+        if opts.get("brand_color"):
+            cmd += ["--brand-color", opts["brand_color"]]
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        try:
+            proc = subprocess.run(
+                cmd, cwd=str(REPO_ROOT), env=env, capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=TRIM_TIMEOUT_SECONDS)
+            output = (proc.stdout or "") + (proc.stderr or "")
+        except subprocess.TimeoutExpired:
+            fail(f"Re-render timed out after {TRIM_TIMEOUT_SECONDS}s")
+            return
+        except Exception as exc:  # renderer failed to even start
+            fail(f"Could not start the renderer: {exc}")
+            return
+
+        entry = None
+        summary_path = work / "render_summary.json"
+        if summary_path.exists():
+            try:
+                entries = json.loads(
+                    summary_path.read_text(encoding="utf-8")).get("clips", [])
+                entry = entries[0] if entries else None
+            except (OSError, json.JSONDecodeError):
+                entry = None
+        produced = work / entry["filename"] if entry else None
+        if (proc.returncode != 0 or produced is None
+                or not produced.exists() or produced.stat().st_size == 0):
+            fail(_publish_error_tail(output) if output
+                 else "The renderer produced no file")
+            return
+
+        target = out_dir / clip["filename"]
+        os.replace(produced, target)
+        _update_clip(job_id, clip_id,
+                     start=new_start, end=new_end,
+                     duration=round(new_end - new_start, 1),
+                     size_mb=round(target.stat().st_size / (1024 * 1024), 2),
+                     tracking_mode=entry.get("tracking_mode"),
+                     trim={"status": "idle", "error": None})
+
+        # Keep the snapshotted scored-clips file in step, so later
+        # excerpts and trims build on the current range.
+        scored_path = out_dir / "scored_clips.json"
+        try:
+            scored = json.loads(scored_path.read_text(encoding="utf-8"))
+            idx = int(clip_id) - 1
+            if 0 <= idx < len(scored):
+                scored[idx]["start"], scored[idx]["end"] = new_start, new_end
+                scored_path.write_text(json.dumps(scored, indent=2),
+                                       encoding="utf-8")
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+        # Fresh thumbnail for the new range (best effort, like the rest).
+        fresh = _get_job(job_id)
+        fclip = next((c for c in (fresh or {}).get("clips", [])
+                      if c["clip_id"] == clip_id), None)
+        if fclip is not None:
+            name = _make_thumbnail(job_id, fclip)
+            if name:
+                _update_clip(job_id, clip_id, thumbnail_file=name)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        _RENDER_LOCK.release()
+
+
+@app.post("/api/jobs/{job_id}/clips/{clip_id}/trim",
+          response_model=JobOut, status_code=202)
+def trim_clip(job_id: str, clip_id: str, payload: TrimRequest) -> JobOut:
+    """Shift one clip's start/end by the given deltas (seconds) and
+    re-render just that clip in the background. Poll the job for the
+    clip's trim state."""
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
+    if clip is None:
+        raise HTTPException(404, "Clip not found")
+    if (clip.get("trim") or {}).get("status") == "rendering":
+        return _job_out(job)  # already in flight — polling shows progress
+    if clip.get("start") is None or clip.get("end") is None:
+        raise HTTPException(
+            422, "This clip's range in the source video wasn't recorded, "
+                 "so it can't be trimmed.")
+    if not job.get("source_path") or not Path(job["source_path"]).exists():
+        raise HTTPException(
+            422, "The source video is no longer available, so this clip "
+                 "can't be re-rendered.")
+    if not (OUTPUTS_DIR / job_id / "transcript.json").exists():
+        raise HTTPException(
+            422, "The job's transcript wasn't kept, so captions can't be "
+                 "rebuilt for a trim.")
+    new_start = max(0.0, round(float(clip["start"]) + payload.start_delta, 2))
+    new_end = round(float(clip["end"]) + payload.end_delta, 2)
+    if new_end - new_start < 1.0:
+        raise HTTPException(422, "The trimmed clip would be shorter than 1 second.")
+    _update_clip(job_id, clip_id, trim={"status": "rendering", "error": None})
+    threading.Thread(target=_run_trim, args=(job_id, clip_id, new_start, new_end),
+                     daemon=True, name=f"trim-{job_id}-{clip_id}").start()
+    return _job_out(_get_job(job_id) or job)
+
+
 @app.get("/api/jobs/{job_id}/clips/{clip_id}/file")
 def clip_file(job_id: str, clip_id: str) -> FileResponse:
     job = _get_job(job_id)
@@ -774,6 +1337,24 @@ def clip_file(job_id: str, clip_id: str) -> FileResponse:
     # Starlette's FileResponse honours Range requests, so the browser's
     # <video> element can seek/stream the preview.
     return FileResponse(path, media_type="video/mp4", filename=clip["filename"])
+
+
+@app.get("/api/jobs/{job_id}/clips/{clip_id}/thumbnail")
+def clip_thumbnail(job_id: str, clip_id: str) -> FileResponse:
+    """The clip's auto-generated thumbnail (Series 2), when one exists."""
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
+    if clip is None:
+        raise HTTPException(404, "Clip not found")
+    name = clip.get("thumbnail_file")
+    if not name:
+        raise HTTPException(404, "This clip has no thumbnail")
+    path = OUTPUTS_DIR / job_id / name
+    if not path.exists():
+        raise HTTPException(404, "Thumbnail file is missing on disk")
+    return FileResponse(path, media_type="image/jpeg", filename=name)
 
 
 @app.delete("/api/jobs/{job_id}", status_code=204)

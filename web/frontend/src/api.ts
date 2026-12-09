@@ -9,6 +9,35 @@ export interface JobOptions {
   num_clips: number
   language: string | null
   model: string
+  /** Series 2 caption look. Defaults reproduce the classic renders. */
+  caption_template: string
+  brand_color: string | null
+}
+
+export type AiTextStatus =
+  | 'not_generated'
+  | 'generating'
+  | 'ready'
+  | 'edited'
+  | 'failed'
+  | 'not_configured'
+
+export interface AiTextState {
+  status: AiTextStatus
+  title: string | null
+  description: string | null
+  /** Bare hashtag words, no leading '#'. */
+  hashtags: string[]
+  error: string | null
+  /** Setup hint, present when status is 'not_configured'. */
+  message: string | null
+}
+
+export type TrimStatus = 'idle' | 'rendering' | 'failed'
+
+export interface TrimState {
+  status: TrimStatus
+  error: string | null
 }
 
 export type PublishPlatform = 'youtube' | 'instagram'
@@ -37,6 +66,13 @@ export interface Clip {
   size_mb: number | null
   tracking_mode: string | null
   publish: Record<PublishPlatform, PublishState>
+  /** Range in the source video (seconds), when recorded. */
+  start: number | null
+  end: number | null
+  ai_text: AiTextState
+  /** Path-only URL of the auto thumbnail (prefix with apiUrl()), or null. */
+  thumbnail_url: string | null
+  trim: TrimState
 }
 
 export interface Job {
@@ -110,12 +146,19 @@ export function createYouTubeJob(
 
 export function createUploadJob(
   file: File,
-  options: { num_clips: number; language: string | null },
+  options: {
+    num_clips: number
+    language: string | null
+    caption_template?: string
+    brand_color?: string | null
+  },
 ): Promise<Job> {
   const form = new FormData()
   form.append('file', file)
   form.append('num_clips', String(options.num_clips))
   if (options.language) form.append('language', options.language)
+  if (options.caption_template) form.append('caption_template', options.caption_template)
+  if (options.brand_color) form.append('brand_color', options.brand_color)
   return request<Job>('/api/jobs', { method: 'POST', body: form })
 }
 
@@ -126,6 +169,45 @@ export async function deleteJob(id: string): Promise<void> {
 
 export function clipFileUrl(jobId: string, clipId: string): string {
   return `${API_BASE}/api/jobs/${jobId}/clips/${clipId}/file`
+}
+
+/** Prefix a path-only API URL (e.g. a clip's thumbnail_url) with the base. */
+export function apiUrl(path: string): string {
+  return `${API_BASE}${path}`
+}
+
+/** Kick off AI title/description/hashtag generation for all of a job's
+ * clips. Returns the updated job; generation runs in the background —
+ * poll getJob() for each clip's ai_text state. */
+export function generateText(jobId: string): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/generate-text`, { method: 'POST' })
+}
+
+/** Save user-edited publish text for one clip. */
+export function updateClipText(
+  jobId: string,
+  clipId: string,
+  text: { title: string; description: string; hashtags: string[] },
+): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/clips/${clipId}/text`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(text),
+  })
+}
+
+/** Shift one clip's start/end (seconds, may be negative) and re-render
+ * just that clip in the background. Poll getJob() for the trim state. */
+export function trimClip(
+  jobId: string,
+  clipId: string,
+  deltas: { start_delta: number; end_delta: number },
+): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/clips/${clipId}/trim`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(deltas),
+  })
 }
 
 /** Start a one-click publish. Returns the updated job; the publish itself
