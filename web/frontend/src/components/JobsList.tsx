@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { deleteJob, getFeedbackSummary, getInsights, listClients, listJobs } from '../api'
+import { apiUrl, deleteJob, getFeedbackSummary, getInsights, listClients, listJobs } from '../api'
 import type { Client, FeedbackSummary, Insights, Job, JobStatus } from '../api'
 import { ProgressBar } from './Progress'
 import { celebrateJob } from './Celebration'
@@ -48,6 +48,59 @@ export function OriginBadge({ job }: { job: Job }) {
     <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-100 px-2.5 py-1 font-mono text-[11px] font-medium text-violet-900">
       {label}
     </span>
+  )
+}
+
+/** Colour half of JobDetail's score pill (same thresholds: emerald ≥70,
+ * amber ≥45, neutral below). The strip's pills are too small for the
+ * full .score-pill padding, so only the colour classes are reused. */
+function scoreColourClass(score100: number): string {
+  if (score100 >= 70) return 'score-high'
+  if (score100 >= 45) return 'score-mid'
+  return 'score-low'
+}
+
+/** Jobs-page polish: a filmstrip of the job's clip posters under the
+ * row's main line. Purely presentational — it renders only when clips
+ * carry thumbnail URLs (otherwise the row looks exactly as before) and
+ * delegates clicks to the row's existing onOpen. */
+function ClipPreviewStrip({ job, onOpen }: { job: Job; onOpen: (job: Job) => void }) {
+  const thumbnailed = job.clips.filter((c) => c.thumbnail_url)
+  if (thumbnailed.length === 0) return null
+  const shown = thumbnailed.slice(0, 6)
+  const extra = thumbnailed.length - shown.length
+  return (
+    <div className="flex w-full flex-wrap items-center gap-2 border-t border-ink/5 pt-3">
+      {shown.map((clip) => (
+        <button
+          key={clip.clip_id}
+          type="button"
+          onClick={() => onOpen(job)}
+          title={clip.title}
+          aria-label={`Open job to view clip: ${clip.title}`}
+          className="relative block aspect-[9/16] h-16 shrink-0 overflow-hidden rounded-lg shadow-[0_4px_10px_-6px_rgba(28,42,33,0.4)] ring-1 ring-ink/10 transition-[transform,box-shadow] duration-200 ease-out hover:-translate-y-0.5 hover:scale-[1.04] hover:shadow-lift focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-600"
+        >
+          <img
+            src={apiUrl(clip.thumbnail_url as string)}
+            alt=""
+            loading="lazy"
+            className="h-full w-full object-cover"
+          />
+          {clip.score > 0 && (
+            <span
+              className={`absolute bottom-1 right-1 inline-flex items-center rounded-full px-1.5 py-px font-mono text-[10px] font-semibold shadow-sm ${scoreColourClass(clip.score * 100)}`}
+            >
+              {Math.round(clip.score * 100)}
+            </span>
+          )}
+        </button>
+      ))}
+      {extra > 0 && (
+        <span className="inline-flex h-16 items-center rounded-lg bg-brand-50 px-2.5 font-mono text-xs font-medium text-brand-800 ring-1 ring-ink/10">
+          +{extra}
+        </span>
+      )}
+    </div>
   )
 }
 
@@ -292,14 +345,21 @@ export default function JobsList({ onOpen }: Props) {
           {visibleJobs.map((job) => (
             <li key={job.id} className="card card-hover group flex flex-wrap items-center gap-3 p-4">
               {job.thumbnail_url ? (
-                <img
-                  src={job.thumbnail_url}
-                  alt=""
-                  loading="lazy"
-                  className="aspect-video w-28 shrink-0 rounded-lg object-cover shadow-[0_6px_16px_-8px_rgba(28,42,33,0.45)] ring-1 ring-ink/10 transition-transform duration-200 ease-out group-hover:scale-[1.03]"
-                />
+                <span className="relative block w-full shrink-0 overflow-hidden rounded-xl shadow-[0_6px_16px_-8px_rgba(28,42,33,0.45)] ring-1 ring-ink/10 sm:w-48">
+                  <img
+                    src={job.thumbnail_url}
+                    alt=""
+                    loading="lazy"
+                    className="aspect-video w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+                  />
+                  <span className="media-scrim pointer-events-none absolute inset-x-0 bottom-0 flex items-end px-2.5 pb-1.5 pt-8">
+                    <span className="num text-[11px] font-medium text-white/95">
+                      {job.clips.length} clip{job.clips.length === 1 ? '' : 's'}
+                    </span>
+                  </span>
+                </span>
               ) : (
-                <span className="flex aspect-video w-28 shrink-0 items-center justify-center rounded-lg bg-ink text-ink-faint ring-1 ring-ink/10">
+                <span className="flex aspect-video w-full shrink-0 items-center justify-center rounded-xl bg-ink text-ink-faint ring-1 ring-ink/10 sm:w-48">
                   <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
                     <rect x="3" y="5" width="18" height="14" rx="2" />
                     <path d="M10 9.5v5l4.5-2.5z" fill="currentColor" stroke="none" />
@@ -338,6 +398,7 @@ export default function JobsList({ onOpen }: Props) {
               >
                 Delete
               </button>
+              <ClipPreviewStrip job={job} onOpen={onOpen} />
             </li>
           ))}
         </ul>
