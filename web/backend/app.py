@@ -6,10 +6,16 @@ Wraps the existing CLI pipeline (pipeline/run_pipeline.py) without importing
 its internals: every job is a subprocess call, so the CLI contract stays the
 single source of truth.
 
-Why a single worker thread: the pipeline shares temp_work/ and
-pipeline_state.json at the repo root, so two concurrent runs would corrupt
-each other's state. Jobs are queued and executed one at a time; per-job
-output directories (data/outputs/<job_id>/) keep the rendered clips apart.
+Why jobs used to run one at a time: the pipeline keeps temp_work/ and
+pipeline_state.json next to itself, so two runs of the SAME copy would
+corrupt each other's state. Series 4 removes that limit with per-job
+isolation: run_pipeline.py resolves every working path from its own
+location (WORKSPACE_DIR = the script's parent's parent), so each job
+runs a private copy of pipeline/ under data/work/<job_id>/ — its own
+temp_work/, its own pipeline_state.json — and a small worker pool
+(CLIPPER_MAX_PARALLEL, default 2) runs jobs concurrently without
+cross-talk. Per-job output directories (data/outputs/<job_id>/) keep
+the rendered clips apart, as before.
 
 Job records live in data/jobs.json (single JSON file, guarded by a lock) so
 they are easy to inspect and survive API restarts.
@@ -19,9 +25,11 @@ Run:
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -32,9 +40,10 @@ from pathlib import Path
 from queue import Queue
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 import llm  # Series 2: Gemini-backed AI text (stdlib-only provider layer)
@@ -51,7 +60,11 @@ UPLOADS_DIR = DATA_DIR / "uploads"
 OUTPUTS_DIR = DATA_DIR / "outputs"
 JOBS_FILE = DATA_DIR / "jobs.json"
 LOG_DIR = DATA_DIR / "logs"
-for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR):
+# Series 4: per-job pipeline workspaces (a private copy of pipeline/ plus
+# its own temp_work/ + pipeline_state.json per job) and the clients store.
+WORK_DIR = DATA_DIR / "work"
+CLIENTS_FILE = DATA_DIR / "clients.json"
+for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR, WORK_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity cap for MVP
@@ -76,6 +89,9 @@ class JobCreate(BaseModel):
     source_type: str = Field(pattern="^(youtube|upload)$")
     url: Optional[str] = None
     options: JobOptions = JobOptions()
+    # Series 4: the client (workspace) this job belongs to, if any.
+    # Null = personal / unassigned.
+    client_id: Optional[str] = None
 
 
 class PublishRequest(BaseModel):
@@ -188,6 +204,11 @@ class JobOut(BaseModel):
     # idle | done | not_configured | no_published_clips | failed.
     stats_status: Optional[str] = None
     stats_message: Optional[str] = None
+    # Series 4: the client (workspace) this job belongs to. client_id is
+    # what's stored; client_name is resolved at read time (null when the
+    # job is unassigned or the client was deleted).
+    client_id: Optional[str] = None
+    client_name: Optional[str] = None
 
 
 # ── YouTube helpers ──────────────────────────────────────────────────────────
@@ -378,11 +399,92 @@ def _get_job(job_id: str) -> Optional[dict]:
         return _load_jobs().get(job_id)
 
 
+# ── Clients store (Series 4 workspaces) ──────────────────────────────────────
+# A "client" is just an organising label — the brand/channel owner whose
+# work this is — with per-client defaults for the caption look. It is NOT
+# an account: no client logins, no registration. Jobs and monitors carry
+# a nullable client_id; null means personal / unassigned.
+_clients_lock = threading.Lock()
+
+
+class ClientCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    default_caption_template: str = Field(
+        default="classic", pattern="^(classic|bold|minimal)$")
+    default_brand_color: Optional[str] = Field(
+        default=None, pattern="^#?[0-9a-fA-F]{6}$")
+    notes: str = Field(default="", max_length=2000)
+
+
+class ClientUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    default_caption_template: Optional[str] = Field(
+        default=None, pattern="^(classic|bold|minimal)$")
+    default_brand_color: Optional[str] = Field(
+        default=None, pattern="^#?[0-9a-fA-F]{6}$")
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class ClientOut(BaseModel):
+    id: str
+    name: str
+    default_caption_template: str = "classic"
+    default_brand_color: Optional[str] = None
+    notes: str = ""
+    created_at: float
+    job_count: int = 0
+
+
+def _load_clients() -> dict[str, dict]:
+    if not CLIENTS_FILE.exists():
+        return {}
+    try:
+        return json.loads(CLIENTS_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_clients(clients: dict[str, dict]) -> None:
+    tmp = CLIENTS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(clients, indent=2), encoding="utf-8")
+    tmp.replace(CLIENTS_FILE)
+
+
+def _get_client(client_id: Optional[str]) -> Optional[dict]:
+    if not client_id:
+        return None
+    with _clients_lock:
+        return _load_clients().get(client_id)
+
+
+def _clients_map() -> dict[str, dict]:
+    with _clients_lock:
+        return _load_clients()
+
+
+def _client_out(client: dict, clients_jobs: Optional[list] = None) -> ClientOut:
+    data = {k: client[k] for k in ClientOut.model_fields if k in client}
+    if clients_jobs is None:
+        with _store_lock:
+            clients_jobs = list(_load_jobs().values())
+    data["job_count"] = sum(1 for j in clients_jobs
+                            if j.get("client_id") == client["id"])
+    return ClientOut(**data)
+
+
 PUBLISH_PLATFORMS = ("youtube", "instagram")
 
 
-def _job_out(job: dict) -> JobOut:
+def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
     data = {k: job[k] for k in JobOut.model_fields if k in job}
+    # Series 4: resolve the workspace name (the id is what's stored).
+    if job.get("client_id"):
+        if clients is None:
+            clients = _clients_map()
+        client = clients.get(job["client_id"])
+        data["client_name"] = client.get("name") if client else None
+    else:
+        data["client_name"] = None
     if job.get("source_type") == "youtube":
         # Derive presentation fields if an older record doesn't store them.
         stored = {k: job.get(k) for k in ("video_id", "thumbnail_url", "embed_url")}
@@ -412,20 +514,124 @@ def _job_out(job: dict) -> JobOut:
     return JobOut(**data)
 
 
-# ── Pipeline execution (single worker, sequential) ───────────────────────────
+# ── Pipeline execution (Series 4: worker pool + per-job workspaces) ─────────
 _job_queue: "Queue[str]" = Queue()
 
-# Anything that runs render_clips.py (the pipeline itself, or a Series 2
-# trim re-render) must hold this lock: the renderer writes its temp ASS
-# file to a fixed path under temp_work/, so two concurrent renders would
-# corrupt each other's captions.
-_RENDER_LOCK = threading.Lock()
 
-
-def _read_pipeline_step() -> Optional[str]:
-    """Live step name from the pipeline's own state file (best effort)."""
+def _initial_max_parallel() -> int:
     try:
-        state = json.loads(PIPELINE_STATE_FILE.read_text(encoding="utf-8"))
+        return max(1, int(os.environ.get("CLIPPER_MAX_PARALLEL", "2")))
+    except ValueError:
+        return 2
+
+
+# The pool gate: a dispatcher thread hands queued jobs to per-job threads,
+# and at most _pool_limit of them run the pipeline at once. The limit is a
+# plain module global (initialised from CLIPPER_MAX_PARALLEL) so it can be
+# adjusted at runtime — the smoke test uses that to prove both the
+# parallel and the sequential behaviour in one process.
+_pool_cond = threading.Condition()
+_pool_active = 0
+_pool_limit = _initial_max_parallel()
+
+
+def _set_pool_limit(n: int) -> None:
+    global _pool_limit
+    with _pool_cond:
+        _pool_limit = max(1, int(n))
+        _pool_cond.notify_all()
+
+
+def _run_job_gated(job_id: str) -> None:
+    global _pool_active
+    with _pool_cond:
+        while _pool_active >= _pool_limit:
+            _pool_cond.wait()
+        _pool_active += 1
+    try:
+        _run_job(job_id)
+    finally:
+        with _pool_cond:
+            _pool_active -= 1
+            _pool_cond.notify_all()
+
+
+def _dispatcher_loop() -> None:
+    while True:
+        job_id = _job_queue.get()
+        try:
+            threading.Thread(target=_run_job_gated, args=(job_id,),
+                             daemon=True, name=f"job-{job_id}").start()
+        finally:
+            _job_queue.task_done()
+
+
+# ── Per-job workspaces ───────────────────────────────────────────────────────
+# run_pipeline.py resolves ALL of its working paths from its own location
+# (WORKSPACE_DIR = Path(__file__).parent.parent): temp_work/,
+# pipeline_state.json and cookies.txt live next to the pipeline copy, and
+# run_step() runs the child scripts with cwd=WORKSPACE_DIR. The one
+# CWD-relative path in the children — render_clips.py's temp ASS file
+# (./temp_work/_temp_clip{idx}.ass) — therefore also lands inside the
+# workspace of whichever copy launched it. So a private copy of the
+# (228 KB) pipeline/ tree per job is a complete isolation boundary: no
+# shared state file, no shared temp_work, no shared ASS temp.
+def _job_workdir(job_id: str) -> Path:
+    return WORK_DIR / job_id
+
+
+def _job_state_file(job_id: str) -> Path:
+    return _job_workdir(job_id) / "pipeline_state.json"
+
+
+def _job_temp_dir(job_id: str) -> Path:
+    return _job_workdir(job_id) / "temp_work"
+
+
+def _prepare_workdir(job_id: str) -> Path:
+    workdir = _job_workdir(job_id)
+    _job_temp_dir(job_id).mkdir(parents=True, exist_ok=True)
+    return workdir
+
+
+def _job_pipeline_script(job_id: str, workdir: Path) -> Path:
+    """The pipeline entry point for one job: its private copy, or the
+    CLIPPER_PIPELINE_SCRIPT override (a test hook — the smoke test
+    substitutes a tiny fake pipeline; never set in real use)."""
+    override = os.environ.get("CLIPPER_PIPELINE_SCRIPT")
+    if override:
+        return Path(override)
+    dest = workdir / "pipeline"
+    script = dest / "run_pipeline.py"
+    if not script.exists():
+        shutil.copytree(REPO_ROOT / "pipeline", dest,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        # yt-dlp's optional cookies live at the workspace root.
+        cookies = REPO_ROOT / "cookies.txt"
+        if cookies.exists():
+            shutil.copyfile(cookies, workdir / "cookies.txt")
+    return script
+
+
+# Renders of the SAME job still serialise: render_clips.py writes its
+# temp ASS to a fixed name (./temp_work/_temp_clip{idx}.ass, idx always 1
+# for a trim's single-clip JSON), so a pipeline run and a trim — or two
+# trims — of one job must not overlap. Different jobs render in parallel
+# freely: each has its own workdir, hence its own ASS temp path. (This
+# replaces the old single global render lock.)
+_render_locks: dict[str, threading.Lock] = {}
+_render_locks_guard = threading.Lock()
+
+
+def _render_lock_for(job_id: str) -> threading.Lock:
+    with _render_locks_guard:
+        return _render_locks.setdefault(job_id, threading.Lock())
+
+
+def _read_pipeline_step(job_id: str) -> Optional[str]:
+    """Live step name from THIS job's own pipeline state file."""
+    try:
+        state = json.loads(_job_state_file(job_id).read_text(encoding="utf-8"))
         if state.get("status") == "running":
             return state.get("step_name")
     except (OSError, json.JSONDecodeError):
@@ -437,7 +643,8 @@ def _collect_clips(job_id: str) -> list[dict]:
     """Build the clip list for a finished job from render_summary.json.
 
     Hook titles come from the scored-clips JSON the pipeline keeps in
-    temp_work/ ({stem}_clips.json); if it is gone, fall back to 'Clip N'.
+    the job's own temp_work/ ({stem}_clips.json); if it is gone, fall
+    back to 'Clip N'.
     """
     out_dir = OUTPUTS_DIR / job_id
     summary_path = out_dir / "render_summary.json"
@@ -453,7 +660,7 @@ def _collect_clips(job_id: str) -> list[dict]:
     rendered = summary.get("clips", [])
     if rendered:
         stem = rendered[0]["filename"].split("_clip")[0]
-        scored_path = TEMP_WORK_DIR / f"{stem}_clips.json"
+        scored_path = _job_temp_dir(job_id) / f"{stem}_clips.json"
         try:
             scored = json.loads(scored_path.read_text(encoding="utf-8"))
             for i, c in enumerate(scored, start=1):
@@ -489,10 +696,10 @@ def _persist_job_data(job_id: str) -> None:
     """Series 2: copy the pipeline's per-run JSONs into the job's output
     dir and record where the source video lives.
 
-    temp_work/ is shared by every later job, so anything a finished job
+    The job's temp_work/ is scratch space, so anything a finished job
     will need again — the scored clips (ranges), the word transcript
-    (AI-text excerpts, trim caption rebuilds) — must be snapshotted into
-    the job's own directory at completion time. Best effort throughout:
+    (AI-text excerpts, trim caption rebuilds) — is snapshotted into the
+    job's durable output directory at completion time. Best effort throughout:
     a missing file simply disables the feature that needed it, and that
     feature says so cleanly when used.
     """
@@ -500,10 +707,11 @@ def _persist_job_data(job_id: str) -> None:
     if job is None or not job.get("clips"):
         return
     out_dir = OUTPUTS_DIR / job_id
+    temp_dir = _job_temp_dir(job_id)
     stem = job["clips"][0]["filename"].split("_clip")[0]
     for name, dest_name in ((f"{stem}_clips.json", "scored_clips.json"),
                             (f"{stem}_transcript.json", "transcript.json")):
-        src = TEMP_WORK_DIR / name
+        src = temp_dir / name
         if src.exists():
             try:
                 shutil.copyfile(src, out_dir / dest_name)
@@ -512,15 +720,16 @@ def _persist_job_data(job_id: str) -> None:
     updates: dict = {}
     if not job.get("source_path"):
         # Non-two-pass YouTube jobs: the default cleanup keeps the
-        # downloaded mp4 in temp_work/ under the video stem. Two-pass
-        # jobs have no single source file (only per-clip sections), so
-        # their source_path stays unset and trim reports unavailable.
-        candidate = TEMP_WORK_DIR / f"{stem}.mp4"
+        # downloaded mp4 in the job's temp_work/ under the video stem.
+        # Two-pass jobs have no single source file (only per-clip
+        # sections), so their source_path stays unset and trim reports
+        # unavailable.
+        candidate = temp_dir / f"{stem}.mp4"
         if candidate.exists():
             updates["source_path"] = str(candidate)
     if not job.get("source_title"):
         try:
-            state = json.loads(PIPELINE_STATE_FILE.read_text(encoding="utf-8"))
+            state = json.loads(_job_state_file(job_id).read_text(encoding="utf-8"))
             if state.get("video_title"):
                 updates["source_title"] = state["video_title"]
         except (OSError, json.JSONDecodeError):
@@ -649,8 +858,12 @@ def _run_job(job_id: str) -> None:
     opts = job["options"]
     out_dir = OUTPUTS_DIR / job_id
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Series 4: the job's private pipeline workspace (own temp_work/ +
+    # pipeline_state.json), so parallel jobs can't cross-talk.
+    workdir = _prepare_workdir(job_id)
+    pipeline_script = _job_pipeline_script(job_id, workdir)
 
-    cmd = [sys.executable, str(PIPELINE_SCRIPT)]
+    cmd = [sys.executable, str(pipeline_script)]
     if job["source_type"] == "youtube":
         cmd += ["--url", job["source"]]
     else:
@@ -684,13 +897,20 @@ def _run_job(job_id: str) -> None:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    # The render lock serialises us against Series 2 trim re-renders,
-    # which drive the same render_clips.py temp files.
-    with _RENDER_LOCK:
+    # The job's workspace coordinates. The real pipeline ignores these
+    # (it derives the same paths from its own location inside the
+    # workspace); they exist so a substituted pipeline — the smoke
+    # test's fake — can find its state file and temp dir.
+    env["CLIPPER_JOB_WORKDIR"] = str(workdir)
+    env["CLIPPER_STATE_FILE"] = str(_job_state_file(job_id))
+    # This job's render lock serialises us against Series 2 trim
+    # re-renders OF THIS JOB (same workdir → same ASS temp path).
+    # Other jobs hold their own locks and run in parallel.
+    with _render_lock_for(job_id):
         try:
             with open(log_path, "w", encoding="utf-8") as log:
                 proc = subprocess.Popen(
-                    cmd, cwd=str(REPO_ROOT), env=env,
+                    cmd, cwd=str(workdir), env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, encoding="utf-8", errors="replace",
                 )
@@ -698,7 +918,7 @@ def _run_job(job_id: str) -> None:
                 for line in proc.stdout:  # stream to log; poll state file for step
                     log.write(line)
                     log.flush()  # keep the tail readable for in-step % parsing
-                    step = _read_pipeline_step()
+                    step = _read_pipeline_step(job_id)
                     if step:
                         _update_job(job_id, step=step)
                 return_code = proc.wait()
@@ -733,17 +953,9 @@ def _run_job(job_id: str) -> None:
         _notify_job_finished(_get_job(job_id) or {})
 
 
-def _worker_loop() -> None:
-    while True:
-        job_id = _job_queue.get()
-        try:
-            _run_job(job_id)
-        finally:
-            _job_queue.task_done()
-
-
-_worker = threading.Thread(target=_worker_loop, daemon=True, name="pipeline-worker")
-_worker.start()
+_dispatcher = threading.Thread(target=_dispatcher_loop, daemon=True,
+                               name="pipeline-dispatcher")
+_dispatcher.start()
 
 # On API restart, jobs left mid-flight can never finish (their subprocess is
 # gone) — mark them failed so the UI doesn't spin forever. Queued jobs are
@@ -779,11 +991,85 @@ with _store_lock:
     if _changed:
         _save_jobs(_jobs)
 
+# ── Optional admin login (Series 4) ──────────────────────────────────────────
+# ONE gate for the whole app, active ONLY when CLIPPER_ADMIN_PASSWORD is
+# set in the backend's environment. Unset → no auth anywhere and the app
+# behaves exactly as it always has. Sessions are random tokens in an
+# httpOnly cookie, kept server-side with a 7-day expiry. The password is
+# read from the environment per request (never stored), so rotating it
+# takes effect without a code change.
+SESSION_COOKIE = "clipper_session"
+SESSION_TTL_SECONDS = 7 * 24 * 3600
+_sessions: dict[str, float] = {}  # token -> expiry (epoch seconds)
+_sessions_lock = threading.Lock()
+_login_state = {"failures": 0, "blocked_until": 0.0}
+_login_state_lock = threading.Lock()
+
+
+def _auth_required() -> bool:
+    return bool(os.environ.get("CLIPPER_ADMIN_PASSWORD"))
+
+
+def _session_valid(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    with _sessions_lock:
+        expiry = _sessions.get(token)
+        if expiry is None:
+            return False
+        if expiry < time.time():
+            _sessions.pop(token, None)
+            return False
+        return True
+
+
+def _login_lockout_seconds() -> float:
+    try:
+        return max(1.0, float(os.environ.get("CLIPPER_LOGIN_LOCKOUT_SECONDS", "60")))
+    except ValueError:
+        return 60.0
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(max_length=500)
+
+
+class AuthState(BaseModel):
+    auth_required: bool
+    authenticated: bool
+
+
 # ── App ──────────────────────────────────────────────────────────────────────
 app = FastAPI(title="Universal Clipper Web API", version="0.1.0")
+
+
+@app.middleware("http")
+async def _auth_gate(request: Request, call_next):
+    """When the admin password is configured, every /api/* route except
+    /api/health and /api/auth/* needs a valid session cookie. Static
+    files (the Docker-served frontend) are NOT gated — the SPA must
+    load so it can show the login screen; its API calls are what 401."""
+    path = request.url.path
+    if (path.startswith("/api/") and path != "/api/health"
+            and not path.startswith("/api/auth/")
+            and _auth_required()
+            and not _session_valid(request.cookies.get(SESSION_COOKIE))):
+        return JSONResponse({"detail": "Authentication required"},
+                            status_code=401)
+    return await call_next(request)
+
+
+# CORS is added AFTER the auth gate so it sits OUTSIDE it in the
+# middleware stack: preflight requests (which carry no cookie) are
+# answered by CORS before the gate runs, and the gate's 401 responses
+# still carry the CORS headers the dev frontend needs to read them.
+# allow_credentials + explicit origins (never a wildcard with
+# credentials) so the session cookie works from the Vite dev server.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
+                   "http://localhost:8000", "http://127.0.0.1:8000"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -795,6 +1081,131 @@ def health() -> dict:
             "pipeline_present": PIPELINE_SCRIPT.exists()}
 
 
+@app.get("/api/auth/me", response_model=AuthState)
+def auth_me(request: Request) -> AuthState:
+    required = _auth_required()
+    return AuthState(
+        auth_required=required,
+        authenticated=(not required)
+        or _session_valid(request.cookies.get(SESSION_COOKIE)))
+
+
+@app.post("/api/auth/login", response_model=AuthState)
+def auth_login(payload: LoginRequest, response: Response) -> AuthState:
+    if not _auth_required():
+        # No gate configured — logging in is a harmless no-op.
+        return AuthState(auth_required=False, authenticated=True)
+    now = time.time()
+    with _login_state_lock:
+        blocked_until = _login_state["blocked_until"]
+    if blocked_until > now:
+        raise HTTPException(
+            429, f"Too many failed attempts — try again in "
+                 f"{int(blocked_until - now) + 1}s")
+    expected = os.environ.get("CLIPPER_ADMIN_PASSWORD") or ""
+    if not hmac.compare_digest(payload.password, expected):
+        with _login_state_lock:
+            _login_state["failures"] += 1
+            if _login_state["failures"] >= 5:
+                # 5 consecutive failures → lockout window. The counter
+                # resets when the window starts, so a legitimate user
+                # isn't locked out forever by an old burst.
+                _login_state["blocked_until"] = now + _login_lockout_seconds()
+                _login_state["failures"] = 0
+        time.sleep(0.4)  # small artificial delay against brute force
+        raise HTTPException(401, "Incorrect password")
+    with _login_state_lock:
+        _login_state["failures"] = 0
+        _login_state["blocked_until"] = 0.0
+    token = secrets.token_urlsafe(32)
+    with _sessions_lock:
+        _sessions[token] = now + SESSION_TTL_SECONDS
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_TTL_SECONDS,
+                        httponly=True, samesite="lax", path="/")
+    return AuthState(auth_required=True, authenticated=True)
+
+
+@app.post("/api/auth/logout", response_model=AuthState)
+def auth_logout(request: Request, response: Response) -> AuthState:
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        with _sessions_lock:
+            _sessions.pop(token, None)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return AuthState(auth_required=_auth_required(), authenticated=False)
+
+
+# ── Clients (Series 4 workspaces) ────────────────────────────────────────────
+@app.get("/api/clients", response_model=list[ClientOut])
+def list_clients() -> list[ClientOut]:
+    clients = _clients_map()
+    with _store_lock:
+        jobs = list(_load_jobs().values())
+    ordered = sorted(clients.values(), key=lambda c: c["created_at"])
+    return [_client_out(c, jobs) for c in ordered]
+
+
+@app.post("/api/clients", response_model=ClientOut, status_code=201)
+def create_client(payload: ClientCreate) -> ClientOut:
+    client = {
+        "id": uuid.uuid4().hex[:12],
+        "name": payload.name.strip(),
+        "default_caption_template": payload.default_caption_template,
+        "default_brand_color": payload.default_brand_color,
+        "notes": payload.notes,
+        "created_at": time.time(),
+    }
+    with _clients_lock:
+        clients = _load_clients()
+        clients[client["id"]] = client
+        _save_clients(clients)
+    return _client_out(client)
+
+
+@app.patch("/api/clients/{client_id}", response_model=ClientOut)
+def update_client(client_id: str, payload: ClientUpdate) -> ClientOut:
+    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    if "name" in updates:
+        updates["name"] = updates["name"].strip()
+    with _clients_lock:
+        clients = _load_clients()
+        client = clients.get(client_id)
+        if client is None:
+            raise HTTPException(404, "Client not found")
+        client.update(updates)
+        _save_clients(clients)
+    return _client_out(client)
+
+
+@app.delete("/api/clients/{client_id}", status_code=204)
+def delete_client(client_id: str) -> None:
+    """Delete a client WITHOUT touching its work: every job and monitor
+    that referenced it simply becomes unassigned (client_id → null)."""
+    with _clients_lock:
+        clients = _load_clients()
+        if clients.pop(client_id, None) is None:
+            raise HTTPException(404, "Client not found")
+        _save_clients(clients)
+    with _store_lock:
+        jobs = _load_jobs()
+        changed = False
+        for job in jobs.values():
+            if job.get("client_id") == client_id:
+                job["client_id"] = None
+                changed = True
+        if changed:
+            _save_jobs(jobs)
+    with _monitors_lock:
+        monitors = _load_monitors()
+        changed = False
+        for monitor in monitors.values():
+            if monitor.get("client_id") == client_id:
+                monitor["client_id"] = None
+                changed = True
+        if changed:
+            _save_monitors(monitors)
+
+
 @app.post("/api/jobs", response_model=JobOut, status_code=202)
 async def create_job(request: Request) -> JobOut:
     """Create a job. Accepts JSON (youtube) or multipart form (upload)."""
@@ -802,11 +1213,13 @@ async def create_job(request: Request) -> JobOut:
     source_path: Optional[str] = None
     yt_fields = {"video_id": None, "thumbnail_url": None, "embed_url": None}
 
+    client_id: Optional[str] = None
     if content_type.startswith("multipart/form-data"):
         form = await request.form()
         file = form.get("file")
         if file is None or not hasattr(file, "read"):
             raise HTTPException(422, "multipart body must include a 'file' field")
+        client_id = str(form["client_id"]) if form.get("client_id") else None
         options = JobOptions(
             num_clips=int(form.get("num_clips", 7)),
             language=form.get("language") or None,
@@ -842,12 +1255,16 @@ async def create_job(request: Request) -> JobOut:
         source_type = "youtube"
         options = payload.options
         yt_fields = _youtube_fields(source)
+        client_id = payload.client_id
 
+    if client_id and _get_client(client_id) is None:
+        raise HTTPException(422, "Unknown client_id — create the client first")
     job = {
         "id": job_id,
         "source_type": source_type,
         "source": source,
         "source_path": source_path,
+        "client_id": client_id,
         **yt_fields,
         "status": "queued",
         "step": None,
@@ -871,7 +1288,8 @@ def list_jobs() -> list[JobOut]:
     with _store_lock:
         jobs = list(_load_jobs().values())
     jobs.sort(key=lambda j: j["created_at"], reverse=True)
-    return [_job_out(j) for j in jobs]
+    clients = _clients_map()
+    return [_job_out(j, clients) for j in jobs]
 
 
 @app.get("/api/jobs/{job_id}", response_model=JobOut)
@@ -880,7 +1298,7 @@ def get_job(job_id: str) -> JobOut:
     if job is None:
         raise HTTPException(404, "Job not found")
     if job["status"] == "running":  # refresh live step for the detail view
-        step = _read_pipeline_step()
+        step = _read_pipeline_step(job_id)
         if step and step != job.get("step"):
             job = _update_job(job_id, step=step) or job
     return _job_out(job)
@@ -1216,8 +1634,12 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
     def fail(message: str) -> None:
         _update_clip(job_id, clip_id, trim={"status": "failed", "error": message})
 
-    if not _RENDER_LOCK.acquire(blocking=False):
-        fail("The pipeline is busy with another job — try again when it finishes.")
+    # Per-job render lock (Series 4): a trim collides only with renders
+    # of the SAME job (same workdir → same ASS temp path), never with
+    # other jobs' renders, which run in parallel in their own workdirs.
+    render_lock = _render_lock_for(job_id)
+    if not render_lock.acquire(blocking=False):
+        fail("A render for this job is already running — try again when it finishes.")
         return
     try:
         job = _get_job(job_id)
@@ -1256,9 +1678,14 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        # Run the renderer with the job's workdir as CWD: its one
+        # CWD-relative path — the temp ASS file (./temp_work/_temp_*.ass)
+        # — then lands in the job's private temp_work/, isolated from
+        # every other job's renders.
+        workdir = _prepare_workdir(job_id)
         try:
             proc = subprocess.run(
-                cmd, cwd=str(REPO_ROOT), env=env, capture_output=True,
+                cmd, cwd=str(workdir), env=env, capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
                 timeout=TRIM_TIMEOUT_SECONDS)
             output = (proc.stdout or "") + (proc.stderr or "")
@@ -1317,7 +1744,7 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
                 _update_clip(job_id, clip_id, thumbnail_file=name)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-        _RENDER_LOCK.release()
+        render_lock.release()
 
 
 @app.post("/api/jobs/{job_id}/clips/{clip_id}/trim",
@@ -1398,10 +1825,15 @@ def delete_job(job_id: str) -> None:
         if job is None:
             raise HTTPException(404, "Job not found")
         _save_jobs(jobs)
-    # Remove rendered outputs + log. The source is KEPT (uploaded file and,
-    # for YouTube jobs, the pipeline's own cached download in temp_work/)
-    # following Pack A's cleanup rule: never delete the source video.
+    # Remove rendered outputs + log + the job's private pipeline
+    # workspace (Series 4: its scratch, its pipeline copy and ITS copy
+    # of the download — with per-job workspaces the download belongs to
+    # the job, so it goes with it). The user's uploaded original in
+    # uploads/ is never touched, following Pack A's rule.
     shutil.rmtree(OUTPUTS_DIR / job_id, ignore_errors=True)
+    shutil.rmtree(_job_workdir(job_id), ignore_errors=True)
+    with _render_locks_guard:
+        _render_locks.pop(job_id, None)
     (LOG_DIR / f"{job_id}.log").unlink(missing_ok=True)
 
 
@@ -1416,7 +1848,8 @@ def delete_job(job_id: str) -> None:
 
 def _register_job(source_type: str, source: str, options: dict,
                   source_path: Optional[str] = None,
-                  origin: Optional[dict] = None) -> dict:
+                  origin: Optional[dict] = None,
+                  client_id: Optional[str] = None) -> dict:
     """Create + enqueue a job record — the shared path for monitor- and
     live-created jobs (the POST /api/jobs endpoint builds its own record
     because it also handles the upload stream)."""
@@ -1428,6 +1861,7 @@ def _register_job(source_type: str, source: str, options: dict,
         "source_type": source_type,
         "source": source,
         "source_path": source_path,
+        "client_id": client_id,
         **yt_fields,
         "status": "queued",
         "step": None,
@@ -1644,6 +2078,9 @@ class MonitorCreate(BaseModel):
     mode: str = Field(default="notify", pattern="^(notify|auto)$")
     enabled: bool = True
     options: MonitorOptions = MonitorOptions()
+    # Series 4: the workspace this monitor (and the jobs it creates)
+    # belongs to. Null = personal / unassigned.
+    client_id: Optional[str] = None
 
 
 class MonitorUpdate(BaseModel):
@@ -1671,6 +2108,9 @@ class MonitorOut(BaseModel):
     last_checked_at: Optional[float] = None
     last_job_id: Optional[str] = None
     created_at: float
+    # Series 4 workspace (name resolved at read time, like jobs).
+    client_id: Optional[str] = None
+    client_name: Optional[str] = None
 
 
 def _load_monitors() -> dict[str, dict]:
@@ -1704,8 +2144,15 @@ def _update_monitor(monitor_id: str, **updates) -> Optional[dict]:
         return monitor
 
 
-def _monitor_out(monitor: dict) -> MonitorOut:
+def _monitor_out(monitor: dict, clients: Optional[dict] = None) -> MonitorOut:
     data = {k: monitor[k] for k in MonitorOut.model_fields if k in monitor}
+    if monitor.get("client_id"):
+        if clients is None:
+            clients = _clients_map()
+        client = clients.get(monitor["client_id"])
+        data["client_name"] = client.get("name") if client else None
+    else:
+        data["client_name"] = None
     return MonitorOut(**data)
 
 
@@ -1783,7 +2230,8 @@ def _monitor_create_job(monitor: dict, video: dict) -> dict:
         "youtube", video["url"], _monitor_job_options(monitor),
         origin={"type": "monitor", "monitor_id": monitor["id"],
                 "channel_name": monitor.get("channel_name")
-                or monitor["channel_input"]})
+                or monitor["channel_input"]},
+        client_id=monitor.get("client_id"))
 
 
 def _monitor_poll_once() -> None:
@@ -1868,7 +2316,8 @@ def list_monitors() -> list[MonitorOut]:
     with _monitors_lock:
         monitors = list(_load_monitors().values())
     monitors.sort(key=lambda m: m["created_at"], reverse=True)
-    return [_monitor_out(m) for m in monitors]
+    clients = _clients_map()
+    return [_monitor_out(m, clients) for m in monitors]
 
 
 @app.post("/api/monitors", response_model=MonitorOut, status_code=201)
@@ -1877,6 +2326,8 @@ def create_monitor(payload: MonitorCreate) -> MonitorOut:
     the baseline and is marked seen — adding a monitor never creates a
     job and never floods the queue with the channel's backlog. (The UI
     offers "Clip latest now" as a separate, explicit action.)"""
+    if payload.client_id and _get_client(payload.client_id) is None:
+        raise HTTPException(422, "Unknown client_id — create the client first")
     channel_name = payload.channel_input
     baseline = None
     seen: list[str] = []
@@ -1900,6 +2351,7 @@ def create_monitor(payload: MonitorCreate) -> MonitorOut:
         "seen_video_ids": seen,
         "pending_videos": [],
         "options": payload.options.model_dump(),
+        "client_id": payload.client_id,
         "last_checked_at": time.time(),
         "last_job_id": None,
         "created_at": time.time(),
@@ -2303,3 +2755,15 @@ with _live_lock:
             _live_changed = True
     if _live_changed:
         _save_live_sessions(_sessions)
+
+
+# ── Built frontend (Series 4, Docker single-container mode) ─────────────────
+# When the frontend has been built (web/frontend/dist exists — the Docker
+# image builds it in a Node stage), serve it from this same app so one
+# container on one port is the whole product. In dev the directory
+# doesn't exist (Vite serves the frontend on 5173) and nothing changes.
+# Mounted LAST so every /api/* route registered above wins.
+_FRONTEND_DIST = BACKEND_DIR.parent / "frontend" / "dist"
+if _FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=str(_FRONTEND_DIST), html=True),
+              name="frontend")

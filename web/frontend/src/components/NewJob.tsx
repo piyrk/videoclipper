@@ -1,7 +1,13 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { createUploadJob, createYouTubeJob, getInsights, parseYouTubeId } from '../api'
-import type { Insights, Job } from '../api'
+import {
+  createUploadJob,
+  createYouTubeJob,
+  getInsights,
+  listClients,
+  parseYouTubeId,
+} from '../api'
+import type { Client, Insights, Job } from '../api'
 
 const PATTERN_LABELS: Record<string, string> = {
   question: 'question',
@@ -21,6 +27,12 @@ export default function NewJob({ onCreated }: Props) {
   const [language, setLanguage] = useState('')
   const [captionTemplate, setCaptionTemplate] = useState('classic')
   const [brandColor, setBrandColor] = useState('#ffff00')
+  // Series 4: optional client (workspace). Picking one applies its
+  // default caption look — but only until the user changes the look
+  // by hand; a manual choice is never overridden by the selector.
+  const [clients, setClients] = useState<Client[]>([])
+  const [clientId, setClientId] = useState('')
+  const lookTouched = useRef(false)
   // Series 3 insight bias: an explicit opt-in, NEVER preselected.
   const [useInsights, setUseInsights] = useState(false)
   const [insights, setInsights] = useState<Insights | null>(null)
@@ -31,8 +43,20 @@ export default function NewJob({ onCreated }: Props) {
     getInsights()
       .then(setInsights)
       .catch(() => setInsights(null))
+    listClients()
+      .then(setClients)
+      .catch(() => setClients([]))
   }, [])
   const boostPattern = insights?.boost_pattern ?? null
+
+  function pickClient(id: string) {
+    setClientId(id)
+    const client = clients.find((c) => c.id === id)
+    if (client && !lookTouched.current) {
+      setCaptionTemplate(client.default_caption_template)
+      setBrandColor(client.default_brand_color ?? '#ffff00')
+    }
+  }
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -48,8 +72,11 @@ export default function NewJob({ onCreated }: Props) {
       }
       const job =
         mode === 'youtube'
-          ? await createYouTubeJob(url.trim(), options)
-          : await createUploadJob(file as File, options)
+          ? await createYouTubeJob(url.trim(), options, clientId || null)
+          : await createUploadJob(file as File, {
+              ...options,
+              client_id: clientId || null,
+            })
       onCreated(job)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create the job')
@@ -158,6 +185,31 @@ export default function NewJob({ onCreated }: Props) {
           </div>
         </div>
 
+        {clients.length > 0 && (
+          <div>
+            <label htmlFor="client_id" className="mb-1.5 block font-medium">
+              Client (optional)
+            </label>
+            <select
+              id="client_id"
+              className="field"
+              value={clientId}
+              onChange={(e) => pickClient(e.target.value)}
+            >
+              <option value="">Personal — no client</option>
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1.5 text-sm text-ink-muted">
+              Choosing a client applies their default caption style and
+              brand colour — unless you change them yourself below.
+            </p>
+          </div>
+        )}
+
         <div className="grid gap-5 sm:grid-cols-2">
           <div>
             <label htmlFor="caption_template" className="mb-1.5 block font-medium">
@@ -167,7 +219,10 @@ export default function NewJob({ onCreated }: Props) {
               id="caption_template"
               className="field"
               value={captionTemplate}
-              onChange={(e) => setCaptionTemplate(e.target.value)}
+              onChange={(e) => {
+                lookTouched.current = true
+                setCaptionTemplate(e.target.value)
+              }}
             >
               <option value="classic">Classic — the original look</option>
               <option value="bold">Bold — bigger, boxed, uppercase</option>
@@ -184,7 +239,10 @@ export default function NewJob({ onCreated }: Props) {
                 type="color"
                 className="field h-11 w-16 shrink-0 cursor-pointer p-1"
                 value={brandColor}
-                onChange={(e) => setBrandColor(e.target.value)}
+                onChange={(e) => {
+                  lookTouched.current = true
+                  setBrandColor(e.target.value)
+                }}
               />
               <p className="text-sm text-ink-muted">
                 Highlights the energy words in every caption.

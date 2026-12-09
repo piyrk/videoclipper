@@ -1,0 +1,21 @@
+# BuildKit reads this file (named after the Dockerfile) for builds that
+# use web/docker/Dockerfile with the repo root as context. It keeps dev
+# state, secrets and build artefacts out of the image: the frontend is
+# rebuilt in stage 1, app data lives in a volume, and uploader auth
+# files are mounted at runtime via /auth — never baked in.
+.git
+**/__pycache__
+**/*.pyc
+web/backend/.venv
+web/backend/data
+web/frontend/node_modules
+web/frontend/dist
+temp_work
+final_clips
+pipeline_state.json
+client_secrets.json
+youtube_token.json
+instagram_config.json
+instagram_session.json
+instagram_graph.json
+cookies.txt

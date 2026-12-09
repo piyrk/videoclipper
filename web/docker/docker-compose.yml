@@ -1,0 +1,44 @@
+# Universal Clipper — one-command run (Series 4).
+#
+#   cd web/docker
+#   docker compose up --build
+#
+# Then open http://localhost:8000 — the container serves the API and the
+# built frontend on that single port.
+#
+# Environment: set any of these in your shell (or a .env file beside
+# this one) before `docker compose up`; all are optional.
+#   GEMINI_API_KEY            - AI titles/descriptions (Series 2)
+#   CLIPPER_ADMIN_PASSWORD    - OPTIONAL admin login for the whole app.
+#                               Leave unset and there is no login at all.
+#   CLIPPER_TELEGRAM_BOT_TOKEN / CLIPPER_TELEGRAM_CHAT_ID - job alerts
+#   CLIPPER_MAX_PARALLEL      - concurrent pipeline jobs (default 2)
+#
+# Uploader auth (YouTube/Instagram publishing + stats): drop any of
+# client_secrets.json, youtube_token.json, instagram_config.json,
+# instagram_session.json, instagram_graph.json, cookies.txt into the
+# ./auth folder beside this file — the entrypoint links them into place
+# at startup. Nothing is baked into the image.
+
+services:
+  clipper:
+    build:
+      context: ../..
+      dockerfile: web/docker/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      CLIPPER_ADMIN_PASSWORD: ${CLIPPER_ADMIN_PASSWORD:-}
+      CLIPPER_TELEGRAM_BOT_TOKEN: ${CLIPPER_TELEGRAM_BOT_TOKEN:-}
+      CLIPPER_TELEGRAM_CHAT_ID: ${CLIPPER_TELEGRAM_CHAT_ID:-}
+      CLIPPER_MAX_PARALLEL: ${CLIPPER_MAX_PARALLEL:-2}
+    volumes:
+      # All app state (jobs, clients, monitors, outputs, per-job
+      # workspaces) survives container restarts in this volume.
+      - clipper-data:/app/web/backend/data
+      - ./auth:/auth:ro
+    restart: unless-stopped
+
+volumes:
+  clipper-data:

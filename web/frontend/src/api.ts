@@ -122,6 +122,9 @@ export interface Job {
   /** Series 3: last stats-refresh outcome for this job. */
   stats_status: string | null
   stats_message: string | null
+  /** Series 4: the client (workspace) this job belongs to, if any. */
+  client_id: string | null
+  client_name: string | null
 }
 
 /** Client-side twin of the backend parser — used only for the live
@@ -134,8 +137,22 @@ export function parseYouTubeId(url: string): string | null {
   return m ? m[1] : null
 }
 
+/** Series 4: the App registers a handler here so any 401 from the API
+ * (session expired / never logged in) flips the UI to the login screen. */
+let unauthorizedHandler: (() => void) | null = null
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, init)
+  const res = await fetch(`${API_BASE}${path}`, {
+    credentials: 'include',
+    ...init,
+  })
+  if (res.status === 401 && !path.startsWith('/api/auth/')) {
+    unauthorizedHandler?.()
+  }
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`
     try {
@@ -162,11 +179,17 @@ export function getJob(id: string): Promise<Job> {
 export function createYouTubeJob(
   url: string,
   options: Omit<JobOptions, 'model'> & { model?: string },
+  clientId?: string | null,
 ): Promise<Job> {
   return request<Job>('/api/jobs', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ source_type: 'youtube', url, options }),
+    body: JSON.stringify({
+      source_type: 'youtube',
+      url,
+      options,
+      client_id: clientId ?? null,
+    }),
   })
 }
 
@@ -178,6 +201,7 @@ export function createUploadJob(
     caption_template?: string
     brand_color?: string | null
     use_insights?: boolean
+    client_id?: string | null
   },
 ): Promise<Job> {
   const form = new FormData()
@@ -187,11 +211,16 @@ export function createUploadJob(
   if (options.caption_template) form.append('caption_template', options.caption_template)
   if (options.brand_color) form.append('brand_color', options.brand_color)
   if (options.use_insights) form.append('use_insights', 'true')
+  if (options.client_id) form.append('client_id', options.client_id)
   return request<Job>('/api/jobs', { method: 'POST', body: form })
 }
 
 export async function deleteJob(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/jobs/${id}`, { method: 'DELETE' })
+  const res = await fetch(`${API_BASE}/api/jobs/${id}`, {
+    method: 'DELETE',
+    credentials: 'include',
+  })
+  if (res.status === 401) unauthorizedHandler?.()
   if (!res.ok && res.status !== 204) throw new Error(`Delete failed: ${res.status}`)
 }
 
@@ -315,6 +344,9 @@ export interface Monitor {
   last_checked_at: number | null
   last_job_id: string | null
   created_at: number
+  /** Series 4 workspace, if any. */
+  client_id: string | null
+  client_name: string | null
 }
 
 export function listMonitors(): Promise<Monitor[]> {
@@ -325,6 +357,7 @@ export function createMonitor(input: {
   channel_input: string
   mode: MonitorMode
   options: MonitorOptions
+  client_id?: string | null
 }): Promise<Monitor> {
   return request<Monitor>('/api/monitors', {
     method: 'POST',
@@ -345,7 +378,11 @@ export function updateMonitor(
 }
 
 export async function deleteMonitor(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/monitors/${id}`, { method: 'DELETE' })
+  const res = await fetch(`${API_BASE}/api/monitors/${id}`, {
+    method: 'DELETE',
+    credentials: 'include',
+  })
+  if (res.status === 401) unauthorizedHandler?.()
   if (!res.ok && res.status !== 204) throw new Error(`Delete failed: ${res.status}`)
 }
 
@@ -398,4 +435,80 @@ export function startLiveSession(input: {
 
 export function stopLiveSession(id: string): Promise<LiveSession> {
   return request<LiveSession>(`/api/live-sessions/${id}/stop`, { method: 'POST' })
+}
+
+// ── Series 4: optional admin login ──────────────────────────────────────────
+
+/** The gate exists only when the backend has CLIPPER_ADMIN_PASSWORD
+ * set. When it doesn't, auth_required is false and every call is open —
+ * the UI then shows no login screen and no logout button. */
+export interface AuthState {
+  auth_required: boolean
+  authenticated: boolean
+}
+
+export function fetchMe(): Promise<AuthState> {
+  return request<AuthState>('/api/auth/me')
+}
+
+export function login(password: string): Promise<AuthState> {
+  return request<AuthState>('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+}
+
+export function logout(): Promise<AuthState> {
+  return request<AuthState>('/api/auth/logout', { method: 'POST' })
+}
+
+// ── Series 4: clients (workspaces) ──────────────────────────────────────────
+
+/** A client is an organising label — the brand/channel owner whose work
+ * this is — with default caption look. Not an account: no logins. */
+export interface Client {
+  id: string
+  name: string
+  default_caption_template: string
+  default_brand_color: string | null
+  notes: string
+  created_at: number
+  job_count: number
+}
+
+export interface ClientInput {
+  name: string
+  default_caption_template: string
+  default_brand_color: string | null
+  notes: string
+}
+
+export function listClients(): Promise<Client[]> {
+  return request<Client[]>('/api/clients')
+}
+
+export function createClient(input: ClientInput): Promise<Client> {
+  return request<Client>('/api/clients', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+}
+
+export function updateClient(id: string, patch: Partial<ClientInput>): Promise<Client> {
+  return request<Client>(`/api/clients/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+}
+
+export async function deleteClient(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/clients/${id}`, {
+    method: 'DELETE',
+    credentials: 'include',
+  })
+  if (res.status === 401) unauthorizedHandler?.()
+  if (!res.ok && res.status !== 204) throw new Error(`Delete failed: ${res.status}`)
 }

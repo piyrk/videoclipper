@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
-import { deleteJob, getInsights, listJobs } from '../api'
-import type { Insights, Job, JobStatus } from '../api'
+import { deleteJob, getInsights, listClients, listJobs } from '../api'
+import type { Client, Insights, Job, JobStatus } from '../api'
 import { ProgressBar } from './Progress'
+
+/** Series 4: the workspace chip shown on job rows/headers. */
+export function ClientBadge({ job }: { job: Job }) {
+  if (!job.client_name) return null
+  return (
+    <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-100 px-2.5 py-1 font-mono text-[11px] font-medium text-brand-800">
+      {job.client_name}
+    </span>
+  )
+}
 
 const STATUS_STYLES: Record<JobStatus, string> = {
   queued: 'bg-amber-100 text-amber-900',
@@ -123,6 +133,10 @@ interface Props {
 export default function JobsList({ onOpen }: Props) {
   const [jobs, setJobs] = useState<Job[]>([])
   const [error, setError] = useState<string | null>(null)
+  // Series 4: filter by workspace — 'all', 'none' (personal), or a
+  // client id.
+  const [clients, setClients] = useState<Client[]>([])
+  const [clientFilter, setClientFilter] = useState('all')
 
   const refresh = useCallback(async () => {
     try {
@@ -132,6 +146,18 @@ export default function JobsList({ onOpen }: Props) {
       setError(err instanceof Error ? err.message : 'Could not reach the backend')
     }
   }, [])
+
+  useEffect(() => {
+    listClients()
+      .then(setClients)
+      .catch(() => setClients([]))
+  }, [])
+
+  const visibleJobs = jobs.filter((job) => {
+    if (clientFilter === 'all') return true
+    if (clientFilter === 'none') return !job.client_id
+    return job.client_id === clientFilter
+  })
 
   useEffect(() => {
     void refresh()
@@ -165,13 +191,39 @@ export default function JobsList({ onOpen }: Props) {
 
       <InsightsCard />
 
+      {clients.length > 0 && jobs.length > 0 && (
+        <div className="mt-6 flex items-center gap-3">
+          <label htmlFor="client_filter" className="font-medium">
+            Client
+          </label>
+          <select
+            id="client_filter"
+            className="field max-w-xs"
+            value={clientFilter}
+            onChange={(e) => setClientFilter(e.target.value)}
+          >
+            <option value="all">All clients</option>
+            <option value="none">Personal (no client)</option>
+            {clients.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
       {jobs.length === 0 && !error ? (
         <div className="card mt-6 p-8 text-center text-ink-muted">
           No jobs yet. Start one from the “New Job” tab.
         </div>
+      ) : visibleJobs.length === 0 ? (
+        <div className="card mt-6 p-8 text-center text-ink-muted">
+          No jobs for this client yet.
+        </div>
       ) : (
         <ul className="mt-6 space-y-3">
-          {jobs.map((job) => (
+          {visibleJobs.map((job) => (
             <li key={job.id} className="card flex flex-wrap items-center gap-3 p-4">
               {job.thumbnail_url ? (
                 <img
@@ -196,9 +248,10 @@ export default function JobsList({ onOpen }: Props) {
                   {job.source_type} · {new Date(job.created_at * 1000).toLocaleString()} ·{' '}
                   {job.clips.length} clip{job.clips.length === 1 ? '' : 's'}
                 </p>
-                {job.origin && (
-                  <p className="mt-1.5">
+                {(job.origin || job.client_name) && (
+                  <p className="mt-1.5 flex flex-wrap gap-1.5">
                     <OriginBadge job={job} />
+                    <ClientBadge job={job} />
                   </p>
                 )}
                 {(job.status === 'running' || job.status === 'queued') && (

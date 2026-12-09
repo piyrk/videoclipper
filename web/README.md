@@ -12,10 +12,14 @@ renderer; with defaults every invocation is identical to before.)
 ```text
 web/
 ├── backend/    FastAPI app (app.py), job store, uploads + rendered outputs
-└── frontend/   Vite + React + TypeScript + Tailwind v3 single-page app
+├── frontend/   Vite + React + TypeScript + Tailwind v3 single-page app
+└── docker/     Single-container deploy pack (Dockerfile + compose)
 ```
 
 ## Run it
+
+**Either** with Docker — one command, one port, everything included
+(see [Docker](#docker-series-4) below) — **or** the two dev servers:
 
 ### 1. Backend (port 8000)
 
@@ -55,7 +59,12 @@ default; override with `VITE_API_URL` (e.g. in `web/frontend/.env`).
 | PATCH | `/api/jobs/{id}/clips/{clip_id}/text` | Save user-edited publish text for one clip |
 | GET | `/api/jobs/{id}/clips/{clip_id}/thumbnail` | The clip's auto-generated thumbnail (JPEG), when one exists |
 | POST | `/api/jobs/{id}/clips/{clip_id}/trim` | Shift one clip's start/end — JSON `{start_delta, end_delta}` seconds — and re-render just that clip (background; poll the clip's `trim` state) |
-| DELETE | `/api/jobs/{id}` | Delete the job record + rendered clips. The source video is kept, per the pipeline's cleanup rules |
+| DELETE | `/api/jobs/{id}` | Delete the job record, its rendered clips and its private pipeline workspace (incl. its copy of the download). The uploaded original in `data/uploads/` is never deleted |
+| GET / POST | `/api/clients` | List / create clients (workspaces) — name, default caption template + brand colour, notes; list entries carry a `job_count` |
+| PATCH / DELETE | `/api/clients/{id}` | Edit a client / delete it — deleting never deletes work: its jobs and monitors just become unassigned |
+| GET | `/api/auth/me` | `{auth_required, authenticated}` — `auth_required` is true only when `CLIPPER_ADMIN_PASSWORD` is set on the backend |
+| POST | `/api/auth/login` | `{password}` → session cookie (only meaningful when the gate is on) |
+| POST | `/api/auth/logout` | Clear the session |
 | POST | `/api/jobs/{id}/refresh-stats` | Refresh YouTube stats (views/likes/comments) for the job's published clips; the outcome lands on the job's `stats_status` |
 | GET | `/api/insights` | Published-clip performance bucketed by opening pattern, with sample sizes and the qualifying boost pattern (if any) |
 | GET / POST | `/api/monitors` | List / add channel monitors. Adding one only sets a baseline — it never creates a job |
@@ -81,14 +90,24 @@ for every other step (no signal exists; nothing is invented).
 
 ## How jobs run
 
-Jobs execute **one at a time** in a background worker thread. This is
-deliberate: the pipeline shares `temp_work/` and `pipeline_state.json` at the
-repo root, so concurrent runs would corrupt each other. Extra jobs stay
-`queued` until the worker is free. While a job runs, the API reads the
-pipeline's own `pipeline_state.json` to report the live step ("Transcribing",
-"Scoring clip candidates", …). Job records live in
-`web/backend/data/jobs.json`; per-job clips in `web/backend/data/outputs/<job_id>/`
-and per-job pipeline logs in `web/backend/data/logs/`.
+Jobs run in a small **worker pool** — `CLIPPER_MAX_PARALLEL` at a time
+(default **2**); extra jobs stay `queued` until a slot frees. Parallel
+jobs can't corrupt each other because every job runs in its own
+**private workspace**: `run_pipeline.py` resolves all of its working
+paths from its own location, so the backend copies the (small)
+`pipeline/` tree into `web/backend/data/work/<job_id>/` and runs that
+copy — each job gets its own `temp_work/`, its own
+`pipeline_state.json`, its own renderer temp files. While a job runs,
+the API reads *that job's* state file to report the live step
+("Transcribing", "Scoring clip candidates", …). Job records live in
+`web/backend/data/jobs.json`; per-job clips in
+`web/backend/data/outputs/<job_id>/` and per-job pipeline logs in
+`web/backend/data/logs/`.
+
+One honest trade-off: the pipeline's transcript/score caches (Pack C16)
+live in `temp_work/`, so they no longer carry *across* jobs — re-clipping
+the same video re-downloads and re-transcribes it. Within a job,
+everything works as before. Deleting a job removes its workspace too.
 
 ## Publishing (Series 1)
 
@@ -151,9 +170,11 @@ re-render *only that clip*: the backend drives `render_clips.py` with a
 single-clip JSON against the transcript snapshotted into the job's
 output dir at completion, so captions rebuild from the word timestamps.
 It needs the source video to still exist (uploads: kept; YouTube jobs:
-the `temp_work/` download — two-pass jobs have no single source file,
-so trim reports unavailable for them). A render lock keeps trims and
-pipeline jobs from ever rendering at the same time.
+the download in the job's own `temp_work/` — two-pass jobs have no
+single source file, so trim reports unavailable for them). Renders of
+the *same* job serialise on a per-job lock (the renderer's temp caption
+file lives in the job's workspace); renders of different jobs proceed
+in parallel.
 
 ## Automation (Series 3) — always behind an explicit option
 
@@ -211,6 +232,77 @@ a normal job (origin `live`). Stopping — or the stream ending on its
 own — processes one final partial window when ≥ 60 s remains
 unclipped, then lands the session in `stopped` / `done`.
 
+## Clients / workspaces (Series 4)
+
+A **client** is the brand or channel owner whose work this is — an
+organising label, *not* an account: nobody logs in as a client, and
+there is no registration. Each client has a name, a default caption
+template + brand colour, and notes (Clients page; records in
+`web/backend/data/clients.json`).
+
+- New jobs and new monitors can be assigned to a client (the selector
+  appears once at least one client exists). Picking a client applies
+  its default caption look — unless you change the look by hand, which
+  is never overridden.
+- Monitor-created jobs inherit the monitor's client.
+- The Jobs view can be filtered by client (or to personal/unassigned),
+  and job/monitor rows show the client name.
+- Deleting a client **never deletes work**: its jobs and monitors just
+  become unassigned.
+
+## Optional admin login (Series 4)
+
+The app is **open by default and needs no login** — exactly as in every
+earlier series. There is no setup wizard, no first-run password prompt,
+no account system.
+
+If — and only if — you expose the app beyond your own machine (say,
+through a tunnel so you can check jobs from your phone), you can switch
+on a single admin password as a safety gate:
+
+```bash
+export CLIPPER_ADMIN_PASSWORD=<a strong password>
+uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+That one environment variable is the only switch. With it set, every
+`/api/*` route (except `/api/health` and the login endpoints) requires
+a session: the UI shows a password screen, a correct login sets an
+httpOnly cookie (7-day server-side session), and a Logout button
+appears in the header. Five consecutive wrong passwords trigger a
+short lockout (`CLIPPER_LOGIN_LOCKOUT_SECONDS`, default 60). Remove
+the variable and restart, and the gate is gone — the app is open again,
+with no other change. On a localhost-only setup you can simply never
+set it.
+
+## Docker (Series 4)
+
+One container serves everything — backend, pipeline and the built
+frontend — on a single port:
+
+```bash
+cd web/docker
+docker compose up --build
+# open http://localhost:8000
+```
+
+- State (jobs, clients, monitors, outputs, workspaces) persists in the
+  `clipper-data` volume.
+- Optional env (shell or a `.env` beside the compose file):
+  `GEMINI_API_KEY`, `CLIPPER_ADMIN_PASSWORD` (optional gate — see
+  above), `CLIPPER_TELEGRAM_BOT_TOKEN`, `CLIPPER_TELEGRAM_CHAT_ID`,
+  `CLIPPER_MAX_PARALLEL`.
+- Uploader auth files (`client_secrets.json`, `youtube_token.json`,
+  `instagram_config.json`, `instagram_session.json`,
+  `instagram_graph.json`, `cookies.txt`) are **not** baked into the
+  image: drop them into `web/docker/auth/` and the entrypoint links
+  them into place at startup.
+- **CPU by default.** Transcription auto-falls back to CPU (int8) when
+  no CUDA libraries are present, so the plain image works anywhere.
+  GPU is optional and not wired into the compose file — it would need
+  the NVIDIA Container Toolkit and a CUDA-enabled base; expect CPU
+  speeds either way unless you build that variant yourself.
+
 ## Telegram notifications (optional)
 
 When a job finishes, the backend can send one Telegram message
@@ -228,16 +320,17 @@ job — it is best-effort only.
 
 ## MVP limits (known, deliberate)
 
-- **No auth, single user.** Anyone who can reach the backend can create and
-  delete jobs. Localhost/dev use only until auth exists.
-- **Sequential processing** (see above) — no parallel jobs.
+- **Single operator.** The optional admin gate (above) protects the one
+  operator's instance; there are no user accounts and no per-client
+  logins — clients are organising labels, not users.
 - **Polling, not push.** The UI refreshes job status every 3 s while a job is
   active; no websockets/SSE yet.
-- **Local disk storage.** Uploads, outputs and the JSON job store live under
+- **Local disk storage.** Uploads, outputs and the JSON stores live under
   `web/backend/data/` — no database, no object storage, no cleanup schedule.
 - **Upload cap** of 4 GiB per file.
-- Deleting a job removes its rendered clips but **keeps the source video**
-  (uploaded file / pipeline download cache), matching Pack A cleanup rules.
+- Deleting a job removes its rendered clips **and its private workspace**
+  (including its copy of the download). The uploaded original in
+  `data/uploads/` is never deleted, matching Pack A cleanup rules.
 - **Publishing needs your own account setup** (files listed above) — the
   web layer adds no credentials of its own. Upload text is the AI text
   when generated/edited, otherwise the hook title + default hashtags.

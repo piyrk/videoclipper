@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   clipLatest,
   clipPending,
   createMonitor,
   deleteMonitor,
+  listClients,
   listLiveSessions,
   listMonitors,
   startLiveSession,
   stopLiveSession,
   updateMonitor,
 } from '../api'
-import type { Job, LiveSession, Monitor, MonitorMode } from '../api'
+import type { Client, Job, LiveSession, Monitor, MonitorMode } from '../api'
 
 interface Props {
   onOpen: (job: Job) => void
@@ -40,6 +41,12 @@ export default function Monitors({ onOpen }: Props) {
   const [captionTemplate, setCaptionTemplate] = useState('classic')
   const [mode, setMode] = useState<MonitorMode>('notify')
   const [adding, setAdding] = useState(false)
+  // Series 4: optional client (workspace) for the monitor and its jobs.
+  // Picking one applies its default caption style (until the user
+  // changes it by hand) and its brand colour.
+  const [clients, setClients] = useState<Client[]>([])
+  const [clientId, setClientId] = useState('')
+  const templateTouched = useRef(false)
 
   // Live form state.
   const [liveUrl, setLiveUrl] = useState('')
@@ -59,6 +66,20 @@ export default function Monitors({ onOpen }: Props) {
   }, [])
 
   useEffect(() => {
+    listClients()
+      .then(setClients)
+      .catch(() => setClients([]))
+  }, [])
+
+  function pickClient(id: string) {
+    setClientId(id)
+    const client = clients.find((c) => c.id === id)
+    if (client && !templateTouched.current) {
+      setCaptionTemplate(client.default_caption_template)
+    }
+  }
+
+  useEffect(() => {
     void refresh()
     const t = setInterval(() => void refresh(), 5000)
     return () => clearInterval(t)
@@ -69,14 +90,16 @@ export default function Monitors({ onOpen }: Props) {
     setAdding(true)
     setError(null)
     try {
+      const client = clients.find((c) => c.id === clientId)
       await createMonitor({
         channel_input: channelInput.trim(),
         mode,
         options: {
           num_clips: numClips,
           caption_template: captionTemplate,
-          brand_color: null,
+          brand_color: client?.default_brand_color ?? null,
         },
+        client_id: clientId || null,
       })
       setChannelInput('')
       setMode('notify')
@@ -296,6 +319,30 @@ export default function Monitors({ onOpen }: Props) {
             monitor never creates a job by itself.
           </p>
         </div>
+        {clients.length > 0 && (
+          <div>
+            <label htmlFor="mon_client" className="mb-1.5 block font-medium">
+              Client (optional)
+            </label>
+            <select
+              id="mon_client"
+              className="field"
+              value={clientId}
+              onChange={(e) => pickClient(e.target.value)}
+            >
+              <option value="">Personal — no client</option>
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <p className="mt-1.5 text-sm text-ink-muted">
+              The monitor and every job it creates belong to this client,
+              with their default caption style and brand colour.
+            </p>
+          </div>
+        )}
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label htmlFor="mon_num_clips" className="mb-1.5 block font-medium">
@@ -319,7 +366,10 @@ export default function Monitors({ onOpen }: Props) {
               id="mon_template"
               className="field"
               value={captionTemplate}
-              onChange={(e) => setCaptionTemplate(e.target.value)}
+              onChange={(e) => {
+                templateTouched.current = true
+                setCaptionTemplate(e.target.value)
+              }}
             >
               <option value="classic">Classic</option>
               <option value="bold">Bold</option>
@@ -388,6 +438,7 @@ export default function Monitors({ onOpen }: Props) {
                   <p className="mt-0.5 font-mono text-xs text-ink-muted">
                     last checked {fmtTime(m.last_checked_at)} · {m.seen_video_ids.length}{' '}
                     seen
+                    {m.client_name ? ` · client: ${m.client_name}` : ''}
                   </p>
                 </div>
                 <span

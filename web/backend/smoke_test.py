@@ -724,4 +724,261 @@ os.environ.pop("CLIPPER_LIVE_TICK_SECONDS", None)
 print("LIVE (SIMULATED) CHECKS PASSED")
 print("SERIES 3 CHECKS PASSED")
 
+# ── Series 4: clients + parallel jobs (fake pipeline) + admin login ──────
+import tempfile
+
+# A) Clients: CRUD, assignment to jobs + monitors, delete-keeps-work.
+r = client.post("/api/clients", json={
+    "name": "Smoke Client", "default_caption_template": "bold",
+    "default_brand_color": "#FF5733", "notes": "smoke"})
+print("POST /api/clients ->", r.status_code)
+assert r.status_code == 201
+_client = r.json()
+_cid = _client["id"]
+assert _client["job_count"] == 0
+assert _client["default_caption_template"] == "bold"
+assert _client["default_brand_color"] == "#FF5733"
+
+# An unknown client_id is rejected at the API boundary (no job created).
+r = client.post("/api/jobs", json={
+    "source_type": "youtube",
+    "url": "https://www.youtube.com/watch?v=INVALID0000",
+    "options": {"num_clips": 1}, "client_id": "no-such-client"})
+assert r.status_code == 422
+print("unknown client_id rejected OK (422)")
+
+# A fabricated job + a monitor carrying the client.
+_s4_job = {
+    "id": "s4job", "source_type": "youtube",
+    "source": "https://www.youtube.com/watch?v=INVALID0000",
+    "source_path": None, "video_id": "INVALID0000",
+    "thumbnail_url": None, "embed_url": None, "client_id": _cid,
+    "status": "done", "step": "Complete", "error": None,
+    "created_at": 1700000000.0, "started_at": 1700000000.0,
+    "finished_at": 1700000060.0,
+    "options": {"num_clips": 1, "language": None, "model": "base"},
+    "clips": [],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs["s4job"] = _s4_job
+    backend._save_jobs(_jobs)
+_job = client.get("/api/jobs/s4job").json()
+assert _job["client_id"] == _cid and _job["client_name"] == "Smoke Client"
+_listing = client.get("/api/clients").json()
+assert next(c for c in _listing if c["id"] == _cid)["job_count"] == 1
+print("client assignment OK (job shows client_name, job_count = 1)")
+
+_orig_listing4 = backend._list_channel_uploads
+backend._list_channel_uploads = lambda ci, limit=8: {
+    "channel_name": "S4 Channel", "channel_id": "UCs4",
+    "entries": [{"video_id": "s4vid000001", "title": "S4 video",
+                 "url": "https://www.youtube.com/watch?v=s4vid000001"}]}
+try:
+    r = client.post("/api/monitors", json={
+        "channel_input": "@s4chan", "client_id": _cid,
+        "options": {"num_clips": 2}})
+    assert r.status_code == 201, r.text
+    _s4_mon = r.json()
+    assert _s4_mon["client_id"] == _cid
+    assert _s4_mon["client_name"] == "Smoke Client"
+finally:
+    backend._list_channel_uploads = _orig_listing4
+print("monitor client OK (monitor carries the workspace)")
+
+# Renaming the client is reflected on the job at read time.
+r = client.patch(f"/api/clients/{_cid}", json={"name": "Renamed Client"})
+assert r.status_code == 200 and r.json()["name"] == "Renamed Client"
+assert client.get("/api/jobs/s4job").json()["client_name"] == "Renamed Client"
+
+# Deleting the client keeps its work — jobs/monitors become unassigned.
+r = client.delete(f"/api/clients/{_cid}")
+assert r.status_code == 204
+_job = client.get("/api/jobs/s4job").json()
+assert _job["client_id"] is None and _job["client_name"] is None
+_mon = next(m for m in client.get("/api/monitors").json()
+            if m["id"] == _s4_mon["id"])
+assert _mon["client_id"] is None and _mon["client_name"] is None
+assert client.delete(f"/api/monitors/{_s4_mon['id']}").status_code == 204
+assert client.delete("/api/jobs/s4job").status_code == 204
+assert all(c["id"] != _cid for c in client.get("/api/clients").json())
+print("client delete OK (work kept, references nulled)")
+print("CLIENT CHECKS PASSED")
+
+# B) Parallel jobs: a tiny FAKE pipeline stands in via the
+# CLIPPER_PIPELINE_SCRIPT test hook. It writes its own state file (with a
+# step name unique to the job) into the job's private workdir, sleeps,
+# and produces one clip — so the checks below prove per-job isolation:
+# two jobs run at once, each reporting its OWN step (no cross-talk).
+_FAKE_PIPELINE = '''
+import json, os, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+out_dir = Path(args[args.index("--output-dir") + 1])
+out_dir.mkdir(parents=True, exist_ok=True)
+job_id = out_dir.name
+workdir = Path(os.environ["CLIPPER_JOB_WORKDIR"])
+state_file = Path(os.environ["CLIPPER_STATE_FILE"])
+temp = workdir / "temp_work"
+temp.mkdir(parents=True, exist_ok=True)
+stem = "fake" + job_id
+state = {"status": "running", "current_step": 2,
+         "step_name": "FakeStep-" + job_id,
+         "video_id": stem, "video_title": "Fake " + job_id, "clips": []}
+state_file.write_text(json.dumps(state), encoding="utf-8")
+time.sleep(3)
+clip_name = stem + "_clip01_score50.mp4"
+(out_dir / clip_name).write_bytes(b"fake mp4")
+(out_dir / "render_summary.json").write_text(json.dumps({"clips": [
+    {"clip_idx": 1, "filename": clip_name, "score": 0.5,
+     "duration": 5.0, "size_mb": 0.1, "tracking_mode": "Fake"}]}),
+    encoding="utf-8")
+(temp / (stem + "_clips.json")).write_text(json.dumps([
+    {"start": 0.0, "end": 5.0, "score": 0.5,
+     "hook_text": "Fake hook " + job_id}]), encoding="utf-8")
+state.update(status="complete", current_step=5, step_name="Complete")
+state_file.write_text(json.dumps(state), encoding="utf-8")
+'''
+_fake_dir = tempfile.mkdtemp(prefix="fake_pipeline_")
+_fake_path = os.path.join(_fake_dir, "fake_pipeline.py")
+with open(_fake_path, "w", encoding="utf-8") as _fh:
+    _fh.write(_FAKE_PIPELINE)
+
+
+def _post_fake_job():
+    r = client.post("/api/jobs", json={
+        "source_type": "youtube",
+        "url": "https://www.youtube.com/watch?v=FAKE0000000",
+        "options": {"num_clips": 1}})
+    assert r.status_code == 202, r.text
+    return r.json()["id"]
+
+
+def _wait_done(job_ids, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        states = {i: client.get(f"/api/jobs/{i}").json() for i in job_ids}
+        if all(s["status"] in ("done", "failed") for s in states.values()):
+            return states
+        time.sleep(0.25)
+    raise AssertionError(f"jobs did not finish: "
+                         f"{ {i: s['status'] for i, s in states.items()} }")
+
+
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = _fake_path
+_s4_jobs: list = []
+try:
+    backend._set_pool_limit(2)
+    _pair = [_post_fake_job(), _post_fake_job()]
+    _s4_jobs += _pair
+    _both_running = False
+    _steps: dict = {}
+    _deadline = time.time() + 30
+    while time.time() < _deadline:
+        _states = {i: client.get(f"/api/jobs/{i}").json() for i in _pair}
+        if all(s["status"] == "running" for s in _states.values()):
+            _both_running = True
+            _steps = {i: s["step_label"] for i, s in _states.items()}
+            # The fake writes its state file a moment after the job
+            # flips to running; keep sampling until each job's OWN step
+            # shows up (that's the cross-talk assertion — a shared
+            # state file could never produce two different steps).
+            if all(_steps[i] == f"FakeStep-{i}" for i in _pair):
+                break
+        time.sleep(0.2)
+    assert _both_running, "two jobs never ran at the same time"
+    for _i in _pair:
+        assert _steps[_i] == f"FakeStep-{_i}", _steps
+    print("parallel steps OK ->", _steps)
+    _states = _wait_done(_pair)
+    for _i in _pair:
+        assert _states[_i]["status"] == "done", _states[_i]
+        assert _states[_i]["clips"][0]["title"] == f"Fake hook {_i}"
+        # The job's private workspace exists and held its own state file.
+        assert (backend._job_state_file(_i)).exists()
+    print("parallel OK (2 jobs concurrent, own steps, own clips, no cross-talk)")
+
+    backend._set_pool_limit(1)
+    _pair2 = [_post_fake_job(), _post_fake_job()]
+    _s4_jobs += _pair2
+    _max_concurrent = 0
+    _saw_queued_behind = False
+    _deadline = time.time() + 60
+    _states = {}
+    while time.time() < _deadline:
+        _states = {i: client.get(f"/api/jobs/{i}").json() for i in _pair2}
+        _running = sum(1 for s in _states.values() if s["status"] == "running")
+        _max_concurrent = max(_max_concurrent, _running)
+        if _running == 1 and any(s["status"] == "queued"
+                                 for s in _states.values()):
+            _saw_queued_behind = True
+        if all(s["status"] in ("done", "failed") for s in _states.values()):
+            break
+        time.sleep(0.2)
+    assert all(s["status"] == "done" for s in _states.values()), _states
+    assert _max_concurrent == 1, _max_concurrent
+    assert _saw_queued_behind
+    print("sequential OK (pool limit 1: second job queued until the first finished)")
+finally:
+    os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
+    backend._set_pool_limit(2)
+    for _jid in _s4_jobs:
+        client.delete(f"/api/jobs/{_jid}")
+    # Deleting a job removes its private workspace too.
+    for _jid in _s4_jobs:
+        assert not backend._job_workdir(_jid).exists()
+print("PARALLEL CHECKS PASSED")
+
+# C) Optional admin login — BOTH modes. The ONLY switch is the
+# CLIPPER_ADMIN_PASSWORD env var: unset (the default, and the state for
+# every check above) means no gate anywhere.
+assert not os.environ.get("CLIPPER_ADMIN_PASSWORD")
+r = client.get("/api/auth/me")
+print("GET /api/auth/me (no password set) ->", r.json())
+assert r.json() == {"auth_required": False, "authenticated": True}
+assert client.get("/api/jobs").status_code == 200
+print("auth OFF OK (no password configured -> completely open, as before)")
+
+os.environ["CLIPPER_ADMIN_PASSWORD"] = "smoke-secret"
+os.environ["CLIPPER_LOGIN_LOCKOUT_SECONDS"] = "2"
+try:
+    r = client.get("/api/auth/me")
+    assert r.json() == {"auth_required": True, "authenticated": False}
+    assert client.get("/api/jobs").status_code == 401
+    assert client.get("/api/health").status_code == 200  # health stays open
+    for _ in range(2):  # a couple of failures don't lock anyone out
+        r = client.post("/api/auth/login", json={"password": "wrong"})
+        assert r.status_code == 401
+    r = client.post("/api/auth/login", json={"password": "smoke-secret"})
+    print("POST /api/auth/login (correct) ->", r.status_code)
+    assert r.status_code == 200 and r.json()["authenticated"] is True
+    assert client.get("/api/jobs").status_code == 200
+    assert client.get("/api/auth/me").json()["authenticated"] is True
+    print("auth ON OK (401 without login, wrong password rejected, "
+          "correct password opens the API)")
+    r = client.post("/api/auth/logout")
+    assert r.status_code == 200
+    assert client.get("/api/jobs").status_code == 401
+    print("logout OK (API gated again)")
+    # Lockout: 5 consecutive failures block even the right password…
+    for _ in range(5):
+        r = client.post("/api/auth/login", json={"password": "wrong"})
+        assert r.status_code == 401
+    r = client.post("/api/auth/login", json={"password": "smoke-secret"})
+    print("POST /api/auth/login (during lockout) ->", r.status_code)
+    assert r.status_code == 429
+    time.sleep(2.3)  # …but only for the short lockout window.
+    r = client.post("/api/auth/login", json={"password": "smoke-secret"})
+    assert r.status_code == 200
+    client.post("/api/auth/logout")
+    print("auth lockout OK (5 failures -> brief block, then login works)")
+finally:
+    os.environ.pop("CLIPPER_ADMIN_PASSWORD", None)
+    os.environ.pop("CLIPPER_LOGIN_LOCKOUT_SECONDS", None)
+# Gate off again: the app is back to exactly its old open behaviour.
+assert client.get("/api/jobs").status_code == 200
+assert client.get("/api/auth/me").json()["auth_required"] is False
+print("SERIES 4 CHECKS PASSED")
+
 print("SMOKE TEST PASSED")

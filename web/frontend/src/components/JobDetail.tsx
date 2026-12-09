@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiUrl, clipFileUrl, generateText, getJob, publishClip, refreshStats, trimClip, updateClipText } from '../api'
 import type { Clip, Job, PublishPlatform } from '../api'
-import { OriginBadge, StatusBadge } from './JobsList'
+import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
 
 const PUBLISH_PLATFORMS: { key: PublishPlatform; label: string }[] = [
@@ -560,6 +560,14 @@ export default function JobDetail({ jobId, onBack }: Props) {
                 {job.origin.type === 'monitor'
                   ? 'Created by a channel monitor'
                   : 'Created from a live session window'}
+              </span>
+            </p>
+          )}
+          {job.client_name && (
+            <p className="mt-2 flex items-center gap-2">
+              <ClientBadge job={job} />
+              <span className="text-xs text-ink-muted">
+                This job belongs to this client’s workspace
               </span>
             </p>
           )}
