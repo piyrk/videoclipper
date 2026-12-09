@@ -2,9 +2,14 @@ import { useState } from 'react'
 import NewJob from './components/NewJob'
 import JobsList from './components/JobsList'
 import JobDetail from './components/JobDetail'
+import Monitors from './components/Monitors'
 import type { Job } from './api'
 
-type View = { name: 'new' } | { name: 'jobs' } | { name: 'job'; id: string }
+type View =
+  | { name: 'new' }
+  | { name: 'jobs' }
+  | { name: 'job'; id: string }
+  | { name: 'monitors' }
 
 export default function App() {
   const [view, setView] = useState<View>({ name: 'new' })
@@ -30,10 +35,17 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={view.name !== 'new' ? 'btn-primary' : 'btn-secondary'}
+              className={view.name === 'jobs' || view.name === 'job' ? 'btn-primary' : 'btn-secondary'}
               onClick={() => setView({ name: 'jobs' })}
             >
               Jobs
+            </button>
+            <button
+              type="button"
+              className={view.name === 'monitors' ? 'btn-primary' : 'btn-secondary'}
+              onClick={() => setView({ name: 'monitors' })}
+            >
+              Monitors
             </button>
           </nav>
         </div>
@@ -45,6 +57,7 @@ export default function App() {
         {view.name === 'job' && (
           <JobDetail jobId={view.id} onBack={() => setView({ name: 'jobs' })} />
         )}
+        {view.name === 'monitors' && <Monitors onOpen={openJob} />}
       </main>
 
       <footer className="border-t border-ink/10 py-6 text-center font-mono text-xs text-ink-muted">

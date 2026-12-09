@@ -356,4 +356,372 @@ assert r.status_code == 204
 src_path.unlink(missing_ok=True)
 print("SERIES 2 CHECKS PASSED")
 
+# ── Series 3: scoring bias + monitors (notify gate) + insights + live ────
+import importlib.util as _ilu
+import threading
+
+# A) score_clips: classifier + boost helper, unit level.
+_spec = _ilu.spec_from_file_location(
+    "score_clips", backend.REPO_ROOT / "pipeline" / "score_clips.py")
+_sc = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_sc)
+assert _sc.opening_pattern("How to do it?") == "question"
+assert _sc.opening_pattern("5 tips you need") == "number"
+assert _sc.opening_pattern("A quiet morning") == "statement"
+_probe_clip = {"score": 0.4, "hook_text": "How to do it?"}
+_sc.apply_insight_boost(_probe_clip, "question")
+assert _probe_clip["score"] == 0.5 and _probe_clip["insight_boost"] == "question"
+_probe_clip2 = {"score": 0.4, "hook_text": "A quiet morning"}
+_sc.apply_insight_boost(_probe_clip2, "question")
+assert _probe_clip2["score"] == 0.4 and "insight_boost" not in _probe_clip2
+# The backend classifier must agree with the scorer's.
+for _txt, _want in (("How to win?", "question"), ("7 mistakes to avoid", "number"),
+                    ("My daily routine", "statement")):
+    assert backend._opening_pattern(_txt) == _want == _sc.opening_pattern(_txt)
+print("insight classifier + boost helper OK (backend/scorer agree)")
+
+# A2) score_clips CLI end-to-end: no flag = deterministic + unchanged;
+# --insight-boost question lifts ONLY the question-opening clip by 1.25x.
+import tempfile as _tf
+
+_a_vocab = ["secret", "insane", "crazy", "never", "truth", "shocking",
+            "finally", "mistake", "honest", "broken", "wild", "always"]
+_b_vocab = ["morning", "routine", "garden", "simple", "daily", "quiet",
+            "normal", "people", "talking", "walking"]
+_words3 = []
+for _i in range(180):
+    if _i == 0:
+        _w = "How"
+    elif _i == 1:
+        _w = "did"
+    elif _i == 2:
+        _w = "this"
+    elif _i == 3:
+        _w = "happen?"
+    elif _i == 79:
+        _w = "today."
+    elif _i == 179:
+        _w = "end."
+    elif _i < 80:
+        _w = _a_vocab[_i % len(_a_vocab)]
+    else:
+        _w = _b_vocab[_i % len(_b_vocab)]
+    _words3.append({"word": _w, "start": round(_i * 0.45, 2),
+                    "end": round(_i * 0.45 + 0.4, 2)})
+_s3_dir = _tf.mkdtemp(prefix="score_smoke_")
+_transcript3 = os.path.join(_s3_dir, "t.json")
+with open(_transcript3, "w", encoding="utf-8") as _f:
+    _json.dump({"language": "en", "duration": 81.0, "words": _words3}, _f)
+
+
+def _run_scorer(out_name, extra=()):
+    out_path = os.path.join(_s3_dir, out_name)
+    proc = _sp.run(
+        [os.sys.executable, str(backend.REPO_ROOT / "pipeline" / "score_clips.py"),
+         "--transcript", _transcript3, "--output", out_path,
+         "--min-duration", "30", "--max-duration", "90", "--top-n", "3",
+         *extra],
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr[-500:]
+    with open(out_path, encoding="utf-8") as fh:
+        raw = fh.read()
+    return raw, _json.loads(raw)
+
+
+_raw_a1, _clips_a = _run_scorer("a1.json")
+_raw_a2, _ = _run_scorer("a2.json")
+assert _raw_a1 == _raw_a2, "scoring without the flag must be deterministic"
+_raw_b, _clips_b = _run_scorer("b.json", ["--insight-boost", "question"])
+_qa = next(c for c in _clips_a if c["start"] == 0.0)
+_qb = next(c for c in _clips_b if c["start"] == 0.0)
+assert _qb["end"] == _qa["end"]
+assert _qb["score"] == min(1.0, round(_qa["score"] * 1.25, 4)) > _qa["score"]
+assert _qb.get("insight_boost") == "question"
+assert len(_clips_b) == len(_clips_a)
+for _cb in _clips_b:
+    if _cb["start"] == 0.0:
+        continue
+    _ca = next(c for c in _clips_a
+               if c["start"] == _cb["start"] and c["end"] == _cb["end"])
+    assert _cb["score"] == _ca["score"] and "insight_boost" not in _cb
+print(f"score_clips CLI OK (question clip {_qa['score']} -> {_qb['score']} "
+      "with --insight-boost, all other clips identical, no-flag deterministic)")
+
+# B) Channel monitors — the yt-dlp listing is stubbed; no network.
+_orig_listing = backend._list_channel_uploads
+_listings: dict = {}
+
+
+def _entry(vid, title):
+    return {"video_id": vid, "title": title,
+            "url": f"https://www.youtube.com/watch?v={vid}"}
+
+
+def _fake_listing(channel_input, limit=8):
+    return {"channel_name": "Smoke Channel", "channel_id": "UCsmoke",
+            "entries": [dict(e) for e in _listings.get(channel_input, [])]}
+
+
+backend._list_channel_uploads = _fake_listing
+_s3_job_ids: list = []
+try:
+    def _job_count():
+        return len(client.get("/api/jobs").json())
+
+    def _get_monitor(mid):
+        return next(m for m in client.get("/api/monitors").json() if m["id"] == mid)
+
+    _base_count = _job_count()
+
+    # Adding a notify monitor (mode omitted -> DEFAULT notify): baseline
+    # is the current latest video, and NO job is created.
+    _listings["@smokechan"] = [_entry("vid00000002", "Second video"),
+                               _entry("vid00000001", "First video")]
+    r = client.post("/api/monitors", json={
+        "channel_input": "@smokechan", "options": {"num_clips": 3}})
+    print("POST /api/monitors (notify) ->", r.status_code)
+    assert r.status_code == 201
+    _mon = r.json()
+    _mon_id = _mon["id"]
+    assert _mon["mode"] == "notify", _mon["mode"]
+    assert _mon["baseline_video_id"] == "vid00000002"
+    assert _mon["channel_name"] == "Smoke Channel"
+    assert _mon["pending_videos"] == []
+    assert _job_count() == _base_count
+    print("monitor add OK (mode defaults to notify, baseline set, zero jobs)")
+
+    # A new video appears: the poll flags it PENDING — still zero jobs.
+    _listings["@smokechan"] = [_entry("vid00000003", "Third video"),
+                               _entry("vid00000002", "Second video"),
+                               _entry("vid00000001", "First video")]
+    backend._monitor_poll_once()
+    _mon = _get_monitor(_mon_id)
+    assert [p["video_id"] for p in _mon["pending_videos"]] == ["vid00000003"], _mon
+    assert _job_count() == _base_count
+    print("notify poll OK (new video pending, still zero jobs created)")
+    # Polling again must not duplicate the pending entry.
+    backend._monitor_poll_once()
+    _mon = _get_monitor(_mon_id)
+    assert len(_mon["pending_videos"]) == 1 and _job_count() == _base_count
+
+    # The human gate: "Clip this" creates exactly one job, clears pending.
+    r = client.post(f"/api/monitors/{_mon_id}/clip-pending/vid00000003")
+    print("POST clip-pending ->", r.status_code)
+    assert r.status_code == 202
+    _job = r.json()
+    _s3_job_ids.append(_job["id"])
+    assert _job["origin"]["type"] == "monitor"
+    assert _job["origin"]["channel_name"] == "Smoke Channel"
+    assert _job_count() == _base_count + 1
+    _mon = _get_monitor(_mon_id)
+    assert _mon["pending_videos"] == []
+    assert "vid00000003" in _mon["seen_video_ids"]
+    assert _mon["last_job_id"] == _job["id"]
+    backend._monitor_poll_once()
+    assert _job_count() == _base_count + 1  # seen -> never re-created
+    print("clip-pending OK (exactly one job, pending cleared, no duplicates)")
+
+    # Auto mode (deliberately chosen): a poll creates the job by itself.
+    _listings["@autchan"] = [_entry("aut00000001", "Auto one")]
+    r = client.post("/api/monitors", json={
+        "channel_input": "@autchan", "mode": "auto",
+        "options": {"num_clips": 2}})
+    assert r.status_code == 201
+    _auto_id = r.json()["id"]
+    assert r.json()["baseline_video_id"] == "aut00000001"
+    _listings["@autchan"] = [_entry("aut00000002", "Auto two"),
+                             _entry("aut00000001", "Auto one")]
+    backend._monitor_poll_once()
+    assert _job_count() == _base_count + 2
+    _auto_mon = _get_monitor(_auto_id)
+    assert _auto_mon["last_job_id"]
+    _s3_job_ids.append(_auto_mon["last_job_id"])
+    _auto_job = client.get(f"/api/jobs/{_auto_mon['last_job_id']}").json()
+    assert _auto_job["origin"]["type"] == "monitor"
+    backend._monitor_poll_once()
+    assert _job_count() == _base_count + 2  # marked seen immediately
+    print("auto monitor OK (one job per poll, seen-marked, no duplicates)")
+
+    # clip-latest: an explicit action, separate from adding the monitor.
+    r = client.post(f"/api/monitors/{_mon_id}/clip-latest")
+    assert r.status_code == 202
+    assert "vid00000002" in r.json()["source"]
+    _s3_job_ids.append(r.json()["id"])
+    assert _job_count() == _base_count + 3
+    print("clip-latest OK (baseline video clipped on explicit request)")
+
+    # A disabled monitor is skipped by the poll entirely.
+    r = client.patch(f"/api/monitors/{_mon_id}", json={"enabled": False})
+    assert r.status_code == 200 and r.json()["enabled"] is False
+    _listings["@smokechan"] = [_entry("vid00000004", "Fourth video"),
+                               _entry("vid00000003", "Third video"),
+                               _entry("vid00000002", "Second video"),
+                               _entry("vid00000001", "First video")]
+    backend._monitor_poll_once()
+    assert _get_monitor(_mon_id)["pending_videos"] == []
+    print("disabled monitor OK (poll skips it)")
+
+    r = client.delete(f"/api/monitors/{_mon_id}")
+    assert r.status_code == 204
+    r = client.delete(f"/api/monitors/{_auto_id}")
+    assert r.status_code == 204
+finally:
+    backend._list_channel_uploads = _orig_listing
+    for _jid in _s3_job_ids:
+        client.delete(f"/api/jobs/{_jid}")
+print("MONITOR CHECKS PASSED")
+
+# C) Insights aggregation + stats refresh (not-configured path).
+def _fab_job(jid, clips):
+    job = {
+        "id": jid, "source_type": "youtube",
+        "source": "https://www.youtube.com/watch?v=INVALID0000",
+        "source_path": None, "video_id": "INVALID0000",
+        "thumbnail_url": None, "embed_url": None,
+        "status": "done", "step": "Complete", "error": None,
+        "created_at": 1700000000.0, "started_at": 1700000000.0,
+        "finished_at": 1700000060.0,
+        "options": {"num_clips": 1, "language": None, "model": "base"},
+        "clips": clips,
+    }
+    with backend._store_lock:
+        _jobs = backend._load_jobs()
+        _jobs[jid] = job
+        backend._save_jobs(_jobs)
+
+
+def _stat_clip(cid, title, views):
+    return {"clip_id": cid, "title": title, "score": 0.5, "duration": 30.0,
+            "filename": f"{cid}.mp4", "size_mb": 0.1, "tracking_mode": None,
+            "stats": {"views": views, "likes": 5, "comments": 1,
+                      "fetched_at": 1700000100.0}}
+
+
+_fab_job("s3ins1", [_stat_clip("1", "How to grow on YouTube?", 1000),
+                    _stat_clip("2", "Why nobody watches?", 2000),
+                    _stat_clip("3", "What is the secret?", 3000)])
+_fab_job("s3ins2", [_stat_clip("1", "My morning routine", 100),
+                    _stat_clip("2", "A quiet day in the garden", 200)])
+_summary = backend._insights_summary()
+print("insights ->", _summary)
+assert _summary["buckets"]["question"] == {
+    "clips": 3, "total_views": 6000, "avg_views": 2000.0}
+assert _summary["buckets"]["statement"]["avg_views"] == 150.0
+assert _summary["overall_avg_views"] == 1260.0
+assert _summary["best_bucket"] == "question"
+assert _summary["boost_pattern"] == "question"  # 2000 >= 1.5*1260, n=3
+r = client.get("/api/insights")
+assert r.status_code == 200 and r.json()["boost_pattern"] == "question"
+print("insights OK (buckets + averages + sample sizes; boost qualifies)")
+client.delete("/api/jobs/s3ins1")
+client.delete("/api/jobs/s3ins2")
+assert backend._insights_summary()["total_clips_with_stats"] == 0
+
+# Stats refresh without a stored YouTube token -> clean not_configured.
+assert not (backend.REPO_ROOT / "youtube_token.json").exists()
+_fab_job("s3stats", [{
+    "clip_id": "1", "title": "Published clip", "score": 0.5,
+    "duration": 30.0, "filename": "p.mp4", "size_mb": 0.1,
+    "tracking_mode": None,
+    "publish": {"youtube": {
+        "status": "published",
+        "url": "https://youtube.com/shorts/abc123XYZ09",
+        "error": None, "message": None, "published_at": 1700000050.0}},
+}])
+r = client.post("/api/jobs/s3stats/refresh-stats")
+print("POST refresh-stats (no token) ->", r.status_code)
+assert r.status_code == 200
+_body = r.json()
+print("stats_status ->", _body["stats_status"], "|",
+      (_body["stats_message"] or "")[:60])
+assert _body["stats_status"] == "not_configured" and _body["stats_message"]
+assert _body["clips"][0]["stats"] is None
+client.delete("/api/jobs/s3stats")
+print("INSIGHTS + STATS CHECKS PASSED")
+
+# D) Live mode against a SIMULATED growing file. One 63 s MPEG-TS is
+# split into three packet-aligned parts; a producer thread appends the
+# parts to the "stream" file while the session's chunker cuts 20 s
+# windows from it. No real livestream is involved.
+os.environ["CLIPPER_LIVE_TICK_SECONDS"] = "1"
+_live_test_dir = backend.DATA_DIR / "live_smoke"
+_live_test_dir.mkdir(parents=True, exist_ok=True)
+_full_ts = _live_test_dir / "full.ts"
+_sp.run([_ffmpeg, "-y",
+         "-f", "lavfi", "-i", "color=c=navy:size=360x640:duration=63:rate=10",
+         "-f", "lavfi", "-i", "sine=frequency=440:duration=63",
+         "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         "-f", "mpegts", str(_full_ts)], check=True, capture_output=True)
+_ts_bytes = _full_ts.read_bytes()
+assert len(_ts_bytes) % 188 == 0, "MPEG-TS packets are 188 bytes"
+_third = (len(_ts_bytes) // 3) // 188 * 188
+_parts = [_ts_bytes[:_third], _ts_bytes[_third:2 * _third], _ts_bytes[2 * _third:]]
+_grow = _live_test_dir / "grow.ts"
+_grow.write_bytes(_parts[0])
+
+
+def _producer():
+    for _part in _parts[1:]:
+        time.sleep(2.5)
+        with open(_grow, "ab") as fh:
+            fh.write(_part)
+
+
+_prod = threading.Thread(target=_producer, daemon=True)
+_prod.start()
+r = client.post("/api/live-sessions", json={
+    "source_file": str(_grow), "window_seconds": 20,
+    "num_clips_per_window": 2})
+print("POST /api/live-sessions (simulated) ->", r.status_code)
+assert r.status_code == 201
+_live_id = r.json()["id"]
+assert r.json()["status"] == "recording"
+
+# Only ONE active session is allowed.
+r = client.post("/api/live-sessions", json={
+    "url": "https://www.youtube.com/watch?v=xxxxxxxxxxx",
+    "window_minutes": 10, "num_clips_per_window": 2})
+print("POST second live session ->", r.status_code)
+assert r.status_code == 409
+
+
+def _get_session(sid):
+    return client.get(f"/api/live-sessions/{sid}").json()
+
+
+_deadline = time.time() + 90
+_session = _get_session(_live_id)
+while _session["windows_done"] < 3 and time.time() < _deadline:
+    time.sleep(1)
+    _session = _get_session(_live_id)
+print("live windows_done ->", _session["windows_done"],
+      "| processed_until ->", _session["processed_until"])
+assert _session["windows_done"] == 3, _session
+
+r = client.post(f"/api/live-sessions/{_live_id}/stop")
+assert r.status_code == 200
+_deadline = time.time() + 60
+_session = _get_session(_live_id)
+while _session["status"] not in ("stopped", "done", "failed") \
+        and time.time() < _deadline:
+    time.sleep(1)
+    _session = _get_session(_live_id)
+print("live final status ->", _session["status"],
+      "| child jobs ->", len(_session["child_job_ids"]))
+assert _session["status"] == "stopped", _session
+assert len(_session["child_job_ids"]) == 3
+for _idx, _jid in enumerate(_session["child_job_ids"]):
+    _child = client.get(f"/api/jobs/{_jid}").json()
+    assert _child["origin"]["type"] == "live"
+    assert _child["origin"]["window_index"] == _idx
+    assert _child["origin"]["session_id"] == _live_id
+    client.delete(f"/api/jobs/{_jid}")
+print("live child jobs OK (3 windows, live origin + window indexes)")
+r = client.delete(f"/api/live-sessions/{_live_id}")
+assert r.status_code == 204
+_shutil.rmtree(_live_test_dir, ignore_errors=True)
+os.environ.pop("CLIPPER_LIVE_TICK_SECONDS", None)
+print("LIVE (SIMULATED) CHECKS PASSED")
+print("SERIES 3 CHECKS PASSED")
+
 print("SMOKE TEST PASSED")

@@ -35,6 +35,42 @@ EMOTION_WORDS = {
 QUESTION_PATTERN = re.compile(r'\?')
 HOOK_OPENERS = {"what", "why", "how", "when", "did", "do", "does", "is", "are", "was", "were", "can", "could", "would"}
 
+# ── Series 3: performance-insight bias (opt-in, --insight-boost) ─────────────
+# The web app's insights endpoint classifies published clips by how their
+# opening reads and reports which pattern earned the most views. When the
+# user opts in, run_pipeline passes the winning pattern here and matching
+# candidates get one modest multiplier. Without the flag nothing below runs
+# and scoring is byte-identical to before.
+QUESTION_WORDS = HOOK_OPENERS | {"where", "who", "which", "will"}
+INSIGHT_BOOST_MULTIPLIER = 1.25
+INSIGHT_PATTERNS = ("question", "number", "statement")
+
+
+def opening_pattern(text: str) -> str:
+    """Classify a clip opening (its hook text) as 'question', 'number' or
+    'statement': 'question' when it opens with a question word or contains
+    a '?', else 'number' when any of the first three words contains a
+    digit, else 'statement'. Mirrors the web backend's classifier."""
+    words = [w.strip(".,!?\"'").lower() for w in (text or "").split()]
+    words = [w for w in words if w]
+    if not words:
+        return "statement"
+    if words[0] in QUESTION_WORDS or "?" in (text or ""):
+        return "question"
+    if any(any(ch.isdigit() for ch in w) for w in words[:3]):
+        return "number"
+    return "statement"
+
+
+def apply_insight_boost(clip: dict, pattern: str) -> dict:
+    """Multiply one clip's score by the insight multiplier (capped at
+    1.0) when its opening matches `pattern`. Marks the clip so the boost
+    is visible in the output JSON."""
+    if pattern and opening_pattern(clip.get("hook_text", "")) == pattern:
+        clip["score"] = min(1.0, round(clip["score"] * INSIGHT_BOOST_MULTIPLIER, 4))
+        clip["insight_boost"] = pattern
+    return clip
+
 
 # Composite score weights (Pack B):
 #   energy words .25, question hook .15, emotion words .15, pacing .10,
@@ -274,7 +310,8 @@ def _snap_edges(words: list, start_i: int, end_i: int,
 
 
 def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
-                    top_n: int = 7, energy: list = None) -> list:
+                    top_n: int = 7, energy: list = None,
+                    insight_boost: str = None) -> list:
     words = transcript["words"]
     if not words:
         return []
@@ -318,6 +355,14 @@ def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
         if i == 0:
             i = 1  # prevent infinite loop
 
+    # Series 3 insight bias: boost matching candidates BEFORE ranking so
+    # the bias can actually change which clips are picked. Only runs when
+    # a pattern was explicitly passed — otherwise this is a no-op and the
+    # ranking below is exactly the pre-Series-3 one.
+    if insight_boost:
+        for c in best_clips:
+            apply_insight_boost(c, insight_boost)
+
     # Sort by score, deduplicate overlapping clips
     best_clips.sort(key=lambda c: c["score"], reverse=True)
 
@@ -345,6 +390,13 @@ def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
         for c in selected
     ]
 
+    # Snapping re-scored every clip from scratch, wiping the bias applied
+    # above — re-apply it once to the final (snapped) scores so the
+    # multiplier lands exactly once on the numbers that are reported.
+    if insight_boost:
+        for c in selected:
+            apply_insight_boost(c, insight_boost)
+
     # Clean up internal fields
     for c in selected:
         c.pop("word_start_idx", None)
@@ -363,6 +415,10 @@ if __name__ == "__main__":
     parser.add_argument("--video", default=None,
                         help="Optional source video: enables audio-energy scoring (PyAV). "
                              "If unreadable, scoring falls back to text-only.")
+    parser.add_argument("--insight-boost", default=None, choices=list(INSIGHT_PATTERNS),
+                        help="Series 3, opt-in: multiply the score of candidates whose "
+                             "opening matches this pattern (question/number/statement) "
+                             "by 1.25. Absent = scoring exactly as before.")
     args = parser.parse_args()
 
     with open(args.transcript, encoding="utf-8") as f:
@@ -376,7 +432,8 @@ if __name__ == "__main__":
         else:
             print(f"[Score] Audio-energy track ready: {len(energy)}s from {args.video}")
 
-    clips = find_best_clips(transcript, args.min_duration, args.max_duration, args.top_n, energy=energy)
+    clips = find_best_clips(transcript, args.min_duration, args.max_duration, args.top_n,
+                            energy=energy, insight_boost=args.insight_boost)
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as f:

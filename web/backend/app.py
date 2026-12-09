@@ -66,6 +66,10 @@ class JobOptions(BaseModel):
     brand_color: Optional[str] = Field(
         default=None, pattern="^#?[0-9a-fA-F]{6}$",
         description="Caption highlight (brand) colour, hex #RRGGBB")
+    # Series 3 performance-insight bias — strictly opt-in. When True (and
+    # the insights qualify), the run passes --insight-boost <pattern> to
+    # the pipeline. Automation never happens by default.
+    use_insights: bool = False
 
 
 class JobCreate(BaseModel):
@@ -114,6 +118,15 @@ class PublishState(BaseModel):
     published_at: Optional[float] = None
 
 
+class ClipStats(BaseModel):
+    """Series 3: YouTube performance of a published clip, fetched via
+    pipeline/fetch_stats.py's mechanism (stored OAuth token + Data API)."""
+    views: int = 0
+    likes: Optional[int] = None
+    comments: Optional[int] = None
+    fetched_at: float = 0.0
+
+
 class ClipOut(BaseModel):
     clip_id: str
     title: str
@@ -138,6 +151,8 @@ class ClipOut(BaseModel):
     thumbnail_url: Optional[str] = None
     # Trim editor state.
     trim: TrimState = TrimState()
+    # Series 3: YouTube stats for this clip once published + refreshed.
+    stats: Optional[ClipStats] = None
 
 
 class JobOut(BaseModel):
@@ -165,6 +180,14 @@ class JobOut(BaseModel):
     # Only Transcribing and Rendering expose a trustworthy signal; null
     # everywhere else (the UI then uses the plain step-based bar).
     step_progress: Optional[float] = None
+    # Series 3: where this job came from — {"type": "monitor", ...} for
+    # channel-monitor jobs, {"type": "live", ...} for live-session
+    # windows, null for jobs the user created by hand.
+    origin: Optional[dict] = None
+    # Series 3: last stats-refresh outcome for this job —
+    # idle | done | not_configured | no_published_clips | failed.
+    stats_status: Optional[str] = None
+    stats_message: Optional[str] = None
 
 
 # ── YouTube helpers ──────────────────────────────────────────────────────────
@@ -381,6 +404,7 @@ def _job_out(job: dict) -> JobOut:
         # fully shaped, whatever the stored record happens to hold.
         clip["ai_text"] = clip.get("ai_text") or AiTextState().model_dump()
         clip["trim"] = clip.get("trim") or TrimState().model_dump()
+        clip["stats"] = clip.get("stats") or None
         thumb = clip.get("thumbnail_file")
         clip["thumbnail_url"] = (
             f"/api/jobs/{job['id']}/clips/{clip['clip_id']}/thumbnail"
@@ -640,6 +664,13 @@ def _run_job(job_id: str) -> None:
         cmd += ["--caption-template", opts["caption_template"]]
     if opts.get("brand_color"):
         cmd += ["--brand-color", opts["brand_color"]]
+    # Series 3 insight bias — strictly opt-in per job, and only when the
+    # published-clip insights produced a qualifying best pattern. Either
+    # condition missing → the flag is absent and scoring is unchanged.
+    if opts.get("use_insights"):
+        pattern = _insights_summary().get("boost_pattern")
+        if pattern:
+            cmd += ["--insight-boost", pattern]
     cmd += ["--output-dir", str(out_dir)]
 
     _update_job(job_id, status="running", started_at=time.time(), step="Starting")
@@ -782,6 +813,8 @@ async def create_job(request: Request) -> JobOut:
             model=str(form.get("model", "base")),
             caption_template=str(form.get("caption_template", "classic")),
             brand_color=(str(form["brand_color"]) if form.get("brand_color") else None),
+            use_insights=str(form.get("use_insights", "")).lower()
+            in ("1", "true", "yes", "on"),
         )
         job_id = uuid.uuid4().hex[:12]
         dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
@@ -1370,3 +1403,903 @@ def delete_job(job_id: str) -> None:
     # following Pack A's cleanup rule: never delete the source video.
     shutil.rmtree(OUTPUTS_DIR / job_id, ignore_errors=True)
     (LOG_DIR / f"{job_id}.log").unlink(missing_ok=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Series 3 — Automation. Design rule (user requirement): automation NEVER
+# happens directly or by default. Every automated path sits behind an
+# explicit user option: monitors default to "notify" mode (a human clicks
+# "Clip this" before any job exists), "auto" must be deliberately chosen,
+# the insights scoring bias is an unticked checkbox, and live sessions are
+# started by hand.
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _register_job(source_type: str, source: str, options: dict,
+                  source_path: Optional[str] = None,
+                  origin: Optional[dict] = None) -> dict:
+    """Create + enqueue a job record — the shared path for monitor- and
+    live-created jobs (the POST /api/jobs endpoint builds its own record
+    because it also handles the upload stream)."""
+    job_id = uuid.uuid4().hex[:12]
+    yt_fields = (_youtube_fields(source) if source_type == "youtube"
+                 else {"video_id": None, "thumbnail_url": None, "embed_url": None})
+    job = {
+        "id": job_id,
+        "source_type": source_type,
+        "source": source,
+        "source_path": source_path,
+        **yt_fields,
+        "status": "queued",
+        "step": None,
+        "error": None,
+        "created_at": time.time(),
+        "started_at": None,
+        "finished_at": None,
+        "options": options,
+        "clips": [],
+        "origin": origin,
+    }
+    with _store_lock:
+        jobs = _load_jobs()
+        jobs[job_id] = job
+        _save_jobs(jobs)
+    _job_queue.put(job_id)
+    return job
+
+
+# ── Opening-pattern classification + insights ────────────────────────────────
+_QUESTION_WORDS = {
+    "what", "why", "how", "when", "where", "who", "which", "did", "do",
+    "does", "is", "are", "was", "were", "can", "could", "would", "will",
+}
+
+
+def _opening_pattern(text: str) -> str:
+    """Classify a clip's opening (its hook title, i.e. the transcript's
+    opening words) as 'question' | 'number' | 'statement'. Mirrors
+    pipeline/score_clips.py's classifier — the two must agree, since the
+    insights pick the pattern and the scorer boosts it."""
+    words = [w.strip(".,!?\"'").lower() for w in (text or "").split()]
+    words = [w for w in words if w]
+    if not words:
+        return "statement"
+    if words[0] in _QUESTION_WORDS or "?" in (text or ""):
+        return "question"
+    if any(any(ch.isdigit() for ch in w) for w in words[:3]):
+        return "number"
+    return "statement"
+
+
+def _insights_summary() -> dict:
+    """Aggregate published-clip performance by opening pattern.
+
+    Dead-simple math, sample sizes always reported: per bucket the clip
+    count, total views and average views. `boost_pattern` is set only
+    when the best bucket averages >= 1.5x the overall average AND has
+    >= 3 clips — below that the data is too thin to bias anything.
+    """
+    with _store_lock:
+        jobs = list(_load_jobs().values())
+    buckets: dict[str, dict] = {}
+    total_views = 0
+    total_clips = 0
+    for job in jobs:
+        for clip in job.get("clips") or []:
+            stats = clip.get("stats")
+            if not stats:
+                continue
+            pattern = _opening_pattern(clip.get("title") or "")
+            bucket = buckets.setdefault(pattern, {"clips": 0, "total_views": 0})
+            views = int(stats.get("views") or 0)
+            bucket["clips"] += 1
+            bucket["total_views"] += views
+            total_views += views
+            total_clips += 1
+    for bucket in buckets.values():
+        bucket["avg_views"] = (round(bucket["total_views"] / bucket["clips"], 1)
+                               if bucket["clips"] else 0.0)
+    overall = round(total_views / total_clips, 1) if total_clips else 0.0
+    best = None
+    for name, bucket in buckets.items():
+        if bucket["clips"] and (best is None
+                                 or bucket["avg_views"] > buckets[best]["avg_views"]):
+            best = name
+    boost = None
+    if (best is not None and buckets[best]["clips"] >= 3 and overall > 0
+            and buckets[best]["avg_views"] >= 1.5 * overall):
+        boost = best
+    return {
+        "buckets": buckets,
+        "best_bucket": best,
+        "overall_avg_views": overall,
+        "total_clips_with_stats": total_clips,
+        "boost_pattern": boost,
+        "boost_qualified": boost is not None,
+    }
+
+
+@app.get("/api/insights")
+def get_insights() -> dict:
+    """Published-clip performance by opening pattern (see _insights_summary)."""
+    return _insights_summary()
+
+
+# ── YouTube stats refresh (fetch_stats.py's mechanism) ───────────────────────
+def _youtube_stats_via_fetch_stats(video_ids: list[str]) -> Optional[dict]:
+    """Fetch statistics for the given video ids using
+    pipeline/fetch_stats.py's own auth mechanism — the stored OAuth token
+    (youtube_token.json, created by youtube_auth.py) loaded through that
+    module's `_stored_credentials()` — plus the YouTube Data API.
+    Returns {video_id: {views, likes, comments, fetched_at}}, or None
+    when the auth isn't usable (the caller reports not_configured)."""
+    if not (REPO_ROOT / "youtube_token.json").exists():
+        return None
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "fetch_stats", REPO_ROOT / "pipeline" / "fetch_stats.py")
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        creds = module._stored_credentials()
+    except Exception:
+        return None
+    if creds is None:
+        return None
+    try:
+        from googleapiclient.discovery import build
+    except ImportError:
+        return None
+    youtube = build("youtube", "v3", credentials=creds)
+    out: dict[str, dict] = {}
+    for i in range(0, len(video_ids), 50):
+        response = youtube.videos().list(
+            part="statistics", id=",".join(video_ids[i:i + 50])).execute()
+        for item in response.get("items", []):
+            stats = item.get("statistics", {})
+            out[item["id"]] = {
+                "views": int(stats.get("viewCount", 0)),
+                "likes": int(stats["likeCount"]) if "likeCount" in stats else None,
+                "comments": (int(stats["commentCount"])
+                             if "commentCount" in stats else None),
+                "fetched_at": time.time(),
+            }
+    return out
+
+
+@app.post("/api/jobs/{job_id}/refresh-stats", response_model=JobOut)
+def refresh_stats(job_id: str) -> JobOut:
+    """Refresh YouTube stats for this job's published clips.
+
+    Mirrors the publish flow's honesty pattern: without the stored OAuth
+    token the job lands in a clean not_configured state with the setup
+    hint — never a 500, never invented numbers.
+    """
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+
+    targets: dict[str, str] = {}  # video_id -> clip_id
+    for clip in job.get("clips", []):
+        state = (clip.get("publish") or {}).get("youtube") or {}
+        if state.get("status") == "published" and state.get("url"):
+            vid = parse_youtube_id(state["url"])
+            if vid:
+                targets[vid] = clip["clip_id"]
+    if not targets:
+        _update_job(job_id, stats_status="no_published_clips",
+                    stats_message="No clip of this job has been published "
+                                  "to YouTube yet.")
+        return _job_out(_get_job(job_id) or job)
+    if not (REPO_ROOT / "youtube_token.json").exists():
+        _update_job(job_id, stats_status="not_configured",
+                    stats_message="Run pipeline/youtube_auth.py once to sign "
+                                  "in — stats use the stored YouTube token "
+                                  "(youtube_token.json).")
+        return _job_out(_get_job(job_id) or job)
+    try:
+        fetched = _youtube_stats_via_fetch_stats(list(targets))
+    except Exception as exc:
+        _update_job(job_id, stats_status="failed",
+                    stats_message=f"YouTube stats fetch failed: {exc}"[:300])
+        return _job_out(_get_job(job_id) or job)
+    if fetched is None:
+        _update_job(job_id, stats_status="not_configured",
+                    stats_message="The stored YouTube token is not usable — "
+                                  "run pipeline/youtube_auth.py to sign in again.")
+        return _job_out(_get_job(job_id) or job)
+
+    with _store_lock:
+        jobs = _load_jobs()
+        stored = jobs.get(job_id)
+        if stored is not None:
+            for clip in stored.get("clips", []):
+                vid = next((v for v, cid in targets.items()
+                            if cid == clip["clip_id"]), None)
+                if vid and vid in fetched:
+                    clip["stats"] = fetched[vid]
+            _save_jobs(jobs)
+    _update_job(job_id, stats_status="done", stats_message=None)
+    return _job_out(_get_job(job_id) or job)
+
+
+# ── Channel auto-monitor ─────────────────────────────────────────────────────
+MONITORS_FILE = DATA_DIR / "monitors.json"
+_monitors_lock = threading.Lock()
+
+
+class MonitorOptions(BaseModel):
+    num_clips: int = Field(default=7, ge=1, le=25)
+    caption_template: str = Field(default="classic", pattern="^(classic|bold|minimal)$")
+    brand_color: Optional[str] = Field(default=None, pattern="^#?[0-9a-fA-F]{6}$")
+
+
+class MonitorCreate(BaseModel):
+    channel_input: str = Field(min_length=3, max_length=300)
+    # "notify" is the DEFAULT and the safe mode: new videos are only
+    # flagged as pending. "auto" (jobs created without a click) must be
+    # chosen deliberately in the create form.
+    mode: str = Field(default="notify", pattern="^(notify|auto)$")
+    enabled: bool = True
+    options: MonitorOptions = MonitorOptions()
+
+
+class MonitorUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    mode: Optional[str] = Field(default=None, pattern="^(notify|auto)$")
+
+
+class PendingVideo(BaseModel):
+    video_id: str
+    title: Optional[str] = None
+    url: str
+    detected_at: float = 0.0
+
+
+class MonitorOut(BaseModel):
+    id: str
+    channel_input: str
+    channel_name: str
+    mode: str  # notify | auto
+    enabled: bool
+    baseline_video_id: Optional[str] = None
+    seen_video_ids: list[str] = []
+    pending_videos: list[PendingVideo] = []
+    options: MonitorOptions
+    last_checked_at: Optional[float] = None
+    last_job_id: Optional[str] = None
+    created_at: float
+
+
+def _load_monitors() -> dict[str, dict]:
+    if not MONITORS_FILE.exists():
+        return {}
+    try:
+        return json.loads(MONITORS_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_monitors(monitors: dict[str, dict]) -> None:
+    tmp = MONITORS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(monitors, indent=2), encoding="utf-8")
+    tmp.replace(MONITORS_FILE)
+
+
+def _get_monitor(monitor_id: str) -> Optional[dict]:
+    with _monitors_lock:
+        return _load_monitors().get(monitor_id)
+
+
+def _update_monitor(monitor_id: str, **updates) -> Optional[dict]:
+    with _monitors_lock:
+        monitors = _load_monitors()
+        monitor = monitors.get(monitor_id)
+        if monitor is None:
+            return None
+        monitor.update(updates)
+        _save_monitors(monitors)
+        return monitor
+
+
+def _monitor_out(monitor: dict) -> MonitorOut:
+    data = {k: monitor[k] for k in MonitorOut.model_fields if k in monitor}
+    return MonitorOut(**data)
+
+
+def _channel_feed_url(channel_input: str) -> str:
+    """The /videos feed URL for a channel id, @handle, bare handle or
+    channel URL — the listing source for the keyless yt-dlp poll."""
+    raw = (channel_input or "").strip()
+    if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", raw):
+        return f"https://www.youtube.com/channel/{raw}/videos"
+    if raw.startswith("@"):
+        return f"https://www.youtube.com/{raw}/videos"
+    if "youtube.com" in raw:
+        url = raw.rstrip("/")
+        if url.endswith("/videos") or "watch?" in url:
+            return url
+        return url + "/videos"
+    return f"https://www.youtube.com/@{raw}/videos"
+
+
+def _list_channel_uploads(channel_input: str, limit: int = 8) -> dict:
+    """Latest uploads of a channel via yt-dlp's flat playlist — NO API
+    key, no account. Returns {"channel_name", "channel_id", "entries":
+    [{"video_id", "title", "url"}, …]} newest first. Raises on failure;
+    callers decide what a failure means (creation falls back to the raw
+    input as the name; a poll just records the check time).
+
+    Kept as a single module-level helper so the smoke test can stub the
+    network out entirely.
+    """
+    url = _channel_feed_url(channel_input)
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [sys.executable, "-m", "yt_dlp", "--flat-playlist",
+         "--dump-single-json", "--playlist-end", str(limit),
+         "--no-warnings", url],
+        cwd=str(REPO_ROOT), env=env, capture_output=True,
+        text=True, encoding="utf-8", errors="replace", timeout=180)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"yt-dlp channel listing failed (code {proc.returncode})")
+    data = json.loads(proc.stdout)
+    entries = []
+    for entry in data.get("entries") or []:
+        vid = entry.get("id")
+        if not vid:
+            continue
+        entry_url = entry.get("url") or ""
+        if not entry_url.startswith("http"):
+            entry_url = f"https://www.youtube.com/watch?v={vid}"
+        entries.append({"video_id": vid, "title": entry.get("title"),
+                        "url": entry_url})
+    return {
+        "channel_name": (data.get("channel") or data.get("uploader")
+                         or data.get("title")),
+        "channel_id": data.get("channel_id"),
+        "entries": entries,
+    }
+
+
+def _monitor_job_options(monitor: dict) -> dict:
+    opts = monitor.get("options") or {}
+    return JobOptions(
+        num_clips=opts.get("num_clips", 7),
+        caption_template=opts.get("caption_template", "classic"),
+        brand_color=opts.get("brand_color"),
+    ).model_dump()
+
+
+def _monitor_create_job(monitor: dict, video: dict) -> dict:
+    """Register a pipeline job for one of the monitor's videos, tagged
+    with the monitor origin so the UI can badge it."""
+    return _register_job(
+        "youtube", video["url"], _monitor_job_options(monitor),
+        origin={"type": "monitor", "monitor_id": monitor["id"],
+                "channel_name": monitor.get("channel_name")
+                or monitor["channel_input"]})
+
+
+def _monitor_poll_once() -> None:
+    """One poll over every enabled monitor. Mode decides what a new
+    video means:
+      · notify (default) — the video is recorded as PENDING on the
+        monitor and a Telegram ping goes out if configured. NO job is
+        created; a human clicks "Clip this" first.
+      · auto — exactly one job (newest video) is created per poll, and
+        the video is marked seen immediately so a crash can't
+        double-create it.
+    """
+    with _monitors_lock:
+        monitors = list(_load_monitors().values())
+    for monitor in monitors:
+        if not monitor.get("enabled", True):
+            continue
+        try:
+            listing = _list_channel_uploads(monitor["channel_input"])
+        except Exception:
+            _update_monitor(monitor["id"], last_checked_at=time.time())
+            continue
+        entries = listing["entries"]
+        updates: dict = {"last_checked_at": time.time()}
+        if listing.get("channel_name"):
+            updates["channel_name"] = listing["channel_name"]
+        seen = list(monitor.get("seen_video_ids") or [])
+        pending = list(monitor.get("pending_videos") or [])
+        pending_ids = {p["video_id"] for p in pending}
+        new = [e for e in entries
+               if e["video_id"] not in seen
+               and e["video_id"] not in pending_ids
+               and e["video_id"] != monitor.get("baseline_video_id")]
+        if new:
+            if monitor.get("mode") == "auto":
+                target = new[0]  # newest first; cap: 1 job per poll
+                job = _monitor_create_job(monitor, target)
+                seen.append(target["video_id"])
+                updates["last_job_id"] = job["id"]
+            else:  # notify — flag only, never create a job
+                for entry in new:
+                    pending.append({
+                        "video_id": entry["video_id"],
+                        "title": entry.get("title"),
+                        "url": entry["url"],
+                        "detected_at": time.time(),
+                    })
+                name = monitor.get("channel_name") or monitor["channel_input"]
+                first = new[0].get("title") or new[0]["url"]
+                extra = f" (+{len(new) - 1} more)" if len(new) > 1 else ""
+                _telegram_notify(
+                    f"🔔 New video on {name}: {first[:80]}{extra} — "
+                    "open Clipper and click “Clip this” to clip it.")
+        updates["seen_video_ids"] = seen
+        updates["pending_videos"] = pending
+        _update_monitor(monitor["id"], **updates)
+
+
+def _monitor_loop() -> None:
+    """Daemon: poll every CLIPPER_MONITOR_POLL_MINUTES (default 15).
+    Sleeps first — a restart must not hammer channels — and never lets
+    a poll failure kill the thread."""
+    while True:
+        try:
+            minutes = float(os.environ.get("CLIPPER_MONITOR_POLL_MINUTES", "15"))
+        except ValueError:
+            minutes = 15.0
+        time.sleep(max(1.0, minutes) * 60)
+        try:
+            _monitor_poll_once()
+        except Exception:
+            pass
+
+
+_monitor_thread = threading.Thread(target=_monitor_loop, daemon=True,
+                                   name="channel-monitor")
+_monitor_thread.start()
+
+
+@app.get("/api/monitors", response_model=list[MonitorOut])
+def list_monitors() -> list[MonitorOut]:
+    with _monitors_lock:
+        monitors = list(_load_monitors().values())
+    monitors.sort(key=lambda m: m["created_at"], reverse=True)
+    return [_monitor_out(m) for m in monitors]
+
+
+@app.post("/api/monitors", response_model=MonitorOut, status_code=201)
+def create_monitor(payload: MonitorCreate) -> MonitorOut:
+    """Add a channel monitor. The channel's CURRENT latest video becomes
+    the baseline and is marked seen — adding a monitor never creates a
+    job and never floods the queue with the channel's backlog. (The UI
+    offers "Clip latest now" as a separate, explicit action.)"""
+    channel_name = payload.channel_input
+    baseline = None
+    seen: list[str] = []
+    try:
+        listing = _list_channel_uploads(payload.channel_input)
+        entries = listing["entries"]
+        if entries:
+            baseline = entries[0]["video_id"]
+            seen = [e["video_id"] for e in entries]
+        if listing.get("channel_name"):
+            channel_name = listing["channel_name"]
+    except Exception:
+        pass  # unresolvable channel: keep the raw input as the name
+    monitor = {
+        "id": uuid.uuid4().hex[:12],
+        "channel_input": payload.channel_input,
+        "channel_name": channel_name,
+        "mode": payload.mode,
+        "enabled": payload.enabled,
+        "baseline_video_id": baseline,
+        "seen_video_ids": seen,
+        "pending_videos": [],
+        "options": payload.options.model_dump(),
+        "last_checked_at": time.time(),
+        "last_job_id": None,
+        "created_at": time.time(),
+    }
+    with _monitors_lock:
+        monitors = _load_monitors()
+        monitors[monitor["id"]] = monitor
+        _save_monitors(monitors)
+    return _monitor_out(monitor)
+
+
+@app.patch("/api/monitors/{monitor_id}", response_model=MonitorOut)
+def update_monitor(monitor_id: str, payload: MonitorUpdate) -> MonitorOut:
+    updates = {k: v for k, v in payload.model_dump().items() if v is not None}
+    monitor = _update_monitor(monitor_id, **updates) if updates else _get_monitor(monitor_id)
+    if monitor is None:
+        raise HTTPException(404, "Monitor not found")
+    return _monitor_out(monitor)
+
+
+@app.delete("/api/monitors/{monitor_id}", status_code=204)
+def delete_monitor(monitor_id: str) -> None:
+    with _monitors_lock:
+        monitors = _load_monitors()
+        if monitors.pop(monitor_id, None) is None:
+            raise HTTPException(404, "Monitor not found")
+        _save_monitors(monitors)
+
+
+@app.post("/api/monitors/{monitor_id}/clip-latest",
+          response_model=JobOut, status_code=202)
+def clip_latest(monitor_id: str) -> JobOut:
+    """Explicitly clip the monitor's baseline (latest-at-add-time) video.
+    Separate from adding the monitor, which never creates a job."""
+    monitor = _get_monitor(monitor_id)
+    if monitor is None:
+        raise HTTPException(404, "Monitor not found")
+    video_id = monitor.get("baseline_video_id")
+    if not video_id and monitor.get("seen_video_ids"):
+        video_id = monitor["seen_video_ids"][0]
+    if not video_id:
+        raise HTTPException(422, "No video is known for this channel yet — "
+                                 "the monitor hasn't seen an upload.")
+    job = _monitor_create_job(monitor, {
+        "video_id": video_id,
+        "url": f"https://www.youtube.com/watch?v={video_id}",
+        "title": None})
+    _update_monitor(monitor_id, last_job_id=job["id"])
+    return _job_out(job)
+
+
+@app.post("/api/monitors/{monitor_id}/clip-pending/{video_id}",
+          response_model=JobOut, status_code=202)
+def clip_pending(monitor_id: str, video_id: str) -> JobOut:
+    """The notify-mode human gate: create a job for ONE pending video,
+    mark it seen and clear it from the pending list."""
+    monitor = _get_monitor(monitor_id)
+    if monitor is None:
+        raise HTTPException(404, "Monitor not found")
+    entry = next((p for p in monitor.get("pending_videos") or []
+                  if p["video_id"] == video_id), None)
+    if entry is None:
+        raise HTTPException(404, "That video is not pending on this monitor")
+    job = _monitor_create_job(monitor, entry)
+    pending = [p for p in monitor.get("pending_videos") or []
+               if p["video_id"] != video_id]
+    seen = list(monitor.get("seen_video_ids") or [])
+    if video_id not in seen:
+        seen.append(video_id)
+    _update_monitor(monitor_id, pending_videos=pending, seen_video_ids=seen,
+                    last_job_id=job["id"])
+    return _job_out(job)
+
+
+# ── Live mode ────────────────────────────────────────────────────────────────
+LIVE_DIR = DATA_DIR / "live"
+LIVE_DIR.mkdir(parents=True, exist_ok=True)
+LIVE_FILE = DATA_DIR / "live_sessions.json"
+_live_lock = threading.Lock()
+_live_recorders: dict[str, subprocess.Popen] = {}
+
+
+class LiveSessionCreate(BaseModel):
+    url: Optional[str] = None
+    # Internal test hook: read windows from this local (growing) media
+    # file instead of recording a stream with yt-dlp. Not a UI feature.
+    source_file: Optional[str] = None
+    window_minutes: int = Field(default=10, ge=1, le=120)
+    # Internal test hook: window length in seconds (overrides minutes).
+    window_seconds: Optional[int] = Field(default=None, ge=5, le=7200)
+    num_clips_per_window: int = Field(default=3, ge=1, le=25)
+
+
+class LiveSessionOut(BaseModel):
+    id: str
+    url: Optional[str] = None
+    status: str  # recording | processing | done | stopped | failed
+    window_minutes: int
+    num_clips_per_window: int
+    created_at: float
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    processed_until: float = 0.0
+    windows_done: int = 0
+    child_job_ids: list[str] = []
+    error: Optional[str] = None
+
+
+def _load_live_sessions() -> dict[str, dict]:
+    if not LIVE_FILE.exists():
+        return {}
+    try:
+        return json.loads(LIVE_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_live_sessions(sessions: dict[str, dict]) -> None:
+    tmp = LIVE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(sessions, indent=2), encoding="utf-8")
+    tmp.replace(LIVE_FILE)
+
+
+def _get_live_session(session_id: str) -> Optional[dict]:
+    with _live_lock:
+        return _load_live_sessions().get(session_id)
+
+
+def _update_live_session(session_id: str, **updates) -> Optional[dict]:
+    with _live_lock:
+        sessions = _load_live_sessions()
+        session = sessions.get(session_id)
+        if session is None:
+            return None
+        session.update(updates)
+        _save_live_sessions(sessions)
+        return session
+
+
+def _live_session_out(session: dict) -> LiveSessionOut:
+    data = {k: session[k] for k in LiveSessionOut.model_fields if k in session}
+    return LiveSessionOut(**data)
+
+
+def _probe_duration(path: Path) -> Optional[float]:
+    """Duration in seconds via ffprobe, or None when unreadable — a
+    still-growing media file is expected to fail probing sometimes."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not path.exists():
+        return None
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30)
+        return float(proc.stdout.strip())
+    except Exception:
+        return None
+
+
+def _live_cut_window(session: dict, start: float, duration: float,
+                     snapshot: Path) -> Optional[Path]:
+    """Re-encode-cut [start, start+duration] out of the snapshot into
+    chunk_NNN.mp4 in the session dir. None on any failure — the caller
+    leaves processed_until untouched and retries on the next tick."""
+    out = Path(session["live_dir"]) / f"chunk_{session['windows_done'] + 1:03d}.mp4"
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-ss", f"{start:.2f}", "-i", str(snapshot),
+             "-t", f"{duration:.2f}", "-c:v", "libx264", "-preset", "veryfast",
+             "-c:a", "aac", "-movflags", "+faststart", str(out)],
+            capture_output=True, timeout=3600)
+    except Exception:
+        return None
+    if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        return None
+    return out
+
+
+def _live_register_window(session: dict, chunk: Path, start: float,
+                          duration: float) -> dict:
+    """Create the child pipeline job for one finished window and advance
+    the session's bookkeeping past it."""
+    index = session["windows_done"]
+    job = _register_job(
+        "upload", f"Live window {index + 1} · {session.get('url') or 'stream'}",
+        JobOptions(num_clips=session["num_clips_per_window"]).model_dump(),
+        source_path=str(chunk),
+        origin={"type": "live", "session_id": session["id"],
+                "window_index": index})
+    return _update_live_session(
+        session["id"],
+        processed_until=round(start + duration, 2),
+        windows_done=index + 1,
+        child_job_ids=list(session.get("child_job_ids") or []) + [job["id"]],
+    ) or session
+
+
+def _live_session_loop(session_id: str) -> None:
+    """Chunker thread for one live session.
+
+    Every tick: snapshot-copy the recorded (still growing) media, probe
+    its duration, and turn every complete window into a child job. When
+    the recorder exits on its own (stream ended) or a stop was
+    requested, a final partial window is processed too — but only when
+    at least 60 s of unprocessed media remains — and the session lands
+    in 'done' (stream ended) or 'stopped' (user stop).
+    """
+    while True:
+        session = _get_live_session(session_id)
+        if session is None:
+            return  # deleted mid-flight
+        live_dir = Path(session["live_dir"])
+        if session.get("source_file"):
+            media = Path(session["source_file"])
+            recorder_done = False
+        else:
+            media = live_dir / "stream.ts"
+            recorder = _live_recorders.get(session_id)
+            recorder_done = recorder is not None and recorder.poll() is not None
+        stop = bool(session.get("stop_requested"))
+
+        duration = None
+        snapshot = live_dir / "snapshot.ts"
+        if media.exists():
+            try:
+                shutil.copyfile(media, snapshot)
+                duration = _probe_duration(snapshot)
+            except OSError:
+                duration = None
+
+        if duration is not None:
+            window = float(session["window_seconds"])
+            while session["processed_until"] + window <= duration:
+                chunk = _live_cut_window(
+                    session, session["processed_until"], window, snapshot)
+                if chunk is None:
+                    break  # partial write — retry next tick, don't advance
+                session = _live_register_window(
+                    session, chunk, session["processed_until"], window)
+
+        if stop or recorder_done:
+            if duration is not None:
+                remaining = duration - session["processed_until"]
+                if remaining >= 60:
+                    chunk = _live_cut_window(
+                        session, session["processed_until"], remaining, snapshot)
+                    if chunk is not None:
+                        session = _live_register_window(
+                            session, chunk, session["processed_until"], remaining)
+            if stop:
+                final, error = "stopped", None
+            elif session["windows_done"] == 0 and duration is None:
+                final = "failed"
+                error = ("Recorder exited without producing any media — "
+                         "the stream may be offline, or yt-dlp is unavailable.")
+            else:
+                final, error = "done", None
+            _update_live_session(session_id, status=final, error=error,
+                                 finished_at=time.time())
+            _live_recorders.pop(session_id, None)
+            return
+
+        try:
+            tick = float(os.environ.get("CLIPPER_LIVE_TICK_SECONDS", "5"))
+        except ValueError:
+            tick = 5.0
+        time.sleep(max(0.5, tick))
+
+
+def _start_live_recorder(session: dict) -> None:
+    """Record the stream with yt-dlp --live-from-start into stream.ts
+    (MPEG-TS appends cleanly, so the chunker can read it while it
+    grows). Best effort: if the process dies instantly, the chunker
+    notices and finalises the session as failed."""
+    live_dir = Path(session["live_dir"])
+    stream_path = live_dir / "stream.ts"
+    log_path = live_dir / "recorder.log"
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        log = open(log_path, "w", encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "yt_dlp", "--live-from-start",
+             "--hls-use-mpegts", "--no-part", "-o", str(stream_path),
+             session["url"]],
+            cwd=str(REPO_ROOT), env=env,
+            stdout=log, stderr=subprocess.STDOUT)
+        _live_recorders[session["id"]] = proc
+    except Exception:
+        pass  # the chunker's recorder_done path handles the fallout
+
+
+@app.get("/api/live-sessions", response_model=list[LiveSessionOut])
+def list_live_sessions() -> list[LiveSessionOut]:
+    with _live_lock:
+        sessions = list(_load_live_sessions().values())
+    sessions.sort(key=lambda s: s["created_at"], reverse=True)
+    return [_live_session_out(s) for s in sessions]
+
+
+@app.get("/api/live-sessions/{session_id}", response_model=LiveSessionOut)
+def get_live_session(session_id: str) -> LiveSessionOut:
+    session = _get_live_session(session_id)
+    if session is None:
+        raise HTTPException(404, "Live session not found")
+    return _live_session_out(session)
+
+
+@app.post("/api/live-sessions", response_model=LiveSessionOut, status_code=201)
+def create_live_session(payload: LiveSessionCreate) -> LiveSessionOut:
+    """Start the (single) live session. User-started only — nothing in
+    the system creates one automatically."""
+    if not payload.url and not payload.source_file:
+        raise HTTPException(422, "Provide a stream 'url' (or 'source_file' "
+                                 "for the internal test hook)")
+    if payload.source_file and not Path(payload.source_file).exists():
+        raise HTTPException(422, "source_file does not exist (test hook)")
+    with _live_lock:
+        sessions = _load_live_sessions()
+        if any(s["status"] in ("recording", "processing")
+               for s in sessions.values()):
+            raise HTTPException(409, "A live session is already active")
+        session_id = uuid.uuid4().hex[:12]
+        live_dir = LIVE_DIR / session_id
+        live_dir.mkdir(parents=True, exist_ok=True)
+        session = {
+            "id": session_id,
+            "url": payload.url,
+            "source_file": payload.source_file,
+            "live_dir": str(live_dir),
+            "status": "recording",
+            "window_minutes": payload.window_minutes,
+            "window_seconds": (payload.window_seconds
+                               or payload.window_minutes * 60),
+            "num_clips_per_window": payload.num_clips_per_window,
+            "created_at": time.time(),
+            "started_at": time.time(),
+            "finished_at": None,
+            "processed_until": 0.0,
+            "windows_done": 0,
+            "child_job_ids": [],
+            "error": None,
+            "stop_requested": False,
+        }
+        sessions[session_id] = session
+        _save_live_sessions(sessions)
+    if payload.url:
+        _start_live_recorder(session)
+    threading.Thread(target=_live_session_loop, args=(session_id,),
+                     daemon=True, name=f"live-{session_id}").start()
+    return _live_session_out(session)
+
+
+@app.post("/api/live-sessions/{session_id}/stop",
+          response_model=LiveSessionOut)
+def stop_live_session(session_id: str) -> LiveSessionOut:
+    """Ask the session to stop: the recorder is terminated and the
+    chunker finalises (including the >= 60 s partial-window rule) on
+    its next tick, landing the session in 'stopped'."""
+    session = _get_live_session(session_id)
+    if session is None:
+        raise HTTPException(404, "Live session not found")
+    if session["status"] == "recording":
+        recorder = _live_recorders.get(session_id)
+        if recorder is not None and recorder.poll() is None:
+            try:
+                recorder.terminate()
+            except Exception:
+                pass
+        session = _update_live_session(
+            session_id, stop_requested=True, status="processing") or session
+    return _live_session_out(session)
+
+
+@app.delete("/api/live-sessions/{session_id}", status_code=204)
+def delete_live_session(session_id: str) -> None:
+    with _live_lock:
+        sessions = _load_live_sessions()
+        session = sessions.pop(session_id, None)
+        if session is None:
+            raise HTTPException(404, "Live session not found")
+        if session["status"] in ("recording", "processing"):
+            sessions[session_id] = session  # put it back — still active
+            raise HTTPException(409, "Stop the session before deleting it")
+        _save_live_sessions(sessions)
+    shutil.rmtree(session.get("live_dir") or "", ignore_errors=True)
+
+
+# On API restart a live session's recorder/chunker are gone — the session
+# can never advance again, so mark it failed instead of spinning forever.
+with _live_lock:
+    _sessions = _load_live_sessions()
+    _live_changed = False
+    for _session in _sessions.values():
+        if _session["status"] in ("recording", "processing"):
+            _session.update(status="failed",
+                            error="Backend restarted while the session was live.")
+            _live_changed = True
+    if _live_changed:
+        _save_live_sessions(_sessions)

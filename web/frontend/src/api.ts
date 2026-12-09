@@ -12,6 +12,25 @@ export interface JobOptions {
   /** Series 2 caption look. Defaults reproduce the classic renders. */
   caption_template: string
   brand_color: string | null
+  /** Series 3 insight bias — strictly opt-in, defaults off. */
+  use_insights: boolean
+}
+
+/** Where a job came from (Series 3): null for hand-created jobs. */
+export interface JobOrigin {
+  type: 'monitor' | 'live'
+  monitor_id?: string
+  channel_name?: string
+  session_id?: string
+  window_index?: number
+}
+
+/** YouTube performance of a published clip (Series 3). */
+export interface ClipStats {
+  views: number
+  likes: number | null
+  comments: number | null
+  fetched_at: number
 }
 
 export type AiTextStatus =
@@ -73,6 +92,8 @@ export interface Clip {
   /** Path-only URL of the auto thumbnail (prefix with apiUrl()), or null. */
   thumbnail_url: string | null
   trim: TrimState
+  /** YouTube stats once published + refreshed (Series 3), else null. */
+  stats: ClipStats | null
 }
 
 export interface Job {
@@ -96,6 +117,11 @@ export interface Job {
   elapsed_seconds: number
   /** Real % inside the current step (Transcribing/Rendering only), else null. */
   step_progress: number | null
+  /** Series 3: monitor/live origin of the job, null when hand-created. */
+  origin: JobOrigin | null
+  /** Series 3: last stats-refresh outcome for this job. */
+  stats_status: string | null
+  stats_message: string | null
 }
 
 /** Client-side twin of the backend parser — used only for the live
@@ -151,6 +177,7 @@ export function createUploadJob(
     language: string | null
     caption_template?: string
     brand_color?: string | null
+    use_insights?: boolean
   },
 ): Promise<Job> {
   const form = new FormData()
@@ -159,6 +186,7 @@ export function createUploadJob(
   if (options.language) form.append('language', options.language)
   if (options.caption_template) form.append('caption_template', options.caption_template)
   if (options.brand_color) form.append('brand_color', options.brand_color)
+  if (options.use_insights) form.append('use_insights', 'true')
   return request<Job>('/api/jobs', { method: 'POST', body: form })
 }
 
@@ -222,4 +250,152 @@ export function publishClip(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ platform }),
   })
+}
+
+
+// ── Series 3: performance loop ──────────────────────────────────────────────
+
+/** Refresh YouTube stats for a job's published clips. The outcome lands
+ * on the job's stats_status/stats_message — including a clean
+ * not_configured state when the stored YouTube token is missing. */
+export function refreshStats(jobId: string): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/refresh-stats`, { method: 'POST' })
+}
+
+export interface InsightsBucket {
+  clips: number
+  total_views: number
+  avg_views: number
+}
+
+export interface Insights {
+  buckets: Record<string, InsightsBucket>
+  best_bucket: string | null
+  overall_avg_views: number
+  total_clips_with_stats: number
+  /** Set only when a bucket qualifies (>= 1.5x overall avg, >= 3 clips). */
+  boost_pattern: string | null
+  boost_qualified: boolean
+}
+
+export function getInsights(): Promise<Insights> {
+  return request<Insights>('/api/insights')
+}
+
+// ── Series 3: channel monitors ──────────────────────────────────────────────
+
+/** notify = new videos are only flagged as pending (the default — a
+ * human clicks "Clip this" before any job exists). auto = a job is
+ * created automatically; it must be chosen deliberately. */
+export type MonitorMode = 'notify' | 'auto'
+
+export interface MonitorOptions {
+  num_clips: number
+  caption_template: string
+  brand_color: string | null
+}
+
+export interface PendingVideo {
+  video_id: string
+  title: string | null
+  url: string
+  detected_at: number
+}
+
+export interface Monitor {
+  id: string
+  channel_input: string
+  channel_name: string
+  mode: MonitorMode
+  enabled: boolean
+  baseline_video_id: string | null
+  seen_video_ids: string[]
+  pending_videos: PendingVideo[]
+  options: MonitorOptions
+  last_checked_at: number | null
+  last_job_id: string | null
+  created_at: number
+}
+
+export function listMonitors(): Promise<Monitor[]> {
+  return request<Monitor[]>('/api/monitors')
+}
+
+export function createMonitor(input: {
+  channel_input: string
+  mode: MonitorMode
+  options: MonitorOptions
+}): Promise<Monitor> {
+  return request<Monitor>('/api/monitors', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+}
+
+export function updateMonitor(
+  id: string,
+  patch: { enabled?: boolean; mode?: MonitorMode },
+): Promise<Monitor> {
+  return request<Monitor>(`/api/monitors/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+}
+
+export async function deleteMonitor(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/monitors/${id}`, { method: 'DELETE' })
+  if (!res.ok && res.status !== 204) throw new Error(`Delete failed: ${res.status}`)
+}
+
+/** Explicitly clip the monitor's baseline (latest-at-add-time) video. */
+export function clipLatest(monitorId: string): Promise<Job> {
+  return request<Job>(`/api/monitors/${monitorId}/clip-latest`, { method: 'POST' })
+}
+
+/** The notify-mode gate: clip ONE pending video (marks it seen). */
+export function clipPending(monitorId: string, videoId: string): Promise<Job> {
+  return request<Job>(`/api/monitors/${monitorId}/clip-pending/${videoId}`, {
+    method: 'POST',
+  })
+}
+
+// ── Series 3: live mode ─────────────────────────────────────────────────────
+
+export type LiveStatus = 'recording' | 'processing' | 'done' | 'stopped' | 'failed'
+
+export interface LiveSession {
+  id: string
+  url: string | null
+  status: LiveStatus
+  window_minutes: number
+  num_clips_per_window: number
+  created_at: number
+  started_at: number | null
+  finished_at: number | null
+  processed_until: number
+  windows_done: number
+  child_job_ids: string[]
+  error: string | null
+}
+
+export function listLiveSessions(): Promise<LiveSession[]> {
+  return request<LiveSession[]>('/api/live-sessions')
+}
+
+export function startLiveSession(input: {
+  url: string
+  window_minutes: number
+  num_clips_per_window: number
+}): Promise<LiveSession> {
+  return request<LiveSession>('/api/live-sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  })
+}
+
+export function stopLiveSession(id: string): Promise<LiveSession> {
+  return request<LiveSession>(`/api/live-sessions/${id}/stop`, { method: 'POST' })
 }

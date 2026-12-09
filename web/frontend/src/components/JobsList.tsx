@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { deleteJob, listJobs } from '../api'
-import type { Job, JobStatus } from '../api'
+import { deleteJob, getInsights, listJobs } from '../api'
+import type { Insights, Job, JobStatus } from '../api'
 import { ProgressBar } from './Progress'
 
 const STATUS_STYLES: Record<JobStatus, string> = {
@@ -21,6 +21,98 @@ export function StatusBadge({ status, step }: { status: JobStatus; step?: string
       {status}
       {status === 'running' && step ? ` · ${step}` : ''}
     </span>
+  )
+}
+
+/** Series 3 origin chip: monitor-created jobs read "Auto · <channel>",
+ * live-session windows read "Live · window N". Hand-created jobs get
+ * no chip (origin is null). */
+export function OriginBadge({ job }: { job: Job }) {
+  const origin = job.origin
+  if (!origin) return null
+  const label =
+    origin.type === 'monitor'
+      ? `Auto · ${origin.channel_name ?? 'channel'}`
+      : `Live · window ${(origin.window_index ?? 0) + 1}`
+  return (
+    <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-100 px-2.5 py-1 font-mono text-[11px] font-medium text-violet-900">
+      {label}
+    </span>
+  )
+}
+
+const PATTERN_LABELS: Record<string, string> = {
+  question: 'Question openings',
+  number: 'Number openings',
+  statement: 'Statement openings',
+}
+
+/** Series 3 performance loop: published-clip views bucketed by opening
+ * pattern, with sample sizes — the data behind the opt-in scoring bias. */
+function InsightsCard() {
+  const [insights, setInsights] = useState<Insights | null>(null)
+
+  useEffect(() => {
+    let live = true
+    const load = () => {
+      getInsights()
+        .then((d) => {
+          if (live) setInsights(d)
+        })
+        .catch(() => {
+          /* insights are best-effort UI; the jobs list matters more */
+        })
+    }
+    load()
+    const t = setInterval(load, 15000)
+    return () => {
+      live = false
+      clearInterval(t)
+    }
+  }, [])
+
+  if (!insights) return null
+
+  return (
+    <div className="card mt-6 p-5">
+      <p className="eyebrow">Performance insights</p>
+      {insights.total_clips_with_stats === 0 ? (
+        <p className="mt-2 text-sm text-ink-muted">
+          No published-clip stats yet. Publish a clip, then use “Refresh
+          stats” on its job — once enough clips have numbers, this card
+          shows which kind of opening earns the most views.
+        </p>
+      ) : (
+        <>
+          <div className="mt-3 space-y-1.5">
+            {(['question', 'number', 'statement'] as const).map((pattern) => {
+              const bucket = insights.buckets[pattern]
+              if (!bucket) return null
+              const isBest = insights.best_bucket === pattern
+              return (
+                <p key={pattern} className="flex flex-wrap items-baseline gap-x-3 text-sm">
+                  <span className="font-medium">{PATTERN_LABELS[pattern]}</span>
+                  <span className="font-mono text-xs text-ink-muted">
+                    {bucket.clips} clip{bucket.clips === 1 ? '' : 's'} · avg{' '}
+                    {Math.round(bucket.avg_views).toLocaleString()} views
+                  </span>
+                  {isBest && (
+                    <span className="rounded-full bg-brand-100 px-2 py-0.5 font-mono text-[11px] font-medium text-brand-800">
+                      best
+                    </span>
+                  )}
+                </p>
+              )
+            })}
+          </div>
+          <p className="mt-3 text-sm text-ink-muted">
+            {insights.boost_pattern
+              ? `“${PATTERN_LABELS[insights.boost_pattern]}” qualify for the scoring bias — tick “Use performance insights” on a new job to apply it (never on by default).`
+              : 'No pattern qualifies for the scoring bias yet (needs a bucket at 1.5× the overall average from at least 3 clips).'}
+          </p>
+        </>
+      )}
+    </div>
   )
 }
 
@@ -71,6 +163,8 @@ export default function JobsList({ onOpen }: Props) {
         </p>
       )}
 
+      <InsightsCard />
+
       {jobs.length === 0 && !error ? (
         <div className="card mt-6 p-8 text-center text-ink-muted">
           No jobs yet. Start one from the “New Job” tab.
@@ -102,6 +196,11 @@ export default function JobsList({ onOpen }: Props) {
                   {job.source_type} · {new Date(job.created_at * 1000).toLocaleString()} ·{' '}
                   {job.clips.length} clip{job.clips.length === 1 ? '' : 's'}
                 </p>
+                {job.origin && (
+                  <p className="mt-1.5">
+                    <OriginBadge job={job} />
+                  </p>
+                )}
                 {(job.status === 'running' || job.status === 'queued') && (
                   <ProgressBar job={job} className="mt-2 max-w-xs" />
                 )}

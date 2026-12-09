@@ -1,7 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
-import { createUploadJob, createYouTubeJob, parseYouTubeId } from '../api'
-import type { Job } from '../api'
+import { createUploadJob, createYouTubeJob, getInsights, parseYouTubeId } from '../api'
+import type { Insights, Job } from '../api'
+
+const PATTERN_LABELS: Record<string, string> = {
+  question: 'question',
+  number: 'number-led',
+  statement: 'statement',
+}
 
 interface Props {
   onCreated: (job: Job) => void
@@ -15,8 +21,18 @@ export default function NewJob({ onCreated }: Props) {
   const [language, setLanguage] = useState('')
   const [captionTemplate, setCaptionTemplate] = useState('classic')
   const [brandColor, setBrandColor] = useState('#ffff00')
+  // Series 3 insight bias: an explicit opt-in, NEVER preselected.
+  const [useInsights, setUseInsights] = useState(false)
+  const [insights, setInsights] = useState<Insights | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    getInsights()
+      .then(setInsights)
+      .catch(() => setInsights(null))
+  }, [])
+  const boostPattern = insights?.boost_pattern ?? null
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -28,6 +44,7 @@ export default function NewJob({ onCreated }: Props) {
         language: language || null,
         caption_template: captionTemplate,
         brand_color: brandColor || null,
+        use_insights: useInsights && boostPattern !== null,
       }
       const job =
         mode === 'youtube'
@@ -174,6 +191,27 @@ export default function NewJob({ onCreated }: Props) {
               </p>
             </div>
           </div>
+        </div>
+
+        <div>
+          <label htmlFor="use_insights" className="flex cursor-pointer items-start gap-2.5">
+            <input
+              id="use_insights"
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+              checked={useInsights}
+              disabled={boostPattern === null}
+              onChange={(e) => setUseInsights(e.target.checked)}
+            />
+            <span>
+              <span className="font-medium">Use performance insights</span>
+              <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                {boostPattern
+                  ? `Your published clips show ${PATTERN_LABELS[boostPattern]} openings earning the most views. Ticking this biases this job's scoring toward them (max +25%). Off unless you tick it.`
+                  : 'Not available yet — publish some clips and refresh their stats first, so there is real performance data to learn from.'}
+              </span>
+            </span>
+          </label>
         </div>
 
         {previewId && (

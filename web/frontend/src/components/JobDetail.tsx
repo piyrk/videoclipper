@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiUrl, clipFileUrl, generateText, getJob, publishClip, trimClip, updateClipText } from '../api'
+import { apiUrl, clipFileUrl, generateText, getJob, publishClip, refreshStats, trimClip, updateClipText } from '../api'
 import type { Clip, Job, PublishPlatform } from '../api'
-import { StatusBadge } from './JobsList'
+import { OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
 
 const PUBLISH_PLATFORMS: { key: PublishPlatform; label: string }[] = [
@@ -398,6 +398,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
   const [publishPending, setPublishPending] = useState<string | null>(null)
   const [textBusy, setTextBusy] = useState(false)
   const [trimPending, setTrimPending] = useState<string | null>(null)
+  const [statsBusy, setStatsBusy] = useState(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -456,6 +457,18 @@ export default function JobDetail({ jobId, onBack }: Props) {
     },
     [jobId],
   )
+
+  const handleRefreshStats = useCallback(async () => {
+    setStatsBusy(true)
+    try {
+      setJob(await refreshStats(jobId))
+      setError(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not refresh stats')
+    } finally {
+      setStatsBusy(false)
+    }
+  }, [jobId])
 
   const handleTrim = useCallback(
     async (clipId: string, startDelta: number, endDelta: number) => {
@@ -540,6 +553,16 @@ export default function JobDetail({ jobId, onBack }: Props) {
             {job.source_type} · requested {job.options.num_clips} clips ·{' '}
             {new Date(job.created_at * 1000).toLocaleString()}
           </p>
+          {job.origin && (
+            <p className="mt-2">
+              <OriginBadge job={job} />
+              <span className="ml-2 text-xs text-ink-muted">
+                {job.origin.type === 'monitor'
+                  ? 'Created by a channel monitor'
+                  : 'Created from a live session window'}
+              </span>
+            </p>
+          )}
 
           <SourceCard job={job} />
 
@@ -606,6 +629,46 @@ export default function JobDetail({ jobId, onBack }: Props) {
             </div>
           )}
 
+          {job.status === 'done' &&
+            job.clips.some((c) => c.publish.youtube.status === 'published') && (
+              <div className="card mt-4 p-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="font-medium">YouTube performance</p>
+                    <p className="text-sm text-ink-muted">
+                      Pull views, likes and comments for this job’s published
+                      clips. They feed the performance insights on the Jobs page.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={statsBusy}
+                    onClick={() => void handleRefreshStats()}
+                  >
+                    {statsBusy ? 'Refreshing…' : 'Refresh stats'}
+                  </button>
+                </div>
+                {job.stats_status === 'not_configured' && job.stats_message && (
+                  <p className="mt-3 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800">
+                    <span className="font-semibold">Stats setup needed:</span>{' '}
+                    {job.stats_message}
+                  </p>
+                )}
+                {job.stats_status === 'failed' && job.stats_message && (
+                  <p className="mt-3 break-words rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] leading-snug text-red-800">
+                    <span className="font-semibold">Stats refresh failed:</span>{' '}
+                    {job.stats_message}
+                  </p>
+                )}
+                {job.stats_status === 'done' && (
+                  <p className="mt-3 font-mono text-[11px] text-ink-muted">
+                    Stats up to date — see each clip below.
+                  </p>
+                )}
+              </div>
+            )}
+
           <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {job.clips.map((clip) => (
               <article key={clip.clip_id} className="card overflow-hidden">
@@ -627,6 +690,17 @@ export default function JobDetail({ jobId, onBack }: Props) {
                     {clip.duration.toFixed(0)}s
                     {clip.size_mb != null ? ` · ${clip.size_mb.toFixed(1)} MB` : ''}
                   </p>
+                  {clip.stats && (
+                    <p className="mt-1 font-mono text-xs text-ink-muted">
+                      {clip.stats.views.toLocaleString()} views
+                      {clip.stats.likes != null
+                        ? ` · ${clip.stats.likes.toLocaleString()} likes`
+                        : ''}
+                      {clip.stats.comments != null
+                        ? ` · ${clip.stats.comments.toLocaleString()} comments`
+                        : ''}
+                    </p>
+                  )}
                   {clip.tracking_mode && (
                     <p className="mt-2">
                       <span

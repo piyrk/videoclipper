@@ -224,6 +224,10 @@ def _score_params(args) -> dict:
         "min_duration": args.min_duration,
         "max_duration": args.max_duration,
         "top_n": args.top_n,
+        # Series 3: the insight bias changes scores, so it must be part
+        # of the cache key — a boosted run must never reuse (or poison)
+        # an unboosted cached result, and vice versa.
+        "insight_boost": getattr(args, "insight_boost", None),
     }
 
 
@@ -405,6 +409,13 @@ Examples:
     parser.add_argument("--brand-color", default=None,
                         help="Caption highlight (brand) colour, hex like #FF5733 "
                              "(default: the classic yellow)")
+    parser.add_argument("--insight-boost", default=None,
+                        choices=["question", "number", "statement"],
+                        help="Series 3, opt-in: bias scoring toward candidates whose "
+                             "opening matches this pattern (the web app passes the "
+                             "best-performing opening pattern from published-clip "
+                             "stats, only when the user enabled it). Absent = "
+                             "scoring exactly as before.")
     parser.add_argument("--two-pass", action="store_true",
                         help="URL only: download audio first, transcribe + score, then download "
                              "only the chosen clip sections (big saving on long videos). "
@@ -516,6 +527,9 @@ Examples:
             "--min-duration", str(args.min_duration),
             "--max-duration", str(args.max_duration),
             "--top-n", str(args.top_n),
+            # Series 3 insight bias — passed only when explicitly set, so
+            # the scorer invocation is identical to before by default.
+            *(["--insight-boost", args.insight_boost] if args.insight_boost else []),
             # Pack B: lets the scorer add its audio-energy component; if the
             # audio can't be decoded it falls back to text-only scoring.
             # Pack C15: in two-pass mode this is the audio file — PyAV
