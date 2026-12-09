@@ -11,6 +11,23 @@ export interface JobOptions {
   model: string
 }
 
+export type PublishPlatform = 'youtube' | 'instagram'
+export type PublishStatus =
+  | 'not_started'
+  | 'not_configured'
+  | 'publishing'
+  | 'published'
+  | 'failed'
+
+export interface PublishState {
+  status: PublishStatus
+  url: string | null
+  error: string | null
+  /** Setup hint, present when status is 'not_configured'. */
+  message: string | null
+  published_at: number | null
+}
+
 export interface Clip {
   clip_id: string
   title: string
@@ -19,6 +36,7 @@ export interface Clip {
   filename: string
   size_mb: number | null
   tracking_mode: string | null
+  publish: Record<PublishPlatform, PublishState>
 }
 
 export interface Job {
@@ -40,6 +58,8 @@ export interface Job {
   step_index: number
   step_label: string | null
   elapsed_seconds: number
+  /** Real % inside the current step (Transcribing/Rendering only), else null. */
+  step_progress: number | null
 }
 
 /** Client-side twin of the backend parser — used only for the live
@@ -106,4 +126,18 @@ export async function deleteJob(id: string): Promise<void> {
 
 export function clipFileUrl(jobId: string, clipId: string): string {
   return `${API_BASE}/api/jobs/${jobId}/clips/${clipId}/file`
+}
+
+/** Start a one-click publish. Returns the updated job; the publish itself
+ * runs in the background — poll getJob() for the per-clip publish state. */
+export function publishClip(
+  jobId: string,
+  clipId: string,
+  platform: PublishPlatform,
+): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/clips/${clipId}/publish`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ platform }),
+  })
 }

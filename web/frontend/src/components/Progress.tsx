@@ -8,12 +8,19 @@ export function formatElapsed(totalSeconds: number): string {
 }
 
 /** Fraction 0..1 of the step sequence the job has moved through.
- * Step-based only — the pipeline exposes no true percentages. */
-export function progressFraction(job: Pick<Job, 'status' | 'step_index' | 'steps'>): number {
+ * When the backend reports a real in-step % (step_progress — Transcribing
+ * and Rendering only), the bar advances smoothly through the current step
+ * by that amount; otherwise it sits at the step's midpoint, as before. */
+export function progressFraction(
+  job: Pick<Job, 'status' | 'step_index' | 'steps' | 'step_progress'>,
+): number {
   const n = job.steps.length || 1
   if (job.status === 'done') return 1
   if (job.step_index < 0) return 0
-  if (job.status === 'running') return Math.min(1, (job.step_index + 0.5) / n)
+  if (job.status === 'running') {
+    const within = job.step_progress != null ? job.step_progress / 100 : 0.5
+    return Math.min(1, (job.step_index + within) / n)
+  }
   return Math.min(1, job.step_index / n)
 }
 

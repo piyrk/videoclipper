@@ -1,8 +1,96 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { clipFileUrl, getJob } from '../api'
-import type { Job } from '../api'
+import { clipFileUrl, getJob, publishClip } from '../api'
+import type { Clip, Job, PublishPlatform } from '../api'
 import { StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
+
+const PUBLISH_PLATFORMS: { key: PublishPlatform; label: string }[] = [
+  { key: 'youtube', label: 'YouTube' },
+  { key: 'instagram', label: 'Instagram' },
+]
+
+/** One-click publish controls for a clip: one button per platform,
+ * reflecting the live publish state the backend reports. */
+function PublishControls({
+  clip,
+  pendingKey,
+  onPublish,
+}: {
+  clip: Clip
+  pendingKey: string | null
+  onPublish: (clipId: string, platform: PublishPlatform) => void
+}) {
+  return (
+    <div className="mt-3 border-t border-ink/10 pt-3">
+      <div className="flex flex-wrap gap-2">
+        {PUBLISH_PLATFORMS.map(({ key, label }) => {
+          const st = clip.publish[key]
+          if (st.status === 'published' && st.url) {
+            return (
+              <a
+                key={key}
+                href={st.url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-brand-700 px-3 text-xs font-medium text-white transition hover:bg-brand-800"
+              >
+                {label} · Published
+                <span aria-hidden>↗</span>
+              </a>
+            )
+          }
+          const busy = st.status === 'publishing' || pendingKey === `${clip.clip_id}:${key}`
+          return (
+            <button
+              key={key}
+              type="button"
+              disabled={busy}
+              onClick={() => onPublish(clip.clip_id, key)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-ink/15 bg-white px-3 text-xs font-medium text-ink transition hover:border-brand-700 hover:text-brand-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {busy && (
+                <span
+                  className="h-3 w-3 animate-spin rounded-full border-2 border-brand-700 border-t-transparent"
+                  aria-hidden
+                />
+              )}
+              {busy
+                ? `Publishing to ${label}…`
+                : st.status === 'failed'
+                  ? `Retry ${label}`
+                  : `Publish: ${label}`}
+            </button>
+          )
+        })}
+      </div>
+      {PUBLISH_PLATFORMS.map(({ key, label }) => {
+        const st = clip.publish[key]
+        if (st.status === 'not_configured') {
+          return (
+            <p
+              key={key}
+              className="mt-2 rounded-md bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-800"
+            >
+              <span className="font-semibold">{label} setup needed:</span>{' '}
+              {st.message ?? 'The uploader is not configured.'}
+            </p>
+          )
+        }
+        if (st.status === 'failed' && st.error) {
+          return (
+            <p
+              key={key}
+              className="mt-2 break-words rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] leading-snug text-red-800"
+            >
+              <span className="font-semibold">{label} publish failed:</span> {st.error}
+            </p>
+          )
+        }
+        return null
+      })}
+    </div>
+  )
+}
 
 interface Props {
   jobId: string
@@ -78,6 +166,7 @@ function SourceCard({ job }: { job: Job }) {
 export default function JobDetail({ jobId, onBack }: Props) {
   const [job, setJob] = useState<Job | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [publishPending, setPublishPending] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -92,7 +181,28 @@ export default function JobDetail({ jobId, onBack }: Props) {
     void refresh()
   }, [refresh])
 
-  const active = job?.status === 'running' || job?.status === 'queued'
+  const handlePublish = useCallback(
+    async (clipId: string, platform: PublishPlatform) => {
+      setPublishPending(`${clipId}:${platform}`)
+      try {
+        setJob(await publishClip(jobId, clipId, platform))
+        setError(null)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Publish request failed')
+      } finally {
+        setPublishPending(null)
+      }
+    },
+    [jobId],
+  )
+
+  const anyPublishing =
+    job?.clips.some(
+      (c) =>
+        c.publish.youtube.status === 'publishing' ||
+        c.publish.instagram.status === 'publishing',
+    ) ?? false
+  const active = job?.status === 'running' || job?.status === 'queued' || anyPublishing
   useEffect(() => {
     if (!active) return
     const t = setInterval(() => void refresh(), 3000)
@@ -152,6 +262,9 @@ export default function JobDetail({ jobId, onBack }: Props) {
                   {job.status === 'running' && (
                     <>
                       Now: <span className="text-ink">{job.step_label ?? job.step ?? 'Working'}</span>
+                      {job.step_progress != null && (
+                        <span className="text-ink"> · {Math.round(job.step_progress)}%</span>
+                      )}
                       {' · '}elapsed {formatElapsed(elapsedShown)}
                     </>
                   )}
@@ -224,6 +337,11 @@ export default function JobDetail({ jobId, onBack }: Props) {
                   <a className="btn-primary mt-3 w-full" href={clipFileUrl(job.id, clip.clip_id)} download={clip.filename}>
                     Download clip
                   </a>
+                  <PublishControls
+                    clip={clip}
+                    pendingKey={publishPending}
+                    onPublish={(clipId, platform) => void handlePublish(clipId, platform)}
+                  />
                 </div>
               </article>
             ))}
