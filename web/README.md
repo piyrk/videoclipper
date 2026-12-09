@@ -59,6 +59,7 @@ default; override with `VITE_API_URL` (e.g. in `web/frontend/.env`).
 | PATCH | `/api/jobs/{id}/clips/{clip_id}/text` | Save user-edited publish text for one clip |
 | GET | `/api/jobs/{id}/clips/{clip_id}/thumbnail` | The clip's auto-generated thumbnail (JPEG), when one exists |
 | POST | `/api/jobs/{id}/clips/{clip_id}/trim` | Shift one clip's start/end — JSON `{start_delta, end_delta}` seconds — and re-render just that clip (background; poll the clip's `trim` state) |
+| POST | `/api/jobs/{id}/select` | Series 5 review mode: render the picked candidates — JSON `{candidate_ids: [...]}`. 409 unless the job is `awaiting_selection`; rendering is background, poll the job |
 | DELETE | `/api/jobs/{id}` | Delete the job record, its rendered clips and its private pipeline workspace (incl. its copy of the download). The uploaded original in `data/uploads/` is never deleted |
 | GET / POST | `/api/clients` | List / create clients (workspaces) — name, default caption template + brand colour, notes; list entries carry a `job_count` |
 | PATCH / DELETE | `/api/clients/{id}` | Edit a client / delete it — deleting never deletes work: its jobs and monitors just become unassigned |
@@ -78,8 +79,11 @@ default; override with `VITE_API_URL` (e.g. in `web/frontend/.env`).
 Job options: `num_clips` (1–25, default 7), `language` (`en` / `hi` / auto),
 `model` (whisper size, JSON jobs only for now), `caption_template`
 (`classic` / `bold` / `minimal`, default `classic`), `brand_color`
-(hex `#RRGGBB`, default the classic yellow highlight) and `use_insights`
-(Series 3 scoring bias — opt-in, default off; see below). Jobs created by
+(hex `#RRGGBB`, default the classic yellow highlight), `use_insights`
+(Series 3 scoring bias — opt-in, default off; see below), `focus`
+(`mixed` / `comedy` / `educational`, default `mixed`) and
+`selection_mode` (`review` / `auto`, default `review` — see
+[Smart scene detection](#smart-scene-detection-series-5) below). Jobs created by
 a monitor or a live session carry an `origin` object and are badged in
 the UI ("Auto · \<channel\>" / "Live · window N").
 
@@ -302,6 +306,88 @@ docker compose up --build
   GPU is optional and not wired into the compose file — it would need
   the NVIDIA Container Toolkit and a CUDA-enabled base; expect CPU
   speeds either way unless you build that variant yourself.
+
+## Smart scene detection (Series 5)
+
+The pipeline's scorer has always ranked moments by hook strength. Series 5
+adds *what kind* of moment each candidate is, and — by default — a human
+checkpoint before anything is rendered: **the human is the judge, not the
+labour.**
+
+**Review mode (default for hand-created jobs).** Two new job options drive
+it, both on the New Job form:
+
+- `focus` — `mixed` (default), `comedy` or `educational`: what kind of
+  moment to rank for.
+- `selection_mode` — `review` (default, preselected) or `auto`.
+
+In review mode the backend runs the pipeline with two extra flags:
+`--top-n` is raised to `min(max(num_clips*3, num_clips+4), 15)` so there
+are more candidates than requested, and `--stop-after-scoring` makes
+`run_pipeline.py` write the scored candidates to
+`<output-dir>/candidates.json` and exit 0 after the scoring step (the flag
+is ignored in the pipeline's two-pass mode, which has no single source
+file to render from later — such a job would simply complete end-to-end,
+and the job records `selection_mode_effective`; the web backend never
+passes `--two-pass` today). The job then sits in the new status
+`awaiting_selection` with a `candidates` list — each with its time range,
+hook title, `base_score` (the pipeline's hook score on a 0–100 scale), a
+~200-character transcript excerpt, scene `tags`, `signals` and a
+`final_score`. `POST /api/jobs/{id}/select {candidate_ids}` renders
+exactly the picked candidates, one by one, through the same single-clip
+render path as the trim editor (the job's snapshotted transcript, caption
+template and brand colour, its own workspace and render lock), builds
+thumbnails, and completes the job as a normal `done` job whose clips are
+the selected ones, in pick order. Select on a job that isn't awaiting
+selection returns 409; deleting an awaiting job works like any other
+deletion. In `auto` mode nothing changes: the pipeline runs end-to-end
+and renders the top-N, exactly as before Series 5 (monitor- and
+live-created jobs always store `selection_mode: "auto"` explicitly —
+automation never pauses, per the Series 3 design rule).
+
+**Scene tags.** After scoring, ONE batched Gemini call (the Series 2
+`llm.py` layer, extended with `tag_candidates()`) classifies every
+candidate from its transcript excerpt into `comedy` / `emotional` /
+`shocking` / `insightful` / `general`, with a 0–100 fit score and a
+≤12-word reason. In review mode this happens before the pause, so the
+tags drive the ranking below; in auto mode the finished clips are tagged
+in the background and the tags ride on the clip records. No
+`GEMINI_API_KEY` → tags stay null and the job's `ai_status` reads
+`not_configured`; any LLM failure → `ai_status: "failed"`, tags null,
+job completely unaffected.
+
+**Signals (no LLM involved).**
+
+- *Reaction spike* — the scorer also computes a fine (0.25s) loudness
+  track. A candidate is flagged when, in its last 40%, some bucket rises
+  to ≥ 1.8× the candidate's median loudness and a bucket within the
+  preceding ~1.5s dips to ≤ 0.6× the median (the pause before the
+  punchline lands). It is a loudness pattern that often coincides with
+  laughter, applause or a cheer — it is **not** laughter detection, and
+  the UI labels it "Reaction spike".
+- *Replay heat* — for YouTube jobs the pipeline is also run with
+  `--fetch-heatmap`: the download gains `--write-info-json`, and the
+  info JSON's `heatmap` array (YouTube's most-replayed data — exposed
+  only for some videos) is persisted as `heatmap.json` in the job's
+  output dir. A candidate's `replay_heat` is the max heat value
+  overlapping its range, or null when no heatmap exists.
+
+**Focus reweighting.** Candidates are ordered by `final_score` (the
+Select-top-N helper uses the same order). With `base` = the pipeline
+score × 100 and `cat` = the tag score for the candidate's category:
+
+- `mixed` → `final = base`
+- `comedy` → category is comedy: `final = 0.55·base + 0.45·cat`;
+  otherwise `final = 0.7·base + 0.3·cat·0.5`
+- `educational` → same shape with category `insightful`
+- then, in comedy/educational modes: `+6` if the reaction-spike signal
+  fired, `+8 · replay_heat` when a heat value is present (bonuses apply
+  with or without tags)
+- clamped to 0–100
+
+Reweighting applies to the review-mode candidate list. Auto mode's
+ordering is decided inside the pipeline run itself, so it is unchanged
+(auto-mode clips still receive tags afterwards, for display).
 
 ## Telegram notifications (optional)
 

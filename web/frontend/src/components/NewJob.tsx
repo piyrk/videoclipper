@@ -35,6 +35,11 @@ export default function NewJob({ onCreated }: Props) {
   const lookTouched = useRef(false)
   // Series 3 insight bias: an explicit opt-in, NEVER preselected.
   const [useInsights, setUseInsights] = useState(false)
+  // Series 5: what kind of moment to rank for, and whether the job
+  // pauses after scoring for a human pick (review, preselected) or
+  // renders the top clips end-to-end (auto).
+  const [focus, setFocus] = useState<'mixed' | 'comedy' | 'educational'>('mixed')
+  const [selectionMode, setSelectionMode] = useState<'review' | 'auto'>('review')
   const [insights, setInsights] = useState<Insights | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -69,6 +74,8 @@ export default function NewJob({ onCreated }: Props) {
         caption_template: captionTemplate,
         brand_color: brandColor || null,
         use_insights: useInsights && boostPattern !== null,
+        focus,
+        selection_mode: selectionMode,
       }
       const job =
         mode === 'youtube'
@@ -248,6 +255,47 @@ export default function NewJob({ onCreated }: Props) {
                 Highlights the energy words in every caption.
               </p>
             </div>
+          </div>
+        </div>
+
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div>
+            <label htmlFor="focus" className="mb-1.5 block font-medium">
+              Focus
+            </label>
+            <select
+              id="focus"
+              className="field"
+              value={focus}
+              onChange={(e) => setFocus(e.target.value as typeof focus)}
+            >
+              <option value="mixed">Mixed — best moments of any kind</option>
+              <option value="comedy">Comedy — rank funny moments first</option>
+              <option value="educational">Educational — rank teaching moments first</option>
+            </select>
+            <p className="mt-1.5 text-sm text-ink-muted">
+              Each candidate is scene-tagged (comedy, insightful, …) and
+              re-ranked toward the kind you pick.
+            </p>
+          </div>
+          <div>
+            <label htmlFor="selection_mode" className="mb-1.5 block font-medium">
+              Selection
+            </label>
+            <select
+              id="selection_mode"
+              className="field"
+              value={selectionMode}
+              onChange={(e) => setSelectionMode(e.target.value as typeof selectionMode)}
+            >
+              <option value="review">Review — I pick which clips get made</option>
+              <option value="auto">Auto — render the top clips directly</option>
+            </select>
+            <p className="mt-1.5 text-sm text-ink-muted">
+              {selectionMode === 'review'
+                ? 'The job pauses after scoring with extra candidates — you approve the ones worth rendering.'
+                : 'No pause: the top clips are rendered end-to-end, as before.'}
+            </p>
           </div>
         </div>
 

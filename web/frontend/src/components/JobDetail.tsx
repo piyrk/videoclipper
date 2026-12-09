@@ -1,8 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiUrl, clipFileUrl, generateText, getJob, publishClip, refreshStats, trimClip, updateClipText } from '../api'
-import type { Clip, Job, PublishPlatform } from '../api'
+import { apiUrl, clipFileUrl, generateText, getJob, publishClip, refreshStats, selectCandidates, trimClip, updateClipText } from '../api'
+import type { CandidateTags, Clip, Job, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
+
+const CATEGORY_LABELS: Record<string, string> = {
+  comedy: 'Comedy',
+  emotional: 'Emotional',
+  shocking: 'Shocking',
+  insightful: 'Insightful',
+  general: 'General',
+}
+
+/** Series 5: the scene-tag chip (category + fit score) shown on
+ * candidate cards and on finished clips. */
+function TagChip({ tags }: { tags: CandidateTags }) {
+  return (
+    <span className="rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900">
+      {CATEGORY_LABELS[tags.category] ?? tags.category} · {tags.score}
+    </span>
+  )
+}
 
 const PUBLISH_PLATFORMS: { key: PublishPlatform; label: string }[] = [
   { key: 'youtube', label: 'YouTube' },
@@ -321,6 +339,169 @@ function TrimControls({
   )
 }
 
+/** Series 5 review panel: the job paused after scoring. One card per
+ * candidate — excerpt, range, scores, scene tag, signal badges — with a
+ * checkbox. Nothing renders until "Render selected" is clicked; the
+ * human is the judge, not the labour. */
+function CandidatesPanel({
+  job,
+  busy,
+  onSelect,
+}: {
+  job: Job
+  busy: boolean
+  onSelect: (ids: string[]) => void
+}) {
+  const [picked, setPicked] = useState<Set<string>>(new Set())
+  const candidates = job.candidates
+  const wanted = job.options.num_clips
+
+  function toggle(id: string) {
+    setPicked((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  function selectTopN() {
+    // Candidates arrive sorted by final score, best first.
+    setPicked(new Set(candidates.slice(0, wanted).map((c) => c.candidate_id)))
+  }
+
+  return (
+    <div className="card mt-6 p-5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <p className="eyebrow">Pick your clips</p>
+        <p className="font-mono text-xs text-ink-muted">
+          {candidates.length} candidates · focus: {job.options.focus}
+        </p>
+      </div>
+      <p className="mt-2 text-sm text-ink-muted">
+        Scoring is done. These are the strongest moments found, ranked for
+        your focus — tick the ones worth rendering ({wanted} requested).
+        Nothing is rendered until you say so.
+      </p>
+      {job.ai_status === 'not_configured' && (
+        <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
+          <span className="font-semibold">Scene tags unavailable:</span> no
+          GEMINI_API_KEY is set on the backend, so candidates are ranked by
+          hook score and signals only.
+        </p>
+      )}
+      {job.ai_status === 'failed' && (
+        <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
+          <span className="font-semibold">Scene tagging failed:</span>{' '}
+          candidates are ranked by hook score and signals only.
+        </p>
+      )}
+      <ul className="mt-4 space-y-3">
+        {candidates.map((cand) => {
+          const checked = picked.has(cand.candidate_id)
+          return (
+            <li key={cand.candidate_id}>
+              <label
+                className={`flex cursor-pointer gap-3 rounded-lg border p-3.5 transition ${
+                  checked
+                    ? 'border-brand-700 bg-brand-50'
+                    : 'border-ink/10 bg-white hover:border-ink/25'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  className="mt-1 h-4 w-4 shrink-0 accent-brand-700"
+                  checked={checked}
+                  onChange={() => toggle(cand.candidate_id)}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-start gap-2">
+                    <span className="min-w-0 flex-1 font-medium leading-snug">
+                      {cand.hook_title}
+                    </span>
+                    <span
+                      className="rounded-full bg-brand-100 px-2.5 py-1 font-mono text-xs font-medium text-brand-800"
+                      title="Final score — the hook score re-weighted for your focus, tags and signals"
+                    >
+                      {cand.final_score.toFixed(0)}
+                    </span>
+                  </span>
+                  <span className="mt-0.5 block font-mono text-xs text-ink-muted">
+                    {cand.start.toFixed(1)}s – {cand.end.toFixed(1)}s ·{' '}
+                    {cand.duration.toFixed(0)}s · hook score{' '}
+                    {cand.base_score.toFixed(0)}
+                  </span>
+                  {cand.excerpt && (
+                    <span className="mt-1.5 line-clamp-3 block text-sm leading-snug text-ink-muted">
+                      “{cand.excerpt}”
+                    </span>
+                  )}
+                  {(cand.tags ||
+                    cand.signals.reaction ||
+                    cand.signals.replay_heat != null) && (
+                    <span className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {cand.tags && <TagChip tags={cand.tags} />}
+                      {cand.signals.reaction && (
+                        <span
+                          className="rounded-full bg-violet-100 px-2 py-0.5 font-mono text-[11px] font-medium text-violet-900"
+                          title="A loudness spike after a brief pause, late in the clip — a heuristic signal, not laughter detection"
+                        >
+                          Reaction spike
+                        </span>
+                      )}
+                      {cand.signals.replay_heat != null && (
+                        <span
+                          className="rounded-full bg-sky-100 px-2 py-0.5 font-mono text-[11px] font-medium text-sky-900"
+                          title="How strongly viewers replayed this part (YouTube most-replayed data)"
+                        >
+                          Replay heat {Math.round(cand.signals.replay_heat * 100)}%
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  {cand.tags?.reason && (
+                    <span className="mt-1 block text-xs italic text-ink-muted">
+                      {cand.tags.reason}
+                    </span>
+                  )}
+                </span>
+              </label>
+            </li>
+          )
+        })}
+      </ul>
+      <div className="sticky bottom-4 mt-4 flex flex-wrap items-center gap-2 rounded-lg border border-ink/10 bg-white/95 p-3 shadow-sm backdrop-blur">
+        <button type="button" className="btn-secondary" onClick={selectTopN}>
+          Select top {Math.min(wanted, candidates.length)}
+        </button>
+        <button
+          type="button"
+          className="btn-secondary"
+          disabled={picked.size === 0}
+          onClick={() => setPicked(new Set())}
+        >
+          Clear
+        </button>
+        <span className="flex-1" />
+        <button
+          type="button"
+          className="btn-primary"
+          disabled={picked.size === 0 || busy}
+          onClick={() =>
+            onSelect(
+              candidates
+                .filter((c) => picked.has(c.candidate_id))
+                .map((c) => c.candidate_id),
+            )
+          }
+        >
+          {busy ? 'Starting…' : `Render selected (${picked.size})`}
+        </button>
+      </div>
+    </div>
+  )
+}
+
 interface Props {
   jobId: string
   onBack: () => void
@@ -399,6 +580,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
   const [textBusy, setTextBusy] = useState(false)
   const [trimPending, setTrimPending] = useState<string | null>(null)
   const [statsBusy, setStatsBusy] = useState(false)
+  const [selectBusy, setSelectBusy] = useState(false)
 
   const refresh = useCallback(async () => {
     try {
@@ -469,6 +651,21 @@ export default function JobDetail({ jobId, onBack }: Props) {
       setStatsBusy(false)
     }
   }, [jobId])
+
+  const handleSelect = useCallback(
+    async (candidateIds: string[]) => {
+      setSelectBusy(true)
+      try {
+        setJob(await selectCandidates(jobId, candidateIds))
+        setError(null)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not start the renders')
+      } finally {
+        setSelectBusy(false)
+      }
+    },
+    [jobId],
+  )
 
   const handleTrim = useCallback(
     async (clipId: string, startDelta: number, endDelta: number) => {
@@ -607,6 +804,21 @@ export default function JobDetail({ jobId, onBack }: Props) {
             </div>
           )}
 
+          {job.selection_mode_effective === 'auto (two-pass)' && (
+            <p className="mt-4 text-sm text-ink-muted">
+              Review was requested, but this run took the two-pass path,
+              which can’t pause after scoring — it rendered automatically.
+            </p>
+          )}
+
+          {job.status === 'awaiting_selection' && (
+            <CandidatesPanel
+              job={job}
+              busy={selectBusy}
+              onSelect={(ids) => void handleSelect(ids)}
+            />
+          )}
+
           {job.status === 'done' && job.clips.length === 0 && (
             <p className="mt-4 text-ink-muted">The pipeline finished but produced no clips.</p>
           )}
@@ -731,6 +943,16 @@ export default function JobDetail({ jobId, onBack }: Props) {
                             ? 'Blurred background'
                             : 'Previously rendered'}
                       </span>
+                    </p>
+                  )}
+                  {clip.tags && (
+                    <p className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <TagChip tags={clip.tags} />
+                      {clip.tags.reason && (
+                        <span className="text-xs italic text-ink-muted">
+                          {clip.tags.reason}
+                        </span>
+                      )}
                     </p>
                   )}
                   <a className="btn-primary mt-3 w-full" href={clipFileUrl(job.id, clip.clip_id)} download={clip.filename}>

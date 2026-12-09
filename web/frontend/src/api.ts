@@ -2,7 +2,7 @@
 const API_BASE: string =
   (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000'
 
-export type JobStatus = 'queued' | 'running' | 'done' | 'failed'
+export type JobStatus = 'queued' | 'running' | 'awaiting_selection' | 'done' | 'failed'
 export type SourceType = 'youtube' | 'upload'
 
 export interface JobOptions {
@@ -14,6 +14,45 @@ export interface JobOptions {
   brand_color: string | null
   /** Series 3 insight bias — strictly opt-in, defaults off. */
   use_insights: boolean
+  /** Series 5: what kind of moment to rank for. */
+  focus: 'mixed' | 'comedy' | 'educational'
+  /** Series 5: 'review' pauses after scoring for a human pick (the
+   * default); 'auto' renders the top-N end-to-end. */
+  selection_mode: 'review' | 'auto'
+}
+
+/** Series 5: the LLM's scene classification of a candidate or clip. */
+export interface CandidateTags {
+  category: 'comedy' | 'emotional' | 'shocking' | 'insightful' | 'general'
+  /** 0-100 — how strongly it fits its category. */
+  score: number
+  reason: string
+}
+
+/** Series 5: non-LLM signals for one review candidate. */
+export interface CandidateSignals {
+  /** Reaction-spike heuristic (loudness pattern) — NOT laughter
+   * detection. Null when no audio track was available to judge. */
+  reaction: boolean | null
+  /** Max most-replayed heat (0-1) overlapping the range; null when
+   * the platform exposed no heatmap for this video. */
+  replay_heat: number | null
+}
+
+/** Series 5: one scored candidate of a job paused in review mode. */
+export interface Candidate {
+  candidate_id: string
+  start: number
+  end: number
+  duration: number
+  hook_title: string
+  /** Pipeline hook score, 0-100 scale. */
+  base_score: number
+  excerpt: string
+  tags: CandidateTags | null
+  signals: CandidateSignals
+  /** Focus-reweighted score — drives the candidate ordering. */
+  final_score: number
 }
 
 /** Where a job came from (Series 3): null for hand-created jobs. */
@@ -94,6 +133,8 @@ export interface Clip {
   trim: TrimState
   /** YouTube stats once published + refreshed (Series 3), else null. */
   stats: ClipStats | null
+  /** Series 5: scene tags of this clip's source candidate, else null. */
+  tags: CandidateTags | null
 }
 
 export interface Job {
@@ -125,6 +166,14 @@ export interface Job {
   /** Series 4: the client (workspace) this job belongs to, if any. */
   client_id: string | null
   client_name: string | null
+  /** Series 5: review candidates while awaiting_selection, else empty. */
+  candidates: Candidate[]
+  /** Series 5: scene-tagging outcome —
+   * generating | ready | not_configured | failed, or null. */
+  ai_status: string | null
+  /** Series 5: the selection mode that actually ran ('review' | 'auto'
+   * | 'auto (two-pass)'), or null for pre-Series-5 records. */
+  selection_mode_effective: string | null
 }
 
 /** Client-side twin of the backend parser — used only for the live
@@ -202,6 +251,8 @@ export function createUploadJob(
     brand_color?: string | null
     use_insights?: boolean
     client_id?: string | null
+    focus?: string
+    selection_mode?: string
   },
 ): Promise<Job> {
   const form = new FormData()
@@ -212,7 +263,20 @@ export function createUploadJob(
   if (options.brand_color) form.append('brand_color', options.brand_color)
   if (options.use_insights) form.append('use_insights', 'true')
   if (options.client_id) form.append('client_id', options.client_id)
+  if (options.focus) form.append('focus', options.focus)
+  if (options.selection_mode) form.append('selection_mode', options.selection_mode)
   return request<Job>('/api/jobs', { method: 'POST', body: form })
+}
+
+/** Series 5 review mode: render the candidates the user picked.
+ * Rendering runs in the background — poll getJob(); the job completes
+ * as a normal done job whose clips are the selected ones. */
+export function selectCandidates(jobId: string, candidateIds: string[]): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/select`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ candidate_ids: candidateIds }),
+  })
 }
 
 export async function deleteJob(id: string): Promise<void> {

@@ -10,8 +10,14 @@ Pack B changes:
 - Optional audio-energy scoring: pass --video and a per-second loudness track
   (PyAV) joins the composite score. Without it, scoring is text-only and the
   remaining weights are renormalised — behaviour otherwise unchanged.
+
+Series 5 adds a fine (0.25s) loudness track alongside the per-second one,
+used only for the reaction-spike heuristic (`detect_reaction`): a sharp
+loudness rise in a candidate's last 40%, preceded by a brief quiet dip,
+is flagged on the clip as "reaction". It is a heuristic signal for the
+review UI — not a laughter detector — and never changes any score here.
 """
-import argparse, json, math, re
+import argparse, json, math, re, statistics
 from pathlib import Path
 
 # Viral trigger words (English + Hindi/Hinglish)
@@ -95,14 +101,16 @@ def _is_sentence_end(words: list, k: int) -> bool:
     return True
 
 
-def compute_energy_track(video_path, sample_rate: int = 8000):
-    """Per-second loudness track for a media file, via PyAV.
+def _compute_energy_track(video_path, sample_rate: int = 8000,
+                          bucket_seconds: float = 1.0):
+    """Loudness track for a media file, via PyAV, in `bucket_seconds` buckets.
 
     Decodes the audio stream, downmixes to mono at `sample_rate`, computes
-    RMS per second and normalises so the loudest second is 1.0.
-    Returns a list of floats (index = second), or None if PyAV/numpy are
+    RMS per bucket and normalises so the loudest bucket is 1.0.
+    Returns a list of floats (index = bucket), or None if PyAV/numpy are
     unavailable or the file has no readable audio — callers then score
-    text-only, exactly as before.
+    text-only, exactly as before. With bucket_seconds=1.0 the arithmetic
+    is operation-for-operation the original per-second track.
     """
     try:
         import av
@@ -110,6 +118,7 @@ def compute_energy_track(video_path, sample_rate: int = 8000):
     except Exception:
         return None
 
+    bucket_samples = max(1, int(round(sample_rate * bucket_seconds)))
     try:
         container = av.open(str(video_path))
         if not container.streams.audio:
@@ -118,17 +127,17 @@ def compute_energy_track(video_path, sample_rate: int = 8000):
         stream = container.streams.audio[0]
         resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
 
-        buckets = {}  # second -> [sum_of_squares, sample_count]
+        buckets = {}  # bucket -> [sum_of_squares, sample_count]
         pos = 0       # samples consumed so far
 
         def feed(samples):
             nonlocal pos
             idx, n = 0, len(samples)
             while idx < n:
-                sec = (pos + idx) // sample_rate
-                take = min(n - idx, sample_rate - ((pos + idx) % sample_rate))
+                bkt = (pos + idx) // bucket_samples
+                take = min(n - idx, bucket_samples - ((pos + idx) % bucket_samples))
                 seg = samples[idx:idx + take]
-                entry = buckets.setdefault(sec, [0.0, 0])
+                entry = buckets.setdefault(bkt, [0.0, 0])
                 entry[0] += float(np.dot(seg, seg))
                 entry[1] += take
                 idx += take
@@ -149,15 +158,64 @@ def compute_energy_track(video_path, sample_rate: int = 8000):
         if not buckets:
             return None
         track = [0.0] * (max(buckets) + 1)
-        for sec, (sum_sq, count) in buckets.items():
+        for bkt, (sum_sq, count) in buckets.items():
             if count:
-                track[sec] = math.sqrt(sum_sq / count)
+                track[bkt] = math.sqrt(sum_sq / count)
         peak = max(track)
         if peak <= 0:
             return [0.0] * len(track)
         return [round(v / peak, 4) for v in track]
     except Exception:
         return None
+
+
+def compute_energy_track(video_path, sample_rate: int = 8000):
+    """Per-second loudness track (index = second). See _compute_energy_track."""
+    return _compute_energy_track(video_path, sample_rate, bucket_seconds=1.0)
+
+
+def compute_energy_track_fine(video_path, sample_rate: int = 8000):
+    """Fine loudness track at 0.25s buckets (index = quarter-second).
+    Series 5: feeds the reaction-spike heuristic only."""
+    return _compute_energy_track(video_path, sample_rate, bucket_seconds=0.25)
+
+
+# ── Series 5: reaction-spike heuristic ──────────────────────────────────────
+# A "reaction spike" is a loudness pattern, nothing more: inside the
+# candidate, some bucket in the last 40% rises to >= 1.8x the candidate's
+# median loudness, and within the ~1.5s (6 buckets) before that rise there
+# is a dip to <= 0.6x the median (the pause before the punchline lands).
+# It correlates with laughter/applause/cheering often enough to be a
+# useful review signal, but it is NOT laughter detection — a door slam
+# after a quiet moment trips it too. The UI labels it "Reaction spike".
+REACTION_RISE_RATIO = 1.8
+REACTION_DIP_RATIO = 0.6
+REACTION_DIP_LOOKBACK_BUCKETS = 6   # 6 x 0.25s = 1.5s
+REACTION_TAIL_FRACTION = 0.6        # spike must start in the last 40%
+
+
+def detect_reaction(fine: list, start_t: float, end_t: float,
+                    bucket_seconds: float = 0.25) -> bool:
+    """True when the fine loudness track shows a dip-then-spike pattern in
+    the candidate range [start_t, end_t). Conservative by construction:
+    too-short ranges and silent/flat ranges return False."""
+    if not fine:
+        return False
+    s = max(0, int(start_t / bucket_seconds))
+    e = min(len(fine), int(math.ceil(end_t / bucket_seconds)))
+    window = fine[s:e]
+    if len(window) < 8:  # need at least ~2s of signal to judge a pattern
+        return False
+    median = statistics.median(window)
+    if median <= 0:
+        return False
+    tail_start = int(len(window) * REACTION_TAIL_FRACTION)
+    for k in range(tail_start, len(window)):
+        if window[k] >= REACTION_RISE_RATIO * median:
+            lo = max(0, k - REACTION_DIP_LOOKBACK_BUCKETS)
+            if any(v <= REACTION_DIP_RATIO * median for v in window[lo:k]):
+                return True
+    return False
 
 
 def _window_audio_score(energy: list, start_t: float, end_t: float) -> float:
@@ -311,7 +369,7 @@ def _snap_edges(words: list, start_i: int, end_i: int,
 
 def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
                     top_n: int = 7, energy: list = None,
-                    insight_boost: str = None) -> list:
+                    insight_boost: str = None, energy_fine: list = None) -> list:
     words = transcript["words"]
     if not words:
         return []
@@ -397,6 +455,13 @@ def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
         for c in selected:
             apply_insight_boost(c, insight_boost)
 
+    # Series 5: reaction-spike flag, computed on the FINAL (snapped)
+    # ranges. Only when a fine track was supplied — the key is absent
+    # otherwise, so pre-Series-5 output is unchanged.
+    if energy_fine is not None:
+        for c in selected:
+            c["reaction"] = detect_reaction(energy_fine, c["start"], c["end"])
+
     # Clean up internal fields
     for c in selected:
         c.pop("word_start_idx", None)
@@ -425,15 +490,19 @@ if __name__ == "__main__":
         transcript = json.load(f)
 
     energy = None
+    energy_fine = None
     if args.video:
         energy = compute_energy_track(args.video)
         if energy is None:
             print(f"[Score][WARN] No audio-energy track from {args.video} — scoring text-only")
         else:
             print(f"[Score] Audio-energy track ready: {len(energy)}s from {args.video}")
+            # Series 5: the fine track only feeds the reaction heuristic.
+            energy_fine = compute_energy_track_fine(args.video)
 
     clips = find_best_clips(transcript, args.min_duration, args.max_duration, args.top_n,
-                            energy=energy, insight_boost=args.insight_boost)
+                            energy=energy, insight_boost=args.insight_boost,
+                            energy_fine=energy_fine)
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as f:

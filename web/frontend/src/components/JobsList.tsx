@@ -16,6 +16,7 @@ export function ClientBadge({ job }: { job: Job }) {
 const STATUS_STYLES: Record<JobStatus, string> = {
   queued: 'bg-amber-100 text-amber-900',
   running: 'bg-sky-100 text-sky-900',
+  awaiting_selection: 'bg-violet-100 text-violet-900',
   done: 'bg-brand-100 text-brand-800',
   failed: 'bg-red-100 text-red-900',
 }
@@ -28,7 +29,7 @@ export function StatusBadge({ status, step }: { status: JobStatus; step?: string
       {status === 'running' && (
         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" aria-hidden />
       )}
-      {status}
+      {status === 'awaiting_selection' ? 'awaiting selection' : status}
       {status === 'running' && step ? ` · ${step}` : ''}
     </span>
   )

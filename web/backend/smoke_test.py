@@ -981,4 +981,347 @@ assert client.get("/api/jobs").status_code == 200
 assert client.get("/api/auth/me").json()["auth_required"] is False
 print("SERIES 4 CHECKS PASSED")
 
+# ── Series 5: smart scene detection (review flow + tags + signals) ──────
+import sys as _sys
+from pathlib import Path
+
+# A) Pure functions: focus reweighting arithmetic, candidate counts,
+# heatmap overlap, the reaction heuristic, the tag parser.
+_fs = backend._final_score
+assert _fs("mixed", 80, {"category": "comedy", "score": 90},
+           {"reaction": True, "replay_heat": 0.5}) == 80.0  # mixed = base
+assert _fs("comedy", 80, {"category": "comedy", "score": 90},
+           {"reaction": True, "replay_heat": 0.5}) == 94.5  # 84.5 + 6 + 4
+assert _fs("comedy", 80, {"category": "emotional", "score": 60}, {}) == 65.0
+assert _fs("educational", 80, {"category": "insightful", "score": 90}, {}) == 84.5
+assert _fs("educational", 80, {"category": "comedy", "score": 60}, {}) == 65.0
+assert _fs("comedy", 80, None, {"reaction": True, "replay_heat": None}) == 86.0
+assert _fs("comedy", 100, {"category": "comedy", "score": 100},
+           {"reaction": True, "replay_heat": 1.0}) == 100.0  # clamped
+assert backend._candidate_count(1) == 5
+assert backend._candidate_count(3) == 9
+assert backend._candidate_count(7) == 15
+assert backend._candidate_count(25) == 15
+_hm = [{"start_time": 0, "end_time": 10, "value": 0.4},
+       {"start_time": 10, "end_time": 20, "value": 0.9}]
+assert backend._heatmap_replay(_hm, 5, 12) == 0.9
+assert backend._heatmap_replay(_hm, 20, 30) is None
+assert backend._heatmap_replay(None, 0, 10) is None
+print("S5 reweight arithmetic OK (mixed/comedy/educational, bonuses, clamp)")
+
+_sys.path.insert(0, str(backend.REPO_ROOT / "pipeline"))
+import score_clips as _scorer
+
+_fine = [0.2] * 40
+_fine[30] = 0.05
+_fine[33] = 0.9
+assert _scorer.detect_reaction(_fine, 0.0, 10.0) is True   # dip -> spike, late
+assert _scorer.detect_reaction([0.2] * 40, 0.0, 10.0) is False  # flat
+_fine2 = [0.2] * 40
+_fine2[33] = 0.9
+assert _scorer.detect_reaction(_fine2, 0.0, 10.0) is False  # spike, no dip
+assert _scorer.detect_reaction([0.0] * 40, 0.0, 10.0) is False  # silent
+_words5 = [{"word": f"w{i}", "start": round(i * 0.45, 2),
+            "end": round(i * 0.45 + 0.4, 2)} for i in range(240)]
+_clips5 = _scorer.find_best_clips({"words": _words5}, top_n=3,
+                                  energy_fine=[0.2] * 432)
+assert _clips5 and all(c.get("reaction") is False for c in _clips5)
+_clips5b = _scorer.find_best_clips({"words": _words5}, top_n=3)
+assert all("reaction" not in c for c in _clips5b)  # absent without a track
+print("S5 reaction heuristic OK (dip+spike pattern only, key absent otherwise)")
+
+_tags = llm._parse_candidate_tags(
+    '[{"id": "1", "category": "Comedy", "score": 140, "reason": "x"},'
+    ' {"id": "2", "category": "weird", "score": -5, "reason": "y"},'
+    ' {"id": "9", "category": "comedy", "score": 1, "reason": "z"}]',
+    {"1", "2", "3"})
+assert _tags["1"] == {"category": "comedy", "score": 100, "reason": "x"}
+assert _tags["2"] == {"category": "general", "score": 0, "reason": "y"}
+assert "9" not in _tags and "3" not in _tags
+os.environ.pop("GEMINI_API_KEY", None)
+try:
+    llm.tag_candidates([{"id": "1", "hook": "h", "excerpt": "e"}])
+    raise AssertionError("tag_candidates without a key must raise")
+except llm.NotConfiguredError:
+    pass
+print("S5 tag parser OK (defensive parse, no-key raises NotConfiguredError)")
+
+# B) The REAL pipeline honours --stop-after-scoring: with a cached
+# transcript it scores, writes candidates.json and exits 0 — no render.
+_ws5 = Path(tempfile.mkdtemp(prefix="s5_real_pipeline_"))
+_shutil.copytree(backend.REPO_ROOT / "pipeline", _ws5 / "pipeline",
+                 ignore=_shutil.ignore_patterns("__pycache__"))
+(_ws5 / "temp_work").mkdir(parents=True)
+_src5 = _ws5 / "realstop.mp4"
+_sp.run([_ffmpeg, "-y", "-f", "lavfi",
+         "-i", "color=c=teal:size=320x240:duration=3:rate=10",
+         "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+         "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+         str(_src5)], check=True, capture_output=True)
+_words5b = []
+for _i in range(300):
+    _w = f"word{_i}" + ("." if _i % 15 == 14 else "")
+    _words5b.append({"word": _w, "start": round(_i * 0.45, 2),
+                     "end": round(_i * 0.45 + 0.4, 2)})
+(_ws5 / "temp_work" / "realstop_transcript.json").write_text(
+    _json.dumps({"language": "en", "duration": 135.0, "words": _words5b}),
+    encoding="utf-8")
+_out5 = _ws5 / "out"
+_proc5 = _sp.run(
+    [_sys.executable, str(_ws5 / "pipeline" / "run_pipeline.py"),
+     "--file", str(_src5), "--output-dir", str(_out5),
+     "--top-n", "5", "--stop-after-scoring", "--fetch-heatmap"],
+    cwd=str(_ws5), capture_output=True, text=True, timeout=300)
+print("real pipeline --stop-after-scoring rc ->", _proc5.returncode)
+assert _proc5.returncode == 0, _proc5.stdout[-2000:] + _proc5.stderr[-1000:]
+_cands5 = _json.loads((_out5 / "candidates.json").read_text(encoding="utf-8"))
+assert len(_cands5) >= 1 and all(
+    "start" in c and "end" in c and "score" in c for c in _cands5)
+assert not (_out5 / "render_summary.json").exists()
+assert not list(_out5.glob("*_clip*.mp4"))
+_state5 = _json.loads((_ws5 / "pipeline_state.json").read_text(encoding="utf-8"))
+assert "awaiting selection" in _state5["step_name"], _state5
+print(f"real pipeline stop OK ({len(_cands5)} candidates, no render, "
+      "state says awaiting selection)")
+_shutil.rmtree(_ws5, ignore_errors=True)
+
+# C) Review flow end-to-end with a Series 5 fake pipeline. The fake
+# writes a REAL source video + transcript + scored clips, a heatmap.json
+# (as --fetch-heatmap would), and — when --stop-after-scoring is passed —
+# candidates.json instead of rendering. Selection renders then run the
+# REAL render_clips.py, like the Series 2 trim checks.
+_FAKE5 = '''
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+out_dir = Path(args[args.index("--output-dir") + 1])
+out_dir.mkdir(parents=True, exist_ok=True)
+job_id = out_dir.name
+workdir = Path(os.environ["CLIPPER_JOB_WORKDIR"])
+state_file = Path(os.environ["CLIPPER_STATE_FILE"])
+temp = workdir / "temp_work"
+temp.mkdir(parents=True, exist_ok=True)
+stem = "s5fake" + job_id
+(out_dir / "fake_argv.json").write_text(json.dumps(args), encoding="utf-8")
+
+src = temp / (stem + ".mp4")
+if not src.exists():
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi",
+         "-i", "color=c=teal:size=360x640:duration=12:rate=10",
+         "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+         "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)],
+        check=True, capture_output=True)
+vocab = ["the", "secret", "hook", "nobody", "expected", "why", "did",
+         "this", "happen", "five", "things", "missed"]
+words = [{"word": w, "start": float(i), "end": i + 0.9}
+         for i, w in enumerate(vocab)]
+(temp / (stem + "_transcript.json")).write_text(json.dumps(
+    {"language": "en", "duration": 12.0, "words": words}), encoding="utf-8")
+scored = [
+    {"start": 0.5, "end": 4.5, "duration": 4.0, "score": 0.5,
+     "hook_text": "the secret hook nobody expected"},
+    {"start": 4.5, "end": 8.5, "duration": 4.0, "score": 0.7,
+     "hook_text": "why did this happen?", "reaction": True},
+    {"start": 8.5, "end": 11.5, "duration": 3.0, "score": 0.6,
+     "hook_text": "5 things you missed today"},
+]
+(temp / (stem + "_clips.json")).write_text(json.dumps(scored),
+                                           encoding="utf-8")
+(out_dir / "heatmap.json").write_text(json.dumps([
+    {"start_time": 0, "end_time": 6, "value": 0.3},
+    {"start_time": 6, "end_time": 12, "value": 0.85}]), encoding="utf-8")
+state = {"status": "running", "current_step": 3,
+         "step_name": "Scoring clip candidates",
+         "video_id": stem, "video_title": "S5 Fake " + job_id,
+         "clips": scored}
+if "--stop-after-scoring" in args:
+    state["step_name"] = "Scoring complete \\u2014 awaiting selection"
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    (out_dir / "candidates.json").write_text(json.dumps(scored),
+                                             encoding="utf-8")
+    sys.exit(0)
+clip_name = stem + "_clip01_score70.mp4"
+shutil.copyfile(src, out_dir / clip_name)
+(out_dir / "render_summary.json").write_text(json.dumps({"clips": [
+    {"clip_idx": 1, "filename": clip_name, "score": 0.7,
+     "duration": 4.0, "size_mb": 0.1, "tracking_mode": "Fake"}]}),
+    encoding="utf-8")
+state.update(status="complete", current_step=5, step_name="Complete")
+state_file.write_text(json.dumps(state), encoding="utf-8")
+'''
+_fake5_dir = tempfile.mkdtemp(prefix="fake5_pipeline_")
+_fake5_path = os.path.join(_fake5_dir, "fake5_pipeline.py")
+with open(_fake5_path, "w", encoding="utf-8") as _fh:
+    _fh.write(_FAKE5)
+
+
+def _wait_status(job_id, targets, timeout=120):
+    deadline = time.time() + timeout
+    job = {}
+    while time.time() < deadline:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in targets:
+            return job
+        time.sleep(0.3)
+    raise AssertionError(f"job {job_id} stuck at {job.get('status')}")
+
+
+def _post_s5_job(options):
+    r = client.post("/api/jobs", json={
+        "source_type": "youtube",
+        "url": "https://www.youtube.com/watch?v=FAKE5000000",
+        "options": options})
+    assert r.status_code == 202, r.text
+    return r.json()["id"]
+
+
+_s5_jobs: list = []
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = _fake5_path
+os.environ.pop("GEMINI_API_KEY", None)
+try:
+    # Review mode, no Gemini key: candidates pause the job; ranking is
+    # base + signal bonuses (comedy focus): cand2 70+6+8*0.85 = 82.8,
+    # cand3 60+8*0.85 = 66.8, cand1 50+8*0.3 = 52.4.
+    _j1 = _post_s5_job({"num_clips": 1, "selection_mode": "review",
+                        "focus": "comedy"})
+    _s5_jobs.append(_j1)
+    _job = _wait_status(_j1, ("awaiting_selection", "failed"))
+    print("S5 review job ->", _job["status"], "| ai_status:", _job["ai_status"])
+    assert _job["status"] == "awaiting_selection", _job
+    assert _job["selection_mode_effective"] == "review"
+    assert _job["ai_status"] == "not_configured"
+    _cands = _job["candidates"]
+    assert len(_cands) == 3, _cands
+    assert [c["candidate_id"] for c in _cands] == ["2", "3", "1"], _cands
+    _by_id = {c["candidate_id"]: c for c in _cands}
+    assert _by_id["2"]["final_score"] == 82.8, _by_id["2"]
+    assert _by_id["3"]["final_score"] == 66.8, _by_id["3"]
+    assert _by_id["1"]["final_score"] == 52.4, _by_id["1"]
+    assert _by_id["2"]["signals"]["reaction"] is True
+    assert _by_id["1"]["signals"]["reaction"] is None
+    assert _by_id["2"]["signals"]["replay_heat"] == 0.85
+    assert _by_id["1"]["base_score"] == 50.0
+    assert _by_id["1"]["tags"] is None
+    assert "secret" in _by_id["1"]["excerpt"]
+    _argv = _json.loads((backend.OUTPUTS_DIR / _j1 / "fake_argv.json")
+                        .read_text(encoding="utf-8"))
+    assert "--stop-after-scoring" in _argv and "--fetch-heatmap" in _argv
+    assert _argv[_argv.index("--top-n") + 1] == "5"  # candidate_count(1)
+    print("review pause OK (3 candidates, reweighted order 2>3>1, "
+          "signals + heat plumbed, no-key ai_status)")
+
+    # Unknown candidate -> 422; the job stays awaiting.
+    r = client.post(f"/api/jobs/{_j1}/select",
+                    json={"candidate_ids": ["99"]})
+    assert r.status_code == 422, r.status_code
+    # Select candidate 2 -> real single-clip renders -> done with 1 clip.
+    r = client.post(f"/api/jobs/{_j1}/select",
+                    json={"candidate_ids": ["2"]})
+    print("POST select ->", r.status_code)
+    assert r.status_code == 202, r.text
+    _job = _wait_status(_j1, ("done", "failed"), timeout=180)
+    print("after select ->", _job["status"], "| clips:", len(_job["clips"]))
+    assert _job["status"] == "done", _job.get("error")
+    assert len(_job["clips"]) == 1
+    _clip = _job["clips"][0]
+    assert _clip["start"] == 4.5 and _clip["end"] == 8.5
+    assert _clip["title"] == "why did this happen?"
+    assert _clip["tags"] is None
+    assert _clip["thumbnail_url"]  # thumbnails built for selected clips
+    r = client.get(f"/api/jobs/{_j1}/clips/{_clip['clip_id']}/file")
+    assert r.status_code == 200 and len(r.content) > 1000
+    print("selection render OK (picked candidate rendered, job done)")
+    # Select again on a finished job -> 409.
+    r = client.post(f"/api/jobs/{_j1}/select",
+                    json={"candidate_ids": ["1"]})
+    assert r.status_code == 409, r.status_code
+    print("select-after-done OK (409)")
+
+    # An awaiting job deletes like any other job.
+    _j2 = _post_s5_job({"num_clips": 1, "selection_mode": "review"})
+    _job = _wait_status(_j2, ("awaiting_selection", "failed"))
+    assert _job["status"] == "awaiting_selection"
+    assert client.delete(f"/api/jobs/{_j2}").status_code == 204
+    assert client.get(f"/api/jobs/{_j2}").status_code == 404
+    print("awaiting-job delete OK (204, record + workspace gone)")
+
+    # Stubbed Gemini tagging: tags land on candidates, the comedy
+    # formula re-ranks (cand1: 0.55*50 + 0.45*100 + 8*0.3 = 74.9), and
+    # the picked clip carries its tags into the done job.
+    _tag_payload = [
+        {"id": "1", "category": "comedy", "score": 100,
+         "reason": "pure punchline energy throughout"},
+        {"id": "2", "category": "comedy", "score": 40,
+         "reason": "mildly amusing question hook"},
+        {"id": "3", "category": "insightful", "score": 80,
+         "reason": "useful list of missed details"},
+    ]
+    _tag_body = {"candidates": [{"content": {"parts": [
+        {"text": _json.dumps(_tag_payload)}]}}]}
+
+    class _FakeResp5:
+        def read(self):
+            return _json.dumps(_tag_body).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    _orig_urlopen5 = _urlreq.urlopen
+    _urlreq.urlopen = lambda req, timeout=None: _FakeResp5()
+    os.environ["GEMINI_API_KEY"] = "smoke-test-key"
+    try:
+        _j3 = _post_s5_job({"num_clips": 1, "selection_mode": "review",
+                            "focus": "comedy"})
+        _s5_jobs.append(_j3)
+        _job = _wait_status(_j3, ("awaiting_selection", "failed"))
+        assert _job["status"] == "awaiting_selection", _job
+        assert _job["ai_status"] == "ready", _job["ai_status"]
+        _by_id = {c["candidate_id"]: c for c in _job["candidates"]}
+        assert _by_id["1"]["tags"]["category"] == "comedy"
+        assert _by_id["1"]["tags"]["score"] == 100
+        assert _by_id["1"]["final_score"] == 74.9, _by_id["1"]
+        assert _by_id["2"]["final_score"] == 69.3, _by_id["2"]
+        assert _job["candidates"][0]["candidate_id"] == "1"  # re-ranked
+        print("stubbed tagging OK (tags on candidates, comedy re-rank, "
+              "ai_status ready)")
+        r = client.post(f"/api/jobs/{_j3}/select",
+                        json={"candidate_ids": ["1"]})
+        assert r.status_code == 202
+        _job = _wait_status(_j3, ("done", "failed"), timeout=180)
+        assert _job["status"] == "done", _job.get("error")
+        assert _job["clips"][0]["tags"]["category"] == "comedy"
+        print("tag carry-through OK (selected clip keeps its scene tag)")
+    finally:
+        _urlreq.urlopen = _orig_urlopen5
+        os.environ.pop("GEMINI_API_KEY", None)
+
+    # Auto mode with the same fake: no split flag, end-to-end done,
+    # background tagging reports not_configured without a key.
+    _j4 = _post_s5_job({"num_clips": 1, "selection_mode": "auto"})
+    _s5_jobs.append(_j4)
+    _job = _wait_status(_j4, ("done", "failed"))
+    assert _job["status"] == "done", _job
+    assert _job["selection_mode_effective"] == "auto"
+    _argv = _json.loads((backend.OUTPUTS_DIR / _j4 / "fake_argv.json")
+                        .read_text(encoding="utf-8"))
+    assert "--stop-after-scoring" not in _argv
+    _deadline = time.time() + 30
+    while (time.time() < _deadline
+           and _job["ai_status"] in (None, "generating")):
+        time.sleep(0.3)
+        _job = client.get(f"/api/jobs/{_j4}").json()
+    assert _job["ai_status"] == "not_configured", _job["ai_status"]
+    assert _job["clips"][0]["tags"] is None
+    print("auto mode OK (no split, done end-to-end, clip tagging state set)")
+finally:
+    os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
+    for _jid in _s5_jobs:
+        client.delete(f"/api/jobs/{_jid}")
+print("SERIES 5 CHECKS PASSED")
+
 print("SMOKE TEST PASSED")

@@ -9,11 +9,11 @@ dependencies. Configuration is entirely by environment:
                        "not configured" instead of failing
     CLIPPER_LLM_MODEL  optional model id (default "gemini-2.0-flash")
 
-The public surface is deliberately tiny — configured() and
-generate_clip_text() — so a second provider can slot in behind the same
-two functions later. Every failure is raised as LLMError (or the
-NotConfiguredError subclass); callers convert it into a stored per-clip
-state, never a crashed request.
+The public surface is deliberately tiny — configured(),
+generate_clip_text() and (Series 5) tag_candidates() — so a second
+provider can slot in behind the same functions later. Every failure is
+raised as LLMError (or the NotConfiguredError subclass); callers convert
+it into a stored per-clip state, never a crashed request.
 """
 from __future__ import annotations
 
@@ -157,3 +157,88 @@ def generate_clip_text(hook_title: str, transcript_excerpt: str,
         .replace("__EXCERPT__", (transcript_excerpt or hook_title or "")[:2000])
     )
     return _parse_clip_text(_post_generate_content(prompt))
+
+
+# ── Series 5: scene tagging (one batched call for all candidates) ──────────
+
+TAG_CATEGORIES = ("comedy", "emotional", "shocking", "insightful", "general")
+
+_TAG_PROMPT_TEMPLATE = """You classify short video clip candidates cut from one longer video, so the best moments of each kind can be ranked and picked.
+
+Source video: __SOURCE__
+
+Candidates (id, opening words, then what is said):
+__ITEMS__
+
+For EVERY candidate, judge what kind of moment it mostly is and how strongly it fits that kind.
+Reply with ONLY a JSON array — no markdown fences, no commentary — one object per candidate, each with exactly these keys:
+- "id": the candidate id, copied exactly
+- "category": one of "comedy", "emotional", "shocking", "insightful", "general" — "comedy" for jokes/punchlines/funny moments, "insightful" for teaching or a genuinely useful idea, "emotional" for heartfelt or moving moments, "shocking" for surprising reveals, "general" when none fits strongly
+- "score": integer 0-100 — how strongly this candidate fits its chosen category (100 = a textbook example)
+- "reason": at most 12 words, plain language, why
+"""
+
+
+def _parse_candidate_tags(raw: str, wanted_ids: set) -> dict:
+    """Parse the tagging answer into {id: {category, score, reason}}.
+
+    Defensive like _parse_clip_text: unknown categories collapse to
+    "general", scores clamp to 0-100, unknown ids are dropped. Raises
+    LLMError only when the answer is not a JSON array at all."""
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise LLMError(f"Model did not return valid JSON: {exc}") from exc
+    if not isinstance(data, list):
+        raise LLMError("Tagging response was not a JSON array")
+    tags: dict = {}
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id"))
+        if cid not in wanted_ids or cid in tags:
+            continue
+        category = str(entry.get("category") or "general").strip().lower()
+        if category not in TAG_CATEGORIES:
+            category = "general"
+        try:
+            score = int(round(float(entry.get("score"))))
+        except (TypeError, ValueError):
+            score = 0
+        reason_words = str(entry.get("reason") or "").split()
+        tags[cid] = {
+            "category": category,
+            "score": max(0, min(100, score)),
+            "reason": " ".join(reason_words[:12]),
+        }
+    return tags
+
+
+def tag_candidates(items: list, source_title: str = "") -> dict:
+    """Classify clip candidates in ONE batched call.
+
+    `items` is [{id, hook, excerpt}]. Returns {id: {category, score,
+    reason}} — a candidate the model skipped is simply absent from the
+    result (callers treat absent as untagged). Raises NotConfiguredError
+    when no key is set and LLMError on any other failure.
+    """
+    if not configured():
+        raise NotConfiguredError(NOT_CONFIGURED_HINT)
+    if not items:
+        return {}
+    lines = []
+    for it in items:
+        lines.append(
+            f"[{it['id']}] Hook: {(it.get('hook') or '')[:120]}\n"
+            f"Said: {(it.get('excerpt') or '')[:600]}"
+        )
+    prompt = (
+        _TAG_PROMPT_TEMPLATE
+        .replace("__SOURCE__", (source_title or "untitled video")[:200])
+        .replace("__ITEMS__", "\n\n".join(lines))
+    )
+    raw = _post_generate_content(prompt)
+    return _parse_candidate_tags(raw, {str(it["id"]) for it in items})

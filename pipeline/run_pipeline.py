@@ -82,8 +82,15 @@ def fetch_video_id(url: str) -> str:
     return result.stdout.strip().splitlines()[-1] if result.stdout.strip() else "video"
 
 
-def download_video(url: str, temp_dir: Path, video_id: str = None) -> Path | None:
-    """Download YouTube video via yt-dlp. Returns path to downloaded file."""
+def download_video(url: str, temp_dir: Path, video_id: str = None,
+                   write_info: bool = False) -> Path | None:
+    """Download YouTube video via yt-dlp. Returns path to downloaded file.
+
+    Series 5: write_info=True adds --write-info-json so the info JSON
+    (which carries YouTube's most-replayed `heatmap` when the platform
+    exposes it) lands beside the download for fetch_heatmap(). Default
+    off — plain CLI downloads are unchanged.
+    """
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     extra_args = yt_dlp_extra_args()
@@ -102,6 +109,7 @@ def download_video(url: str, temp_dir: Path, video_id: str = None) -> Path | Non
         "--merge-output-format", "mp4",
         "--no-playlist",
         "--progress",
+        *(["--write-info-json"] if write_info else []),
         "-o", out_template,
         url,
     ]
@@ -118,6 +126,51 @@ def download_video(url: str, temp_dir: Path, video_id: str = None) -> Path | Non
     # Fallback: any new MP4
     all_mp4 = sorted(temp_dir.glob("*.mp4"), key=lambda f: f.stat().st_mtime, reverse=True)
     return all_mp4[0] if all_mp4 else None
+
+
+def fetch_heatmap(url: str, video_id: str, temp_dir: Path):
+    """Series 5: YouTube's most-replayed heatmap for a video, or None.
+
+    The heatmap is a list of {"start_time", "end_time", "value"} segments
+    that yt-dlp includes in the info JSON for SOME videos (the platform
+    only exposes it when a video has enough replay data). Reads the
+    {video_id}.info.json a --write-info-json download left behind; when
+    there is none (cached download, two-pass audio ingest), falls back to
+    one metadata-only `yt-dlp --dump-single-json` call. Any failure or a
+    missing/empty heatmap returns None — the signal is simply absent.
+    """
+    info = None
+    info_path = temp_dir / f"{video_id}.info.json"
+    if info_path.exists():
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+        except Exception:
+            info = None
+    if info is None:
+        try:
+            result = subprocess.run(
+                ["yt-dlp", *yt_dlp_extra_args(), "--dump-single-json",
+                 "--no-download", url],
+                capture_output=True, text=True, timeout=120,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                info = json.loads(result.stdout)
+        except Exception:
+            info = None
+    heatmap = (info or {}).get("heatmap") or None
+    if not heatmap:
+        return None
+    cleaned = []
+    for seg in heatmap:
+        try:
+            cleaned.append({
+                "start_time": float(seg["start_time"]),
+                "end_time": float(seg["end_time"]),
+                "value": float(seg["value"]),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return cleaned or None
 
 
 def download_audio(url: str, temp_dir: Path, video_id: str) -> Path | None:
@@ -423,6 +476,17 @@ Examples:
     parser.add_argument("--force", action="store_true",
                         help="Ignore all caches (downloaded source, transcript, scored clips) "
                              "and redo every step")
+    parser.add_argument("--stop-after-scoring", action="store_true",
+                        help="Series 5 (web review mode): after scoring, write the "
+                             "candidates to <output-dir>/candidates.json and exit 0 "
+                             "without rendering — the caller renders chosen "
+                             "candidates later. Ignored in --two-pass mode (there "
+                             "is no single source file to render from later).")
+    parser.add_argument("--fetch-heatmap", action="store_true",
+                        help="Series 5: capture YouTube's most-replayed heatmap "
+                             "(when the platform exposes one) into "
+                             "<output-dir>/heatmap.json. Adds --write-info-json "
+                             "to the download. URL input only; default off.")
     args = parser.parse_args()
 
     t_start = time.time()
@@ -476,7 +540,8 @@ Examples:
             print(f"[Cache] Reusing downloaded video: {cached_video}")
             video_path = cached_video
         else:
-            video_path = download_video(args.url, TEMP_DIR, video_id=video_id)
+            video_path = download_video(args.url, TEMP_DIR, video_id=video_id,
+                                        write_info=bool(args.fetch_heatmap))
             if not video_path:
                 write_state(status="failed", step_name="Download failed")
                 print("[Pipeline][FATAL] Download failed. Exiting.")
@@ -497,6 +562,18 @@ Examples:
 
     transcript_json = TEMP_DIR / f"{stem}_transcript.json"
     clips_json = TEMP_DIR / f"{stem}_clips.json"
+
+    # Series 5: most-replayed heatmap capture (flag-guarded, URL only).
+    # Best-effort — a missing heatmap just means the signal is absent.
+    if args.fetch_heatmap and args.url:
+        heatmap = fetch_heatmap(args.url, stem, TEMP_DIR)
+        if heatmap:
+            (output_dir / "heatmap.json").write_text(
+                json.dumps(heatmap), encoding="utf-8")
+            print(f"[Pipeline] Most-replayed heatmap captured: "
+                  f"{len(heatmap)} segments → {output_dir / 'heatmap.json'}")
+        else:
+            print("[Pipeline] No most-replayed heatmap available for this video.")
 
     # ── Step 2: Transcribe ────────────────────────────────────────────────────
     write_state(status="running", current_step=2, step_name="Transcribing (faster-whisper)")
@@ -548,6 +625,26 @@ Examples:
     print(f"\n[Pipeline] 🎯 Top {len(clips)} clip candidates:")
     for i, c in enumerate(clips, 1):
         print(f"  {i}. {c['start']:.0f}s–{c['end']:.0f}s | score={c['score']:.3f} | \"{c.get('hook_text','')[:55]}\"")
+
+    # Series 5 review mode: stop here and hand the candidates to the
+    # caller (the web backend), which renders only the ones the user
+    # picks. Two-pass can't split — its renders download per-clip
+    # sections from the source — so the flag is ignored there and the
+    # run continues end-to-end exactly as before.
+    if args.stop_after_scoring:
+        if two_pass:
+            print("[Pipeline] Note: --stop-after-scoring ignored in two-pass "
+                  "mode — rendering all clips now.")
+            # Marker for the web backend: it reads this from the state
+            # file and records selection_mode_effective="auto (two-pass)".
+            write_state(selection_fallback="two-pass")
+        else:
+            candidates_path = output_dir / "candidates.json"
+            candidates_path.write_text(json.dumps(clips, indent=2), encoding="utf-8")
+            write_state(step_name="Scoring complete — awaiting selection", clips=clips)
+            print(f"[Pipeline] ⏸  Stopping after scoring (--stop-after-scoring): "
+                  f"{len(clips)} candidates → {candidates_path}")
+            return
 
     # ── Step 4: Render ────────────────────────────────────────────────────────
     write_state(status="running", current_step=4, step_name="Rendering 9:16 Shorts")

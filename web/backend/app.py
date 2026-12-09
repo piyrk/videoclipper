@@ -83,6 +83,14 @@ class JobOptions(BaseModel):
     # the insights qualify), the run passes --insight-boost <pattern> to
     # the pipeline. Automation never happens by default.
     use_insights: bool = False
+    # Series 5 smart scene detection. `focus` steers candidate ranking
+    # (mixed = the pipeline's own scores, untouched). `selection_mode`:
+    # "review" (the default for hand-created jobs) pauses the job after
+    # scoring so the user picks which candidates get rendered; "auto" is
+    # today's end-to-end behaviour. Records created before Series 5 have
+    # no selection_mode key and are treated as "auto" (see _run_job).
+    focus: str = Field(default="mixed", pattern="^(mixed|comedy|educational)$")
+    selection_mode: str = Field(default="review", pattern="^(review|auto)$")
 
 
 class JobCreate(BaseModel):
@@ -143,6 +151,43 @@ class ClipStats(BaseModel):
     fetched_at: float = 0.0
 
 
+class CandidateTags(BaseModel):
+    """Series 5: the LLM's scene classification for one candidate/clip."""
+    category: str  # comedy | emotional | shocking | insightful | general
+    score: int     # 0-100 — how strongly it fits its category
+    reason: str = ""
+
+
+class CandidateSignals(BaseModel):
+    """Series 5: non-LLM signals for one review candidate."""
+    # Reaction-spike heuristic over the audio loudness envelope (a sharp
+    # rise after a brief dip, late in the candidate). It is a loudness
+    # pattern, NOT laughter detection. Null when no audio track was
+    # available to judge.
+    reaction: Optional[bool] = None
+    # Max YouTube most-replayed heat overlapping the range (0-1); null
+    # when the platform exposed no heatmap for this video.
+    replay_heat: Optional[float] = None
+
+
+class CandidateOut(BaseModel):
+    """Series 5: one scored candidate of a job paused in review mode."""
+    candidate_id: str
+    start: float
+    end: float
+    duration: float
+    hook_title: str
+    base_score: float  # pipeline hook score on the 0-100 scale
+    excerpt: str = ""  # first ~200 chars actually spoken in the range
+    tags: Optional[CandidateTags] = None
+    signals: CandidateSignals = CandidateSignals()
+    final_score: float = 0.0  # focus-reweighted — drives ordering
+
+
+class SelectRequest(BaseModel):
+    candidate_ids: list[str] = Field(min_length=1)
+
+
 class ClipOut(BaseModel):
     clip_id: str
     title: str
@@ -169,13 +214,16 @@ class ClipOut(BaseModel):
     trim: TrimState = TrimState()
     # Series 3: YouTube stats for this clip once published + refreshed.
     stats: Optional[ClipStats] = None
+    # Series 5: scene tags of this clip's source candidate (auto mode
+    # tags the final clips after the run; null when untagged).
+    tags: Optional[CandidateTags] = None
 
 
 class JobOut(BaseModel):
     id: str
     source_type: str
     source: str
-    status: str  # queued | running | done | failed
+    status: str  # queued | running | awaiting_selection | done | failed
     step: Optional[str] = None
     error: Optional[str] = None
     created_at: float
@@ -209,6 +257,15 @@ class JobOut(BaseModel):
     # job is unassigned or the client was deleted).
     client_id: Optional[str] = None
     client_name: Optional[str] = None
+    # Series 5: review-mode candidates — populated while the job is
+    # awaiting_selection, empty otherwise. ai_status is the scene-tagging
+    # outcome (generating | ready | not_configured | failed).
+    # selection_mode_effective records the mode that actually ran:
+    # "review" | "auto", or "auto (two-pass)" when a review request fell
+    # back because the run took the two-pass path (which cannot split).
+    candidates: list[CandidateOut] = []
+    ai_status: Optional[str] = None
+    selection_mode_effective: Optional[str] = None
 
 
 # ── YouTube helpers ──────────────────────────────────────────────────────────
@@ -257,6 +314,8 @@ def _step_index_for(raw_label: Optional[str], status: str) -> int:
         return len(PIPELINE_STEPS)
     if status == "queued":
         return -1
+    if status == "awaiting_selection":
+        return 2  # Series 5: paused after Scoring, before Rendering
     if not raw_label:
         return 0 if status == "running" else -1
     label = raw_label.lower()
@@ -507,6 +566,8 @@ def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
         clip["ai_text"] = clip.get("ai_text") or AiTextState().model_dump()
         clip["trim"] = clip.get("trim") or TrimState().model_dump()
         clip["stats"] = clip.get("stats") or None
+        # Series 5: scene tags ride along when present.
+        clip["tags"] = clip.get("tags") or None
         thumb = clip.get("thumbnail_file")
         clip["thumbnail_url"] = (
             f"/api/jobs/{job['id']}/clips/{clip['clip_id']}/thumbnail"
@@ -692,23 +753,22 @@ def _collect_clips(job_id: str) -> list[dict]:
     return clips
 
 
-def _persist_job_data(job_id: str) -> None:
-    """Series 2: copy the pipeline's per-run JSONs into the job's output
-    dir and record where the source video lives.
+def _snapshot_run_data(job_id: str, stem: str) -> None:
+    """Copy one pipeline run's JSONs into the job's output dir and record
+    where the source video lives + its title.
 
-    The job's temp_work/ is scratch space, so anything a finished job
-    will need again — the scored clips (ranges), the word transcript
-    (AI-text excerpts, trim caption rebuilds) — is snapshotted into the
-    job's durable output directory at completion time. Best effort throughout:
-    a missing file simply disables the feature that needed it, and that
-    feature says so cleanly when used.
+    The job's temp_work/ is scratch space, so anything needed later —
+    the scored clips (ranges), the word transcript (AI-text excerpts,
+    trim caption rebuilds, Series 5 candidate excerpts + selection
+    renders) — is snapshotted into the job's durable output directory.
+    Best effort throughout: a missing file simply disables the feature
+    that needed it, and that feature says so cleanly when used.
     """
     job = _get_job(job_id)
-    if job is None or not job.get("clips"):
+    if job is None:
         return
     out_dir = OUTPUTS_DIR / job_id
     temp_dir = _job_temp_dir(job_id)
-    stem = job["clips"][0]["filename"].split("_clip")[0]
     for name, dest_name in ((f"{stem}_clips.json", "scored_clips.json"),
                             (f"{stem}_transcript.json", "transcript.json")):
         src = temp_dir / name
@@ -736,6 +796,17 @@ def _persist_job_data(job_id: str) -> None:
             pass
     if updates:
         _update_job(job_id, **updates)
+
+
+def _persist_job_data(job_id: str) -> None:
+    """Series 2: snapshot a FINISHED job's run data (see
+    _snapshot_run_data). The stem comes from the first rendered clip's
+    filename. Jobs that rendered nothing have nothing to snapshot."""
+    job = _get_job(job_id)
+    if job is None or not job.get("clips"):
+        return
+    stem = job["clips"][0]["filename"].split("_clip")[0]
+    _snapshot_run_data(job_id, stem)
 
 
 # ── Auto thumbnails (Series 2) ───────────────────────────────────────────────
@@ -868,7 +939,22 @@ def _run_job(job_id: str) -> None:
         cmd += ["--url", job["source"]]
     else:
         cmd += ["--file", job["source_path"]]
-    cmd += ["--top-n", str(opts["num_clips"]), "--model", opts["model"]]
+    # Series 5: review mode splits the run after scoring so the user can
+    # pick which candidates get rendered. Two guards keep every other
+    # path identical to before: records without the option key (created
+    # before Series 5) behave as "auto", and automation-created jobs
+    # (monitors, live windows) explicitly store "auto". Review asks the
+    # scorer for MORE candidates than will be rendered, so there is a
+    # real choice. A two-pass run could not split (no single source file
+    # to render from later) — the backend never passes --two-pass today,
+    # and the pipeline itself ignores --stop-after-scoring in two-pass
+    # mode, so such a job would simply fall through to the normal
+    # completion path below.
+    selection_mode = opts.get("selection_mode", "auto")
+    review_split = selection_mode == "review"
+    top_n = (_candidate_count(int(opts["num_clips"])) if review_split
+             else int(opts["num_clips"]))
+    cmd += ["--top-n", str(top_n), "--model", opts["model"]]
     if opts.get("language"):
         cmd += ["--lang", opts["language"]]
     # Series 2 caption look — passed only when non-default, so an
@@ -884,9 +970,18 @@ def _run_job(job_id: str) -> None:
         pattern = _insights_summary().get("boost_pattern")
         if pattern:
             cmd += ["--insight-boost", pattern]
+    # Series 5 flags — appended only in the modes they belong to, so an
+    # auto-mode invocation stays exactly the pre-Series-5 one. The
+    # heatmap flag is YouTube-only (uploads have no heatmap to fetch)
+    # and best-effort inside the pipeline.
+    if review_split:
+        cmd += ["--stop-after-scoring"]
+    if job["source_type"] == "youtube":
+        cmd += ["--fetch-heatmap"]
     cmd += ["--output-dir", str(out_dir)]
 
-    _update_job(job_id, status="running", started_at=time.time(), step="Starting")
+    _update_job(job_id, status="running", started_at=time.time(), step="Starting",
+                selection_mode_effective="review" if review_split else "auto")
     log_path = LOG_DIR / f"{job_id}.log"
     # Force UTF-8 in the child: on Windows the default console encoding
     # (cp1252/charmap) crashes the pipeline the moment it — or yt-dlp /
@@ -930,6 +1025,27 @@ def _run_job(job_id: str) -> None:
             return
 
     if return_code == 0:
+        # Series 5 review mode: the pipeline stopped after scoring and
+        # left candidates.json in the output dir — pause for the user's
+        # pick instead of completing. The marker file is the contract:
+        # without it (a pipeline that ignored the flag), fall through to
+        # the normal completion path.
+        if review_split and (out_dir / "candidates.json").exists():
+            _enter_review(job_id)
+            return
+        if review_split:
+            # Review was requested but the run rendered end-to-end
+            # anyway. The one designed cause: two-pass mode, where the
+            # pipeline ignores --stop-after-scoring and marks its state
+            # file — record the effective mode so the UI can say why.
+            try:
+                _state = json.loads(
+                    _job_state_file(job_id).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                _state = {}
+            if _state.get("selection_fallback") == "two-pass":
+                _update_job(job_id,
+                            selection_mode_effective="auto (two-pass)")
         clips = _collect_clips(job_id)
         _update_job(job_id, clips=clips)
         # Series 2: snapshot the run's JSONs + source location for the
@@ -940,6 +1056,9 @@ def _run_job(job_id: str) -> None:
         _update_job(job_id, status="done", finished_at=time.time(),
                     step="Complete", error=None)
         _notify_job_finished(_get_job(job_id) or {})
+        # Series 5: scene-tag the finished clips in the background
+        # (auto mode's counterpart of the review-mode tagging).
+        _start_clip_tagging(job_id)
     else:
         tail = ""
         try:
@@ -951,6 +1070,355 @@ def _run_job(job_id: str) -> None:
         _update_job(job_id, status="failed", finished_at=time.time(),
                     error=f"Pipeline exited with code {return_code}. {tail}")
         _notify_job_finished(_get_job(job_id) or {})
+
+
+# ── Series 5: smart scene detection (review flow, tags, signals) ────────────
+# The system observes WHAT KIND of moment each candidate is, ranks
+# accordingly, and — in review mode (the default) — lets the user approve
+# which candidates get rendered. The human is the judge, not the labour.
+
+def _candidate_count(num_clips: int) -> int:
+    """How many candidates a review-mode run asks the scorer for: 3x the
+    requested clips (with a +4 floor for small requests), capped at 15 —
+    enough for a real choice without an endless list."""
+    return min(max(num_clips * 3, num_clips + 4), 15)
+
+
+def _final_score(focus: str, base: float, tags: Optional[dict],
+                 signals: Optional[dict]) -> float:
+    """Focus reweighting (documented in web/README.md). `base` and the
+    tag score are on the 0-100 scale.
+
+    mixed → base, untouched. comedy/educational → blend base with the
+    category score (strongly when the category matches the focus —
+    comedy / insightful — weakly otherwise), then add signal bonuses:
+    +6 for a reaction spike, +8 x replay heat when present. Clamped to
+    0-100. Bonuses apply with or without tags: the signals are real even
+    when no LLM is configured.
+    """
+    base = float(base or 0)
+    signals = signals or {}
+    if focus not in ("comedy", "educational"):
+        return round(max(0.0, min(100.0, base)), 1)
+    target = "comedy" if focus == "comedy" else "insightful"
+    score = base
+    if tags:
+        cat_score = float(tags.get("score") or 0)
+        if tags.get("category") == target:
+            score = 0.55 * base + 0.45 * cat_score
+        else:
+            score = 0.7 * base + 0.3 * cat_score * 0.5
+    if signals.get("reaction"):
+        score += 6
+    heat = signals.get("replay_heat")
+    if heat is not None:
+        score += 8 * float(heat)
+    return round(max(0.0, min(100.0, score)), 1)
+
+
+def _load_heatmap(job_id: str) -> Optional[list]:
+    """The most-replayed heatmap the pipeline captured for this job
+    (output-dir heatmap.json), or None."""
+    path = OUTPUTS_DIR / job_id / "heatmap.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _heatmap_replay(heatmap: Optional[list], start: float, end: float) -> Optional[float]:
+    """Max heat value (0-1) among segments overlapping [start, end];
+    None when there is no heatmap or nothing overlaps."""
+    if not heatmap:
+        return None
+    best: Optional[float] = None
+    for seg in heatmap:
+        try:
+            s, e, v = (float(seg["start_time"]), float(seg["end_time"]),
+                       float(seg["value"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if s < end and e > start:
+            v = max(0.0, min(1.0, v))
+            best = v if best is None else max(best, v)
+    return best
+
+
+def _tag_candidates_for(candidates: list, source_title: str) -> str:
+    """One batched Gemini tagging call over candidate-shaped dicts
+    (candidate_id / hook_title / excerpt, plus an optional longer
+    _excerpt_full used as the model's input). Mutates each dict's "tags".
+    Returns the job-level ai_status. Never raises — a tagging failure
+    leaves tags null and the job untouched."""
+    if not llm.configured():
+        return "not_configured"
+    if not candidates:
+        return "ready"
+    items = [{"id": c["candidate_id"], "hook": c.get("hook_title") or "",
+              "excerpt": c.get("_excerpt_full") or c.get("excerpt") or ""}
+             for c in candidates]
+    try:
+        tags = llm.tag_candidates(items, source_title=source_title)
+    except llm.NotConfiguredError:
+        return "not_configured"
+    except llm.LLMError:
+        return "failed"
+    for c in candidates:
+        c["tags"] = tags.get(c["candidate_id"])
+    return "ready"
+
+
+def _enter_review(job_id: str) -> None:
+    """The pipeline stopped after scoring: build the candidate list
+    (excerpts, scene tags, signals, focus-reweighted final scores) and
+    park the job in awaiting_selection until the user picks. Runs on the
+    job's worker thread; the job holds no render lock at this point."""
+    job = _get_job(job_id)
+    if job is None:
+        return
+    out_dir = OUTPUTS_DIR / job_id
+    try:
+        scored = json.loads((out_dir / "candidates.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        scored = []
+    if not isinstance(scored, list) or not scored:
+        # Nothing to choose from — complete as an (empty) done job.
+        _update_job(job_id, clips=[], status="done", finished_at=time.time(),
+                    step="Complete", error=None)
+        _notify_job_finished(_get_job(job_id) or {})
+        return
+
+    # Snapshot the run's JSONs + source location: the selection render
+    # needs the source video and the transcript, exactly like trim does.
+    stem = None
+    try:
+        state = json.loads(_job_state_file(job_id).read_text(encoding="utf-8"))
+        stem = state.get("video_id")
+    except (OSError, json.JSONDecodeError):
+        stem = None
+    if not stem:
+        matches = sorted(_job_temp_dir(job_id).glob("*_clips.json"))
+        if matches:
+            stem = matches[0].name[: -len("_clips.json")]
+    if stem:
+        _snapshot_run_data(job_id, stem)
+    job = _get_job(job_id) or job
+
+    heatmap = _load_heatmap(job_id)
+    candidates = []
+    for i, c in enumerate(scored):
+        try:
+            start, end = float(c["start"]), float(c["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        full_excerpt = _clip_transcript_excerpt(job_id, {"start": start, "end": end})
+        reaction = c.get("reaction")
+        candidates.append({
+            "candidate_id": str(i + 1),
+            "start": start,
+            "end": end,
+            "duration": round(float(c.get("duration") or (end - start)), 2),
+            "hook_title": c.get("hook_text") or f"Candidate {i + 1}",
+            "base_score": round(float(c.get("score") or 0) * 100, 1),
+            "excerpt": full_excerpt[:200],
+            "_excerpt_full": full_excerpt[:600],
+            "tags": None,
+            "signals": {
+                "reaction": reaction if isinstance(reaction, bool) else None,
+                "replay_heat": _heatmap_replay(heatmap, start, end),
+            },
+            "final_score": 0.0,
+        })
+
+    source_title = job.get("source_title") or job.get("source") or ""
+    ai_status = _tag_candidates_for(candidates, source_title)
+
+    focus = (job.get("options") or {}).get("focus", "mixed")
+    for cand in candidates:
+        cand["final_score"] = _final_score(
+            focus, cand["base_score"], cand["tags"], cand["signals"])
+        cand.pop("_excerpt_full", None)
+    candidates.sort(key=lambda c: c["final_score"], reverse=True)
+    _update_job(job_id, status="awaiting_selection", step="Awaiting selection",
+                candidates=candidates, ai_status=ai_status, error=None)
+
+
+def _start_clip_tagging(job_id: str) -> None:
+    """Auto mode: kick off background scene-tagging of the finished
+    clips (their tags ride on the clip records)."""
+    job = _get_job(job_id)
+    if job is None or not job.get("clips"):
+        return
+    _update_job(job_id, ai_status="generating")
+    threading.Thread(target=_tag_final_clips, args=(job_id,),
+                     daemon=True, name=f"scenetags-{job_id}").start()
+
+
+def _tag_final_clips(job_id: str) -> None:
+    """Background thread: tag a done job's clips via the same batched
+    call the review flow uses. Never raises."""
+    job = _get_job(job_id)
+    if job is None:
+        return
+    pseudo = []
+    for clip in job.get("clips") or []:
+        excerpt = _clip_transcript_excerpt(job_id, clip)
+        pseudo.append({
+            "candidate_id": clip["clip_id"],
+            "hook_title": clip.get("title") or "",
+            "excerpt": excerpt[:200],
+            "_excerpt_full": excerpt[:600],
+            "tags": None,
+        })
+    status = _tag_candidates_for(
+        pseudo, job.get("source_title") or job.get("source") or "")
+    tags_by_id = {p["candidate_id"]: p["tags"] for p in pseudo}
+    with _store_lock:
+        jobs = _load_jobs()
+        stored = jobs.get(job_id)
+        if stored is None:
+            return
+        for clip in stored.get("clips", []):
+            if tags_by_id.get(clip["clip_id"]) is not None:
+                clip["tags"] = tags_by_id[clip["clip_id"]]
+        stored["ai_status"] = status
+        _save_jobs(jobs)
+
+
+def _run_selection_render(job_id: str, selected: list) -> None:
+    """Background thread: render the user-picked candidates of an
+    awaiting_selection job, one by one, through the same single-clip
+    render path the trim editor uses (render_clips.py + the job's
+    snapshotted transcript, the job's caption template/brand colour,
+    the job's own workspace + render lock). Clips land in the order the
+    user picked them. On success the job completes as a normal done job
+    whose clips are the selected ones. Never raises."""
+    work_root = OUTPUTS_DIR / job_id / "_select"
+
+    def fail(message: str) -> None:
+        _update_job(job_id, status="failed", finished_at=time.time(),
+                    step="Rendering", error=message)
+        _notify_job_finished(_get_job(job_id) or {})
+
+    # Blocking acquire is safe: this job's own pipeline run has already
+    # exited (that is how it reached awaiting_selection).
+    render_lock = _render_lock_for(job_id)
+    render_lock.acquire()
+    try:
+        job = _get_job(job_id)
+        if job is None:
+            return
+        out_dir = OUTPUTS_DIR / job_id
+        source_path = job.get("source_path")
+        if not source_path or not Path(source_path).exists():
+            fail("The source video is no longer available, so the selected "
+                 "clips can't be rendered.")
+            return
+        transcript_path = out_dir / "transcript.json"
+        if not transcript_path.exists():
+            fail("The job's transcript wasn't kept, so captions can't be "
+                 "built for the selected clips.")
+            return
+
+        stem = Path(source_path).stem
+        opts = job.get("options") or {}
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        workdir = _prepare_workdir(job_id)
+        shutil.rmtree(work_root, ignore_errors=True)
+
+        clips: list[dict] = []
+        summary_entries: list[dict] = []
+        failures: list[str] = []
+        for pos, cand in enumerate(selected, start=1):
+            work = work_root / f"cand{cand['candidate_id']}"
+            work.mkdir(parents=True, exist_ok=True)
+            clips_file = work / "clips.json"
+            clips_file.write_text(json.dumps([{
+                "start": cand["start"], "end": cand["end"],
+                "score": cand["base_score"] / 100.0}]), encoding="utf-8")
+            cmd = [sys.executable, str(RENDER_SCRIPT),
+                   "--video", str(source_path),
+                   "--clips", str(clips_file),
+                   "--transcript", str(transcript_path),
+                   "--output-dir", str(work)]
+            if opts.get("caption_template") and opts["caption_template"] != "classic":
+                cmd += ["--caption-template", opts["caption_template"]]
+            if opts.get("brand_color"):
+                cmd += ["--brand-color", opts["brand_color"]]
+            try:
+                proc = subprocess.run(
+                    cmd, cwd=str(workdir), env=env, capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=TRIM_TIMEOUT_SECONDS)
+                output = (proc.stdout or "") + (proc.stderr or "")
+            except subprocess.TimeoutExpired:
+                failures.append(f"candidate {cand['candidate_id']}: render timed out")
+                continue
+            except Exception as exc:  # renderer failed to even start
+                failures.append(f"candidate {cand['candidate_id']}: {exc}")
+                continue
+            entry = None
+            summary_path = work / "render_summary.json"
+            if summary_path.exists():
+                try:
+                    entries = json.loads(
+                        summary_path.read_text(encoding="utf-8")).get("clips", [])
+                    entry = entries[0] if entries else None
+                except (OSError, json.JSONDecodeError):
+                    entry = None
+            produced = work / entry["filename"] if entry else None
+            if (proc.returncode != 0 or produced is None
+                    or not produced.exists() or produced.stat().st_size == 0):
+                failures.append(
+                    f"candidate {cand['candidate_id']}: "
+                    + (_publish_error_tail(output) if output
+                       else "the renderer produced no file"))
+                continue
+            final_name = (f"{stem}_clip{pos:02d}"
+                          f"_score{int(cand['base_score']):03d}.mp4")
+            target = out_dir / final_name
+            os.replace(produced, target)
+            size_mb = round(target.stat().st_size / (1024 * 1024), 2)
+            duration = round(float(entry.get("duration")
+                                   or (cand["end"] - cand["start"])), 2)
+            clips.append({
+                "clip_id": str(pos),
+                "title": cand["hook_title"],
+                "score": cand["base_score"] / 100.0,
+                "duration": duration,
+                "filename": final_name,
+                "size_mb": size_mb,
+                "tracking_mode": entry.get("tracking_mode"),
+                "start": cand["start"],
+                "end": cand["end"],
+                "tags": cand.get("tags"),
+            })
+            summary_entries.append({
+                "clip_idx": pos, "filename": final_name, "size_mb": size_mb,
+                "duration": duration,
+                "tracking_mode": entry.get("tracking_mode"),
+                "score": cand["base_score"] / 100.0,
+            })
+
+        if not clips:
+            fail("None of the selected candidates could be rendered. "
+                 + "; ".join(failures)[:400])
+            return
+        # A combined summary keeps the output dir self-describing, in the
+        # same shape a full pipeline run leaves behind.
+        (out_dir / "render_summary.json").write_text(
+            json.dumps({"clips": summary_entries}, indent=2), encoding="utf-8")
+        _update_job(job_id, clips=clips)
+        _generate_thumbnails(job_id)
+        _update_job(job_id, status="done", finished_at=time.time(),
+                    step="Complete", error=None, candidates=[])
+        _notify_job_finished(_get_job(job_id) or {})
+    finally:
+        shutil.rmtree(work_root, ignore_errors=True)
+        render_lock.release()
 
 
 _dispatcher = threading.Thread(target=_dispatcher_loop, daemon=True,
@@ -970,6 +1438,12 @@ with _store_lock:
             _changed = True
         elif _job["status"] == "queued":
             _job_queue.put(_job["id"])
+        # Series 5: a scene-tagging pass left mid-flight by the restart
+        # can never finish either. (awaiting_selection jobs are NOT
+        # touched — waiting for the user is their correct state.)
+        if _job.get("ai_status") == "generating":
+            _job["ai_status"] = "failed"
+            _changed = True
         # A publish left mid-flight by the restart can never finish either.
         for _clip in _job.get("clips", []):
             for _state in (_clip.get("publish") or {}).values():
@@ -1228,6 +1702,8 @@ async def create_job(request: Request) -> JobOut:
             brand_color=(str(form["brand_color"]) if form.get("brand_color") else None),
             use_insights=str(form.get("use_insights", "")).lower()
             in ("1", "true", "yes", "on"),
+            focus=str(form.get("focus", "mixed")),
+            selection_mode=str(form.get("selection_mode", "review")),
         )
         job_id = uuid.uuid4().hex[:12]
         dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
@@ -1817,6 +2293,32 @@ def clip_thumbnail(job_id: str, clip_id: str) -> FileResponse:
     return FileResponse(path, media_type="image/jpeg", filename=name)
 
 
+@app.post("/api/jobs/{job_id}/select", response_model=JobOut, status_code=202)
+def select_candidates(job_id: str, payload: SelectRequest) -> JobOut:
+    """Series 5 review mode: render the candidates the user picked.
+
+    409 unless the job is awaiting selection; 422 on unknown candidate
+    ids. Rendering runs in the background — poll the job; it completes
+    as a normal done job whose clips are the selected ones, in pick
+    order."""
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if job.get("status") != "awaiting_selection":
+        raise HTTPException(
+            409, "This job is not awaiting a selection — only review-mode "
+                 "jobs paused after scoring accept one.")
+    by_id = {c["candidate_id"]: c for c in job.get("candidates") or []}
+    unknown = [cid for cid in payload.candidate_ids if cid not in by_id]
+    if unknown:
+        raise HTTPException(422, f"Unknown candidate id(s): {', '.join(unknown)}")
+    selected = [by_id[cid] for cid in payload.candidate_ids]
+    _update_job(job_id, status="running", step="Rendering", error=None)
+    threading.Thread(target=_run_selection_render, args=(job_id, selected),
+                     daemon=True, name=f"select-{job_id}").start()
+    return _job_out(_get_job(job_id) or job)
+
+
 @app.delete("/api/jobs/{job_id}", status_code=204)
 def delete_job(job_id: str) -> None:
     with _store_lock:
@@ -2220,6 +2722,10 @@ def _monitor_job_options(monitor: dict) -> dict:
         num_clips=opts.get("num_clips", 7),
         caption_template=opts.get("caption_template", "classic"),
         brand_color=opts.get("brand_color"),
+        # Series 5: automation-created jobs never pause for a human
+        # pick — the monitor's own mode (notify/auto) is the gate the
+        # user chose. Explicit, not the JobOptions default.
+        selection_mode="auto",
     ).model_dump()
 
 
@@ -2539,7 +3045,9 @@ def _live_register_window(session: dict, chunk: Path, start: float,
     index = session["windows_done"]
     job = _register_job(
         "upload", f"Live window {index + 1} · {session.get('url') or 'stream'}",
-        JobOptions(num_clips=session["num_clips_per_window"]).model_dump(),
+        # Series 5: live windows are automation — never pause for review.
+        JobOptions(num_clips=session["num_clips_per_window"],
+                   selection_mode="auto").model_dump(),
         source_path=str(chunk),
         origin={"type": "live", "session_id": session["id"],
                 "window_index": index})
