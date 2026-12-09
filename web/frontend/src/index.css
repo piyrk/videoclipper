@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-paper text-ink font-sans antialiased;
+  }
+  /* Visible focus ring everywhere — never outline-none without a replacement */
+  :focus-visible {
+    outline: 2px solid #047857;
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .btn-primary {
+    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-brand-700 px-5 py-2.5
+      font-medium text-white transition hover:bg-brand-800 active:translate-y-px
+      disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-secondary {
+    @apply inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-ink/15
+      bg-white px-5 py-2.5 font-medium text-ink transition hover:border-brand-700 hover:text-brand-700
+      active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .card {
+    @apply rounded-xl border border-ink/10 bg-white shadow-[0_1px_2px_rgba(28,42,33,0.05)];
+  }
+  .field {
+    @apply min-h-[44px] w-full rounded-lg border border-ink/15 bg-white px-3.5 py-2.5 text-ink
+      placeholder:text-ink-faint;
+  }
+  .eyebrow {
+    @apply font-mono text-xs font-medium uppercase tracking-[0.14em] text-brand-700;
+  }
+}

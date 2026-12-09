@@ -1,0 +1,4 @@
+# Web backend only — the pipeline itself keeps using the repo's requirements.txt
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9

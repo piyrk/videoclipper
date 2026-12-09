@@ -1,0 +1,10 @@
+# Web product build/runtime artefacts — never commit these
+backend/.venv/
+backend/data/uploads/
+backend/data/outputs/
+backend/data/logs/
+backend/data/jobs.json
+backend/__pycache__/
+frontend/node_modules/
+frontend/dist/
+frontend/.env

@@ -1,0 +1,148 @@
+import { useState } from 'react'
+import type { FormEvent } from 'react'
+import { createUploadJob, createYouTubeJob } from '../api'
+import type { Job } from '../api'
+
+interface Props {
+  onCreated: (job: Job) => void
+}
+
+export default function NewJob({ onCreated }: Props) {
+  const [mode, setMode] = useState<'youtube' | 'upload'>('youtube')
+  const [url, setUrl] = useState('')
+  const [file, setFile] = useState<File | null>(null)
+  const [numClips, setNumClips] = useState(7)
+  const [language, setLanguage] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  async function submit(e: FormEvent) {
+    e.preventDefault()
+    setError(null)
+    setBusy(true)
+    try {
+      const options = { num_clips: numClips, language: language || null }
+      const job =
+        mode === 'youtube'
+          ? await createYouTubeJob(url.trim(), options)
+          : await createUploadJob(file as File, options)
+      onCreated(job)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create the job')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const canSubmit = !busy && (mode === 'youtube' ? url.trim().length > 0 : file !== null)
+
+  return (
+    <section className="card mx-auto max-w-2xl p-6 sm:p-8">
+      <p className="eyebrow">New job</p>
+      <h1 className="mt-2 text-3xl font-semibold tracking-tight">
+        Turn a long video into Shorts
+      </h1>
+      <p className="mt-2 text-ink-muted">
+        Paste a YouTube link or upload a video. The pipeline downloads it,
+        transcribes it, scores the strongest hooks and renders vertical
+        9:16 clips with captions.
+      </p>
+
+      <div className="mt-6 flex gap-2" role="tablist" aria-label="Source type">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'youtube'}
+          className={mode === 'youtube' ? 'btn-primary' : 'btn-secondary'}
+          onClick={() => setMode('youtube')}
+        >
+          YouTube URL
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === 'upload'}
+          className={mode === 'upload' ? 'btn-primary' : 'btn-secondary'}
+          onClick={() => setMode('upload')}
+        >
+          Upload a file
+        </button>
+      </div>
+
+      <form onSubmit={submit} className="mt-6 space-y-5">
+        {mode === 'youtube' ? (
+          <div>
+            <label htmlFor="url" className="mb-1.5 block font-medium">
+              YouTube URL
+            </label>
+            <input
+              id="url"
+              type="url"
+              required
+              placeholder="https://www.youtube.com/watch?v=…"
+              className="field"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+            />
+          </div>
+        ) : (
+          <div>
+            <label htmlFor="file" className="mb-1.5 block font-medium">
+              Video file
+            </label>
+            <input
+              id="file"
+              type="file"
+              accept="video/*"
+              required
+              className="field"
+              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+            />
+          </div>
+        )}
+
+        <div className="grid gap-5 sm:grid-cols-2">
+          <div>
+            <label htmlFor="num_clips" className="mb-1.5 block font-medium">
+              Number of clips
+            </label>
+            <input
+              id="num_clips"
+              type="number"
+              min={1}
+              max={25}
+              className="field"
+              value={numClips}
+              onChange={(e) => setNumClips(Number(e.target.value))}
+            />
+          </div>
+          <div>
+            <label htmlFor="language" className="mb-1.5 block font-medium">
+              Language
+            </label>
+            <select
+              id="language"
+              className="field"
+              value={language}
+              onChange={(e) => setLanguage(e.target.value)}
+            >
+              <option value="">Auto-detect</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi</option>
+            </select>
+          </div>
+        </div>
+
+        {error && (
+          <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-red-800">
+            {error}
+          </p>
+        )}
+
+        <button type="submit" className="btn-primary w-full" disabled={!canSubmit}>
+          {busy ? 'Starting…' : 'Start clipping'}
+        </button>
+      </form>
+    </section>
+  )
+}
