@@ -51,6 +51,11 @@ def run_step(label: str, cmd: list) -> bool:
         return False
     return True
 
+# Always run yt-dlp through THIS Python (the backend venv), never the
+# bare "yt-dlp" on PATH - the PATH copy can be an old version without
+# the EJS challenge solver, which silently breaks downloads.
+YT_DLP = [sys.executable, "-m", "yt_dlp"]
+
 DL_FORMAT = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
 
 # Pack C15: seconds of extra footage downloaded on each side of a clip in
@@ -72,7 +77,7 @@ def yt_dlp_extra_args() -> list:
 def fetch_video_id(url: str) -> str:
     """Ask yt-dlp for the video's ID without downloading anything."""
     info_cmd = [
-        "yt-dlp",
+        *YT_DLP,
         *yt_dlp_extra_args(),
         "--print", "%(id)s",
         "--no-download",
@@ -103,7 +108,7 @@ def download_video(url: str, temp_dir: Path, video_id: str = None,
     print(f"[Download] Output → {temp_dir}")
 
     dl_cmd = [
-        "yt-dlp",
+        *YT_DLP,
         *extra_args,
         "-f", DL_FORMAT,
         "--merge-output-format", "mp4",
@@ -149,7 +154,7 @@ def fetch_heatmap(url: str, video_id: str, temp_dir: Path):
     if info is None:
         try:
             result = subprocess.run(
-                ["yt-dlp", *yt_dlp_extra_args(), "--dump-single-json",
+                [*YT_DLP, *yt_dlp_extra_args(), "--dump-single-json",
                  "--no-download", url],
                 capture_output=True, text=True, timeout=120,
             )
@@ -186,7 +191,7 @@ def download_audio(url: str, temp_dir: Path, video_id: str) -> Path | None:
     out_template = str(temp_dir / f"{video_id}.%(ext)s")
     print(f"[Download] Audio only (two-pass) → {temp_dir}")
     cmd = [
-        "yt-dlp",
+        *YT_DLP,
         *yt_dlp_extra_args(),
         "-x", "--audio-format", "mp3",
         "--no-playlist",
@@ -212,7 +217,7 @@ def download_section(url: str, sec_start: float, sec_end: float,
     temp_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(temp_dir / f"{section_stem}.%(ext)s")
     cmd = [
-        "yt-dlp",
+        *YT_DLP,
         *yt_dlp_extra_args(),
         "-f", DL_FORMAT,
         "--merge-output-format", "mp4",
