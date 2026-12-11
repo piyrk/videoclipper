@@ -1958,7 +1958,8 @@ def _run_selection_render(job_id: str, selected: list) -> None:
 
     def fail(message: str) -> None:
         _update_job(job_id, status="failed", finished_at=time.time(),
-                    step="Rendering", error=message)
+                    step="Rendering", error=message,
+                    selection_rendering=False)
         _notify_job_finished(_get_job(job_id) or {})
 
     # Blocking acquire is safe: this job's own pipeline run has already
@@ -2026,18 +2027,26 @@ def _run_selection_render(job_id: str, selected: list) -> None:
                 broll_outcomes.append((b_status, b_message))
             if plan_path:
                 cmd += ["--broll-plan", str(plan_path)]
+            output = ""
             try:
                 proc = subprocess.run(
                     cmd, cwd=str(workdir), env=env, capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
                     timeout=TRIM_TIMEOUT_SECONDS)
                 output = (proc.stdout or "") + (proc.stderr or "")
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
+                output = _timeout_output(exc)
+                _write_render_log(work, output)
                 failures.append(f"candidate {cand['candidate_id']}: render timed out")
                 continue
             except Exception as exc:  # renderer failed to even start
+                _write_render_log(work, f"renderer failed to start: {exc}")
                 failures.append(f"candidate {cand['candidate_id']}: {exc}")
                 continue
+            # Full renderer output survives in _select/cand<N>/render.log
+            # so a failure on the user's machine can be sent to us
+            # verbatim instead of reconstructed from an error tail.
+            _write_render_log(work, output)
             entry = None
             summary_path = work / "render_summary.json"
             if summary_path.exists():
@@ -2102,11 +2111,37 @@ def _run_selection_render(job_id: str, selected: list) -> None:
         _update_job(job_id, clips=clips)
         _generate_thumbnails(job_id)
         _update_job(job_id, status="done", finished_at=time.time(),
-                    step="Complete", error=None, candidates=[])
+                    step="Complete", error=None, candidates=[],
+                    selection_rendering=False)
         _notify_job_finished(_get_job(job_id) or {})
     finally:
-        shutil.rmtree(work_root, ignore_errors=True)
+        # Keep _select/cand<N>/render.log (+ clips.json/summary) for
+        # diagnosis; drop only the bulky rendered/partial MP4s. The
+        # next selection render wipes the whole tree at its start.
+        for _mp4 in work_root.rglob("*.mp4"):
+            _mp4.unlink(missing_ok=True)
         render_lock.release()
+
+
+def _timeout_output(exc) -> str:
+    """Partial subprocess output from a TimeoutExpired, as text."""
+    parts = []
+    for chunk in (exc.stdout, exc.stderr):
+        if isinstance(chunk, bytes):
+            parts.append(chunk.decode("utf-8", "replace"))
+        elif chunk:
+            parts.append(chunk)
+    return "".join(parts)
+
+
+def _write_render_log(work: Path, output: str) -> None:
+    """Persist one candidate's full renderer output next to its
+    clips.json. Best-effort: logging must never break a render."""
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "render.log").write_text(output or "", encoding="utf-8")
+    except OSError:
+        pass
 
 
 # ── Series 6: feedback dataset ───────────────────────────────────────────────
@@ -2673,7 +2708,15 @@ def get_job(job_id: str) -> JobOut:
     job = _get_job(job_id)
     if job is None:
         raise HTTPException(404, "Job not found")
-    if job["status"] == "running":  # refresh live step for the detail view
+    # Refresh the live step for the detail view — except during a
+    # selection render: the pipeline already exited at the review
+    # pause, so its state file still says "Scoring complete —
+    # awaiting selection" and would overwrite the "Rendering" step
+    # select_candidates set, making a working render look stuck
+    # (2026-12-11). Candidates stay on the record until the render
+    # finishes, so they (or the explicit flag) mark that phase.
+    if job["status"] == "running" and not (
+            job.get("selection_rendering") or job.get("candidates")):
         step = _read_pipeline_step(job_id)
         if step and step != job.get("step"):
             job = _update_job(job_id, step=step) or job
@@ -3100,12 +3143,15 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
                 text=True, encoding="utf-8", errors="replace",
                 timeout=TRIM_TIMEOUT_SECONDS)
             output = (proc.stdout or "") + (proc.stderr or "")
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            _write_render_log(work, _timeout_output(exc))
             fail(f"Re-render timed out after {TRIM_TIMEOUT_SECONDS}s")
             return
         except Exception as exc:  # renderer failed to even start
+            _write_render_log(work, f"renderer failed to start: {exc}")
             fail(f"Could not start the renderer: {exc}")
             return
+        _write_render_log(work, output)
 
         entry = None
         summary_path = work / "render_summary.json"
@@ -3160,7 +3206,10 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
             if name:
                 _update_clip(job_id, clip_id, thumbnail_file=name)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        # Keep _trim_<clip>/render.log for diagnosis (next trim wipes
+        # the tree at its start); drop only rendered/partial MP4s.
+        for _mp4 in work.rglob("*.mp4"):
+            _mp4.unlink(missing_ok=True)
         render_lock.release()
 
 
@@ -3257,7 +3306,8 @@ def select_candidates(job_id: str, payload: SelectRequest) -> JobOut:
     # Series 6: the pick itself is training data — one row per
     # candidate, picked AND rejected, snapshotted at decision time.
     _record_review_decisions(job, payload.candidate_ids)
-    _update_job(job_id, status="running", step="Rendering", error=None)
+    _update_job(job_id, status="running", step="Rendering", error=None,
+                selection_rendering=True)
     threading.Thread(target=_run_selection_render, args=(job_id, selected),
                      daemon=True, name=f"select-{job_id}").start()
     return _job_out(_get_job(job_id) or job)

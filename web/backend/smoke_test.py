@@ -1231,6 +1231,14 @@ try:
                     json={"candidate_ids": ["2"]})
     print("POST select ->", r.status_code)
     assert r.status_code == 202, r.text
+    # The detail poll must show Rendering, not the pipeline state
+    # file's stale "Scoring complete — awaiting selection" (the
+    # 2026-12-11 stuck-looking render). Complete is also fine if
+    # the render somehow finished before this poll.
+    _sel_job = client.get(f"/api/jobs/{_j1}").json()
+    assert "awaiting selection" not in (_sel_job["step_label"] or ""), _sel_job
+    assert _sel_job["step_index"] >= 3, _sel_job
+    print("selection-render step label OK ->", _sel_job["step_label"])
     _job = _wait_status(_j1, ("done", "failed"), timeout=180)
     print("after select ->", _job["status"], "| clips:", len(_job["clips"]))
     assert _job["status"] == "done", _job.get("error")
@@ -2918,6 +2926,12 @@ assert (backend.OUTPUTS_DIR / "smokerecover1"
         / _clip_rec["filename"]).stat().st_size > 10000
 print("selection full-stack render OK (split+punch+sfx+hook+progress+"
       "cta+emphasis/emoji, Bold/yellow) ->", _clip_rec["tracking_mode"])
+# Full renderer output persists per candidate for diagnosis.
+_render_log_rec = (backend.OUTPUTS_DIR / "smokerecover1" / "_select"
+                   / f"cand{_cand_rec['candidate_id']}" / "render.log")
+assert _render_log_rec.exists(), _render_log_rec
+assert "[Render]" in _render_log_rec.read_text(encoding="utf-8")
+print("selection render.log persisted OK ->", _render_log_rec.name)
 for _jid_rec in ("smokerecover1", "smokerecover2", "smokerecover3"):
     client.delete(f"/api/jobs/{_jid_rec}")
 
@@ -2967,6 +2981,113 @@ finally:
     backend._REVIEW_EXIT_GRACE_SECONDS = _orig_grace_rec
     os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
 print("REVIEW RECOVERY CHECKS PASSED")
+
+# ── Render stall hardening (2026-12-11 live failure) ────────────────────────
+# FFmpeg froze at frame=299 on the user's Windows laptop for every
+# selected candidate. The graph itself renders fine here (H.264 and
+# AV1), so the defences are: a stall watchdog, an AV1/VP9 H.264
+# intermediate, and a retry ladder that drops suspects one by one.
+import io as _io_hard
+import contextlib as _ctx_hard
+
+# Watchdog: a fake FFmpeg that prints one progress line then hangs
+# must be killed at the stall limit with the frame named.
+_hard_dir = tempfile.mkdtemp(prefix="render_hardening_")
+_fake_ff = os.path.join(_hard_dir, "fake_ffmpeg.py")
+with open(_fake_ff, "w", encoding="utf-8") as _fh:
+    _fh.write("import time\n"
+              "print('frame=  299 fps=7.9 time=00:00:11.64', flush=True)\n"
+              "time.sleep(120)\n")
+os.environ["CLIPPER_FFMPEG_STALL_SECONDS"] = "5"
+try:
+    _t_hard = time.time()
+    _code_hard, _out_hard, _stall_hard = _rc8._run_ffmpeg(
+        [_sys8.executable, _fake_ff], 37.0)
+finally:
+    os.environ.pop("CLIPPER_FFMPEG_STALL_SECONDS", None)
+assert _stall_hard and "frame 299" in _stall_hard, _stall_hard
+assert time.time() - _t_hard < 30
+print("ffmpeg stall watchdog OK ->", _stall_hard)
+
+# Retry ladder: first two attempts fail, third (no SFX/progress)
+# succeeds — clip still produced, tracking_mode names the fallback.
+_hard_src = os.path.join(_hard_dir, "src.mp4")
+_sp8.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+          "-i", "testsrc2=size=640x360:rate=30:duration=8",
+          "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+          "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt",
+          "yuv420p", "-c:a", "aac", "-shortest", _hard_src],
+         check=True)
+_hard_words = [{"word": w, "start": 0.5 + i * 0.4,
+                "end": 0.8 + i * 0.4}
+               for i, w in enumerate(
+                   "money fire time secret truth growth warning".split())]
+_hard_clips = os.path.join(_hard_dir, "clips.json")
+_hard_transcript = os.path.join(_hard_dir, "transcript.json")
+with open(_hard_clips, "w", encoding="utf-8") as _fh:
+    _json8.dump([{"start": 0.0, "end": 6.0, "title": "money fire",
+                "score": 0.6}], _fh)
+with open(_hard_transcript, "w", encoding="utf-8") as _fh:
+    _json8.dump({"words": _hard_words}, _fh)
+_orig_render_clip_hard = _rc8.render_clip
+_attempts_hard = []
+
+
+def _flaky_render_clip(*args, **kwargs):
+    _attempts_hard.append((kwargs.get("sfx_events") is not None,
+                           kwargs.get("progress") is not None,
+                           kwargs.get("layout")))
+    if len(_attempts_hard) < 3:
+        return False
+    return _orig_render_clip_hard(*args, **kwargs)
+
+
+_rc8.render_clip = _flaky_render_clip
+try:
+    _buf_hard = _io_hard.StringIO()
+    with _ctx_hard.redirect_stdout(_buf_hard):
+        _info_hard = _rc8.render_all(
+            _hard_src, _hard_clips, _hard_transcript,
+            os.path.join(_hard_dir, "out_ladder"),
+            caption_template="bold", brand_color="#FFFF00",
+            punch_in=True, caption_emphasis=True, caption_emoji=True,
+            sfx=True, hook_overlay=True, progress_bar=True,
+            cta_card=True, layout="split")
+finally:
+    _rc8.render_clip = _orig_render_clip_hard
+assert len(_attempts_hard) == 3, _attempts_hard
+assert _attempts_hard[0][0] and _attempts_hard[0][1]  # SFX+progress on
+assert not _attempts_hard[2][0] and not _attempts_hard[2][1]
+assert len(_info_hard) == 1, _buf_hard.getvalue()
+assert "fallback" in _info_hard[0]["tracking_mode"], _info_hard
+print("render retry ladder OK ->", _info_hard[0]["tracking_mode"])
+
+# AV1 source: segment pre-transcodes to H.264, then renders.
+_enc_hard = _sp8.run(["ffmpeg", "-hide_banner", "-encoders"],
+                     capture_output=True, text=True).stdout
+if "libsvtav1" in _enc_hard:
+    _hard_av1 = os.path.join(_hard_dir, "src_av1.mp4")
+    _sp8.run(["ffmpeg", "-y", "-v", "error", "-i", _hard_src,
+              "-c:v", "libsvtav1", "-preset", "10", "-crf", "40",
+              "-pix_fmt", "yuv420p", "-c:a", "copy", _hard_av1],
+             check=True)
+    assert _rc8.probe_video_codec(_hard_av1) == "av1"
+    _buf_hard = _io_hard.StringIO()
+    with _ctx_hard.redirect_stdout(_buf_hard):
+        _info_hard = _rc8.render_all(
+            _hard_av1, _hard_clips, _hard_transcript,
+            os.path.join(_hard_dir, "out_av1"),
+            caption_template="bold", brand_color="#FFFF00",
+            punch_in=True, caption_emphasis=True, caption_emoji=True,
+            sfx=True, hook_overlay=True, progress_bar=True,
+            cta_card=True, layout="split")
+    assert "transcoding segment" in _buf_hard.getvalue()
+    assert len(_info_hard) == 1, _buf_hard.getvalue()
+    assert not list(_Path_top(_hard_dir, "out_av1").glob("_source_h264*"))
+    print("AV1 intermediate transcode render OK")
+else:
+    print("AV1 intermediate check skipped (no libsvtav1 encoder)")
+print("RENDER HARDENING CHECKS PASSED")
 
 
 print("SMOKE TEST PASSED")

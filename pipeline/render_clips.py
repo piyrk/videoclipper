@@ -3,7 +3,7 @@
 render_clips.py — Smart 9:16 rendering with ASS karaoke captions + MediaPipe face tracking.
 Outputs H.264 1080x1920 MP4s to ./final_clips/
 """
-import argparse, json, os, re, shutil, subprocess, sys, time
+import argparse, json, os, queue, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 
 # Ensure ffmpeg is discovered even if environment PATH hasn't refreshed
@@ -789,7 +789,7 @@ def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
                        "crop=1080:960")
         if zoom:
             speaker += "," + _zoom_stage(1080, 960, zoom, ax, ay)
-        speaker += ",fps=30,setsar=1,format=yuv420p"
+        speaker += ",setpts=PTS-STARTPTS,fps=30,setsar=1,format=yuv420p"
         if split_inputs:
             parts.append(f"[0:v]{speaker}[top]")
             seg = (duration or 4.0 * len(split_inputs)) / len(split_inputs)
@@ -815,9 +815,12 @@ def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
             parts.append(
                 "[bt]scale=1080:960:force_original_aspect_ratio=increase,"
                 "crop=1080:960,boxblur=25:5,eq=brightness=-0.08,"
-                "fps=30,setsar=1,format=yuv420p[bottom]")
+                "setpts=PTS-STARTPTS,fps=30,setsar=1,format=yuv420p[bottom]")
+        # shortest=1: vstack must never wait forever on a branch that
+        # stopped producing frames (2026-12-11 stall hardening).
         parts.append(
-            f"[top][bottom]vstack=inputs=2,ass={ass_filter_path}[base]")
+            f"[top][bottom]vstack=inputs=2:shortest=1,"
+            f"ass={ass_filter_path}[base]")
     else:
         # Standard base (same framing as _video_filter's paths),
         # retargeted to [base] so b-roll windows can overlay it.
@@ -990,6 +993,134 @@ def effective_clip_end(words: list, clip_start: float, clip_end: float) -> float
     return clip_end
 
 
+# ─── FFmpeg watchdog ─────────────────────────────────────────────────────────
+# 2026-12-11 incident: on the user's Windows laptop every selected
+# candidate's FFmpeg stalled mid-encode (frame=299 / time=11.64s frozen
+# while elapsed kept climbing) and then exited nonzero ~60 s in, with
+# only progress lines in stderr — no error message at all. The same
+# graph renders fine in the sandbox (H.264 and AV1 sources), so the
+# culprit is machine/source-specific and unprovable from here. What the
+# renderer CAN do: notice a stall quickly instead of burning minutes
+# per candidate, say exactly where it stalled, and let render_all's
+# retry ladder try a simpler graph.
+def _ffmpeg_stall_seconds() -> float:
+    try:
+        return max(5.0, float(os.environ.get(
+            "CLIPPER_FFMPEG_STALL_SECONDS", "75")))
+    except ValueError:
+        return 75.0
+
+
+def _run_ffmpeg(cmd: list, clip_duration: float):
+    """Run FFmpeg with a stall watchdog.
+
+    Returns (returncode, output_text, stall_message_or_None).
+    A stall = the encoded frame count not advancing for
+    CLIPPER_FFMPEG_STALL_SECONDS (default 75 s; a healthy render on a
+    slow laptop still advances frames continuously, just slowly).
+    An absolute cap (clip_duration*25 + 300 s, min 900 s) bounds the
+    pathological cases the frame counter can't see."""
+    stall_after = _ffmpeg_stall_seconds()
+    absolute_cap = max(900.0, clip_duration * 25 + 300)
+    try:
+        absolute_cap = float(os.environ.get(
+            "CLIPPER_FFMPEG_TIMEOUT_SECONDS", absolute_cap))
+    except ValueError:
+        pass
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1)
+    lines: "queue.Queue" = queue.Queue()
+
+    def _reader():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        except Exception:
+            pass
+        finally:
+            lines.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    output_parts = []
+    output_chars = 0
+    last_frame = -1
+    started = last_progress = time.time()
+    stall_message = None
+    while True:
+        try:
+            line = lines.get(timeout=1.0)
+        except queue.Empty:
+            line = ""
+        if line is None:
+            break
+        if line:
+            output_parts.append(line)
+            output_chars += len(line)
+            if output_chars > 400_000:  # keep the tail; progress is chatty
+                joined = "".join(output_parts)[-200_000:]
+                output_parts = [joined]
+                output_chars = len(joined)
+            m = re.search(r"frame=\s*(\d+)", line)
+            if m and int(m.group(1)) > last_frame:
+                last_frame = int(m.group(1))
+                last_progress = time.time()
+        now = time.time()
+        if now - last_progress > stall_after and now - started > stall_after:
+            stall_message = (
+                f"FFmpeg stalled: no new frame for {stall_after:.0f}s "
+                f"(stuck at frame {max(last_frame, 0)}); killed it")
+            proc.kill()
+            break
+        if now - started > absolute_cap:
+            stall_message = (
+                f"FFmpeg exceeded the {absolute_cap:.0f}s render cap "
+                f"(at frame {max(last_frame, 0)}); killed it")
+            proc.kill()
+            break
+    try:
+        returncode = proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        returncode = proc.wait()
+    # Drain whatever the reader collected after the kill/EOF.
+    while True:
+        try:
+            line = lines.get_nowait()
+        except queue.Empty:
+            break
+        if line:
+            output_parts.append(line)
+    return returncode, "".join(output_parts), stall_message
+
+
+# Source codecs that get a pre-transcode to an H.264 intermediate
+# before the main render. Downloads made before the H.264-preference
+# fix can be AV1-in-MP4; some Windows FFmpeg builds hang/crash
+# decoding AV1/VP9 inside a complex filtergraph while handling a
+# plain transcode fine. Only these codecs pay the extra pass.
+TRANSCODE_CODECS = {"av1", "vp9"}
+
+
+def transcode_segment(video_path: str, start: float, duration: float,
+                      out_path: str) -> bool:
+    """Transcode one source segment to an H.264/AAC intermediate.
+    Returns True on success (caller falls back to the original)."""
+    cmd = [FFMPEG_BIN, "-y", "-ss", str(start), "-i", str(video_path),
+           "-t", str(duration), "-map", "0:v:0", "-map", "0:a?",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+           str(out_path)]
+    returncode, output, stall = _run_ffmpeg(cmd, duration)
+    if returncode != 0 or not Path(out_path).exists() \
+            or Path(out_path).stat().st_size == 0:
+        print(f"[Render][WARN] H.264 intermediate transcode failed"
+              f"{': ' + stall if stall else ''} — rendering from the "
+              f"original source instead\n{output[-500:]}")
+        return False
+    return True
+
+
 # ─── FFmpeg Rendering ─────────────────────────────────────────────────────────
 
 def render_clip(video_path: str, ass_rel_path: str, output_path: str,
@@ -1045,12 +1176,17 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
         for path in split_files:
             split_inputs.append(next_input)
             next_input += 1
-            cmd += ["-stream_loop", "-1", "-i", str(path)]
+            # -t bounds the looped input to the clip length: an
+            # unbounded -stream_loop -1 input can starve/deadlock
+            # filtergraph sync when another branch ends first.
+            cmd += ["-stream_loop", "-1", "-t", f"{clip_duration:.3f}",
+                    "-i", str(path)]
     else:
         for moment in broll_moments:
             broll_events.append({**moment, "input_idx": next_input})
             next_input += 1
-            cmd += ["-i", str(moment["path"])]
+            cmd += ["-t", f"{float(moment['duration']):.3f}",
+                    "-i", str(moment["path"])]
     sfx_inputs = []
     for name, _t in sfx_events:
         sfx_inputs.append(next_input)
@@ -1083,9 +1219,12 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
         for i, ((_name, t), input_idx) in enumerate(
                 zip(sfx_events, sfx_inputs)):
             delay_ms = int(round(t * 1000))
+            # apad+atrim bounds every SFX branch to the clip length so
+            # amix never waits on a short/delayed input's EOF.
             audio += (f";[{input_idx}:a]aresample=48000,"
                       f"pan=stereo|c0=c0|c1=c0,"
-                      f"adelay={delay_ms}:all=1,volume={SFX_GAIN}[sfx{i}]")
+                      f"adelay={delay_ms}:all=1,volume={SFX_GAIN},"
+                      f"apad,atrim=0:{clip_duration:.3f}[sfx{i}]")
             labels.append(f"[sfx{i}]")
         audio += (f";{''.join(labels)}amix=inputs={len(labels)}"
                   f":duration=first:dropout_transition=0:normalize=0,"
@@ -1117,9 +1256,10 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
     ]
 
     print(f"[Render] Running FFmpeg for {Path(output_path).name}...")
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
-        print(f"[Render][ERROR] FFmpeg failed:\n{result.stderr[-1000:]}")
+    returncode, output, stall = _run_ffmpeg(cmd, clip_duration)
+    if returncode != 0:
+        print(f"[Render][ERROR] FFmpeg failed"
+              f"{': ' + stall if stall else ''}:\n{output[-1000:]}")
         return False
     print(f"[Render] ✓ Saved → {output_path}")
     return True
@@ -1234,34 +1374,47 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         if hook_overlay and not hook_title.strip():
             print(f"[Render][WARN] Clip {idx} has no hook title — "
                   f"hook overlay skipped for it")
-        ass_content = build_ass_captions(
-            words, start, end,
-            template=caption_template,
-            highlight_colour=highlight_colour,
-            emphasis=caption_emphasis,
-            emoji=caption_emoji,
-            emphasis_colour=emphasis_colour,
-            hook_text=hook_title if hook_overlay else None,
-            cta_text=cta_text if cta_card else None,
-            cta_colour=cta_colour, layout=layout)
 
-        # Write ASS to temp_work so path is clean and relative
-        temp_dir = Path("./temp_work")
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        ass_file = temp_dir / f"_temp_clip{idx}.ass"
-        with open(ass_file, "w", encoding="utf-8") as f:
-            f.write(ass_content)
+        def make_ass(emoji_on, layout_use):
+            return build_ass_captions(
+                words, start, end,
+                template=caption_template,
+                highlight_colour=highlight_colour,
+                emphasis=caption_emphasis,
+                emoji=emoji_on,
+                emphasis_colour=emphasis_colour,
+                hook_text=hook_title if hook_overlay else None,
+                cta_text=cta_text if cta_card else None,
+                cta_colour=cta_colour, layout=layout_use)
+
+        # AV1/VP9 sources: pre-transcode this segment to an H.264
+        # intermediate so the complex graph never decodes AV1/VP9
+        # (2026-12-11 stall hardening; opt out with
+        # CLIPPER_NO_CODEC_TRANSCODE=1). Captions/punch/SFX timing
+        # stays in absolute source time; only the render seek and
+        # face detection switch to the intermediate's 0-based time.
+        render_source, render_start, intermediate = str(video_path), start, None
+        if _codec in TRANSCODE_CODECS and not os.environ.get(
+                "CLIPPER_NO_CODEC_TRANSCODE"):
+            intermediate = output_dir / f"_source_h264_clip{idx}.mp4"
+            print(f"[Render] Source is {_codec} — transcoding segment "
+                  f"to an H.264 intermediate first")
+            if transcode_segment(str(video_path), start, duration,
+                                 str(intermediate)):
+                render_source, render_start = str(intermediate), 0.0
+            else:
+                intermediate = None
 
         # Detect face crop (split layout crops for the 1080x960
         # speaker half; no face there means a centre crop, not blur)
         print(f"[Render] Checking for face tracking...")
         if layout == "split":
-            crop = detect_face_crop(str(video_path), start, duration,
+            crop = detect_face_crop(render_source, render_start, duration,
                                     out_w=1080, out_h=960)
             tracking_mode = ("Split Screen (Face Tracked)" if crop
                              else "Split Screen (Centre Crop)")
         else:
-            crop = detect_face_crop(str(video_path), start, duration)
+            crop = detect_face_crop(render_source, render_start, duration)
             tracking_mode = "MediaPipe Face Tracked" if crop else "Blurred Background Fill (1080x1920)"
         if crop:
             print(f"[Render] Face found at x={crop['x']}, y={crop['y']} — smart crop enabled")
@@ -1284,6 +1437,8 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
                 "tracking_mode": "Existing Render",
                 "score": score
             })
+            if intermediate:
+                intermediate.unlink(missing_ok=True)
             continue
 
         # Series 8 punch-in: keyframes from sentence/pause triggers,
@@ -1328,22 +1483,62 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
             if broll_moments or split_files:
                 print(f"[Render] B-roll: {len(broll_moments)} moment(s), "
                       f"{len(split_files)} split file(s)")
-        ok = render_clip(str(video_path), str(ass_file).replace("\\", "/"),
-                         str(out_path), start, duration, crop,
-                         punch_keyframes=punch_keyframes, anchor=anchor,
-                         video_size=video_size, sfx_events=sfx_events,
-                         progress=(progress_colour, duration)
-                         if progress_bar else None,
-                         layout=layout, broll_moments=broll_moments,
-                         split_files=split_files,
-                         brand_hex=progress_colour,
-                         hook_overlay=hook_overlay)
 
-        # Clean up temp ASS
+        # Retry ladder (2026-12-11): a machine-specific FFmpeg
+        # stall/crash in one part of the graph must not lose the
+        # whole job. Each retry removes one suspect, in order:
+        # caption emoji (libass font fallback), SFX+progress inputs,
+        # then the split graph itself. Every retry is logged; the
+        # summary's tracking_mode says when a fallback produced it.
+        temp_dir = Path("./temp_work")
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        ass_file = temp_dir / f"_temp_clip{idx}.ass"
+        attempts = [("as requested", caption_emoji, sfx_events,
+                     progress_bar, layout, crop)]
+        if caption_emoji:
+            attempts.append(("without caption emoji", False, sfx_events,
+                             progress_bar, layout, crop))
+        if sfx_events or progress_bar:
+            attempts.append(("without SFX/progress inputs", False, None,
+                             False, layout, crop))
+        if layout == "split":
+            attempts.append(("standard-layout fallback", False, None,
+                             False, "standard", None))
+        ok = False
+        for attempt_no, (label, emoji_on, sfx_use, progress_use,
+                         layout_use, crop_use) in enumerate(attempts):
+            if attempt_no:
+                print(f"[Render][WARN] Clip {idx} retry "
+                      f"{attempt_no}: {label}")
+                out_path.unlink(missing_ok=True)
+            with open(ass_file, "w", encoding="utf-8") as f:
+                f.write(make_ass(emoji_on, layout_use))
+            ok = render_clip(render_source,
+                             str(ass_file).replace("\\", "/"),
+                             str(out_path), render_start, duration,
+                             crop_use,
+                             punch_keyframes=punch_keyframes,
+                             anchor=anchor, video_size=video_size,
+                             sfx_events=sfx_use,
+                             progress=(progress_colour, duration)
+                             if progress_use else None,
+                             layout=layout_use,
+                             broll_moments=broll_moments,
+                             split_files=split_files,
+                             brand_hex=progress_colour,
+                             hook_overlay=hook_overlay)
+            if ok:
+                if attempt_no:
+                    tracking_mode += f" (fallback: {label})"
+                break
+
+        # Clean up temp ASS + intermediate
         try:
             ass_file.unlink()
         except Exception:
             pass
+        if intermediate:
+            intermediate.unlink(missing_ok=True)
 
         if ok and out_path.exists():
             size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
