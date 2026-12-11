@@ -1,0 +1,30 @@
+@echo off
+title Universal Clipper Launcher
+cd /d "C:\Users\Piyush Kumar\Desktop\aads"
+
+echo ============================================
+echo   Universal Clipper starting...
+echo   Backend : http://localhost:8000
+echo   Frontend: http://localhost:5173
+echo ============================================
+echo.
+
+set PYTHONUTF8=1
+
+echo Starting backend...
+start "Clipper Backend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\backend"" && set PYTHONUTF8=1 && .venv\Scripts\python -m uvicorn app:app --port 8000"
+
+echo Starting frontend...
+start "Clipper Frontend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\frontend"" && npm run dev"
+
+echo Waiting for servers to wake up...
+timeout /t 6 /nobreak >nul
+
+echo Opening browser...
+start http://localhost:5173
+
+echo.
+echo Done! Two windows are running the servers.
+echo To STOP: close the "Clipper Backend" and "Clipper Frontend" windows.
+echo.
+pause
