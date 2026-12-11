@@ -624,6 +624,25 @@ def _zoom_expr(keyframes: list):
     return expr
 
 
+def probe_video_codec(video_path: str):
+    """Video codec name (e.g. "h264", "av1") via ffprobe, or None."""
+    ffprobe = "ffprobe"
+    if FFMPEG_BIN != "ffmpeg":
+        candidate = Path(FFMPEG_BIN).with_name(
+            Path(FFMPEG_BIN).name.replace("ffmpeg", "ffprobe"))
+        if candidate.exists():
+            ffprobe = str(candidate)
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0",
+             str(video_path)],
+            capture_output=True, text=True, timeout=30)
+        return result.stdout.strip().splitlines()[0] or None
+    except Exception:
+        return None
+
+
 def probe_video_size(video_path: str):
     """(width, height) via ffprobe, or None. Only used by punch-in in
     blur-letterbox mode, where the foreground height must be known."""
@@ -1152,6 +1171,11 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
     elif broll:
         print("[Render][WARN] --broll without --broll-plan — the "
               "renderer does no fetching; rendering without b-roll")
+    # Log the source codec: an AV1/VP9 source is the first suspect when
+    # FFmpeg fails on a machine whose build lacks that decoder.
+    _codec = probe_video_codec(str(video_path))
+    if _codec:
+        print(f"[Render] Source video codec: {_codec}")
     video_size = probe_video_size(str(video_path)) if punch_in else None
     if punch_in and not video_size:
         print("[Render][WARN] Could not probe source size — punch-in will "

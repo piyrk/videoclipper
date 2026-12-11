@@ -346,7 +346,15 @@ template and brand colour, its own workspace and render lock), builds
 thumbnails, and completes the job as a normal `done` job whose clips are
 the selected ones, in pick order. Select on a job that isn't awaiting
 selection returns 409; deleting an awaiting job works like any other
-deletion. In `auto` mode nothing changes: the pipeline runs end-to-end
+deletion. **Recovery:** on backend startup, a review job left `running`
+after scoring (restart/hang) — or one that `failed` during selection
+rendering but still holds `candidates.json`, its source snapshot and
+transcript, with zero rendered clips — is returned to
+`awaiting_selection` automatically, so the user can re-pick and
+re-render without re-downloading or re-transcribing. Jobs that failed
+before scoring (no `candidates.json`) are never resurrected, and
+deleting a job removes it for good. Render failures now include the
+last lines of FFmpeg's stderr in the job error. In `auto` mode nothing changes: the pipeline runs end-to-end
 and renders the top-N, exactly as before Series 5 (monitor- and
 live-created jobs always store `selection_mode: "auto"` explicitly —
 automation never pauses, per the Series 3 design rule).

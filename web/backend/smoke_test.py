@@ -2804,4 +2804,169 @@ assert client.delete(f"/api/jobs/{_trim85_id}").status_code == 204
 print("S8.5 trim OK (flags + plan carried, status recorded)")
 print("SERIES 8 STEP 5 CHECKS PASSED")
 
+# ── Review recovery + render error surfacing (2026-12-11 incident) ──────
+# A review job reached awaiting_selection, every picked candidate failed
+# in FFmpeg, and the error showed only "FFmpeg failed" (the tail picker
+# discarded FFmpeg's stderr). Fixes under test: stderr tail surfacing,
+# _enter_review failure marks the job failed (never stuck running),
+# startup recovery returns failed/stuck review jobs to
+# awaiting_selection, a pipeline that hangs after writing
+# candidates.json is terminated by the watchdog, and the full
+# interactive stack renders through the selection path.
+_tail_rec = backend._render_error_tail(
+    "[Render] Running FFmpeg for x.mp4...\n"
+    "[Render][ERROR] FFmpeg failed:\n"
+    "line one\nDecoder not found for stream 0\n"
+    "Error while opening decoder\n")
+assert "Decoder not found" in _tail_rec, _tail_rec
+assert "FFmpeg failed" not in _tail_rec
+print("render error tail OK (FFmpeg stderr surfaced, not just the header)")
+
+os.environ.pop("GEMINI_API_KEY", None)
+
+
+def _fab_review_job(job_id, status, with_candidates=True, clips=None,
+                    options=None):
+    out_dir = backend.OUTPUTS_DIR / job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if with_candidates:
+        (out_dir / "candidates.json").write_text(_json8.dumps([
+            {"start": 0.0, "end": 6.0, "duration": 6.0, "score": 0.62,
+             "hook_text": "save 5000 money fast"}]), encoding="utf-8")
+    (out_dir / "transcript.json").write_text(
+        _json8.dumps({"words": _words8}), encoding="utf-8")
+    job = {
+        "id": job_id, "source_type": "youtube",
+        "source": "https://www.youtube.com/watch?v=RECOVER0000",
+        "source_path": str(_src8), "video_id": "RECOVER0000",
+        "thumbnail_url": None, "embed_url": None,
+        "status": status, "step": "Rendering",
+        "error": "None of the selected candidates could be rendered.",
+        "created_at": 1700000000.0, "started_at": 1700000000.0,
+        "finished_at": 1700000060.0,
+        "options": options or {"num_clips": 1, "language": None,
+                               "model": "base",
+                               "selection_mode": "review"},
+        "clips": clips or [], "candidates": [],
+    }
+    with backend._store_lock:
+        _jobs = backend._load_jobs()
+        _jobs[job_id] = job
+        backend._save_jobs(_jobs)
+    return job
+
+
+# _enter_review raising must fail the job cleanly, with traceback logged.
+_fab_review_job("smokerecguard", "running")
+_orig_enter_rec = backend._enter_review
+backend._enter_review = lambda jid: (_ for _ in ()).throw(
+    RuntimeError("boom-enter-review"))
+try:
+    assert backend._enter_review_guarded("smokerecguard") is False
+finally:
+    backend._enter_review = _orig_enter_rec
+_job_rec = client.get("/api/jobs/smokerecguard").json()
+assert _job_rec["status"] == "failed", _job_rec
+assert "RuntimeError" in _job_rec["error"]
+assert "boom-enter-review" in _job_rec["error"]
+_log_rec = (backend.LOG_DIR / "smokerecguard.log").read_text(
+    encoding="utf-8")
+assert "boom-enter-review" in _log_rec and "Traceback" in _log_rec
+assert client.delete("/api/jobs/smokerecguard").status_code == 204
+print("enter-review guard OK (exception -> failed + traceback in log)")
+
+# Failed selection-render job recovers to awaiting_selection; jobs
+# without candidates or with clips already rendered are untouched.
+_full_opts_rec = {
+    "num_clips": 1, "language": None, "model": "base",
+    "selection_mode": "review", "focus": "mixed",
+    "caption_template": "bold", "brand_color": "#FFD400",
+    "punch_in": True, "caption_emphasis": True, "caption_emoji": True,
+    "sfx": True, "hook_overlay": True, "progress_bar": True,
+    "cta_card": True, "layout": "split", "broll": False,
+    "thumbnail_style": "bold",
+}
+_fab_review_job("smokerecover1", "failed", options=_full_opts_rec)
+_fab_review_job("smokerecover2", "failed", with_candidates=False)
+_fab_review_job("smokerecover3", "failed", clips=[{
+    "clip_id": "1", "title": "already rendered", "score": 0.5,
+    "duration": 6.0, "filename": "x.mp4", "size_mb": 0.1,
+    "tracking_mode": None}])
+_recovered_rec = backend._recover_stuck_review_jobs()
+assert "smokerecover1" in _recovered_rec, _recovered_rec
+assert "smokerecover2" not in _recovered_rec
+assert "smokerecover3" not in _recovered_rec
+_job_rec = client.get("/api/jobs/smokerecover1").json()
+assert _job_rec["status"] == "awaiting_selection", _job_rec
+assert _job_rec["error"] is None and len(_job_rec["candidates"]) == 1
+assert client.get("/api/jobs/smokerecover2").json()["status"] == "failed"
+assert client.get("/api/jobs/smokerecover3").json()["status"] == "failed"
+print("failed-review recovery OK (re-pick without starting from zero; "
+      "no-candidates/with-clips untouched)")
+
+# Full interactive stack through the SELECTION render path (the exact
+# combination that failed live: split + punch-in + emphasis/emoji +
+# SFX + hook + progress + CTA, Bold template, yellow brand, b-roll off).
+_cand_rec = _job_rec["candidates"][0]
+backend._run_selection_render("smokerecover1", [_cand_rec])
+_job_rec = client.get("/api/jobs/smokerecover1").json()
+assert _job_rec["status"] == "done", _job_rec.get("error")
+assert len(_job_rec["clips"]) == 1
+_clip_rec = _job_rec["clips"][0]
+assert "Split" in (_clip_rec["tracking_mode"] or ""), _clip_rec
+assert (backend.OUTPUTS_DIR / "smokerecover1"
+        / _clip_rec["filename"]).stat().st_size > 10000
+print("selection full-stack render OK (split+punch+sfx+hook+progress+"
+      "cta+emphasis/emoji, Bold/yellow) ->", _clip_rec["tracking_mode"])
+for _jid_rec in ("smokerecover1", "smokerecover2", "smokerecover3"):
+    client.delete(f"/api/jobs/{_jid_rec}")
+
+# Watchdog: pipeline writes candidates.json then hangs in shutdown —
+# the backend terminates it after the grace period and still pauses
+# for selection instead of spinning at "running" forever.
+_FAKE_HANG = """
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+out_dir = Path(args[args.index("--output-dir") + 1])
+out_dir.mkdir(parents=True, exist_ok=True)
+state_file = Path(os.environ["CLIPPER_STATE_FILE"])
+state_file.write_text(json.dumps({
+    "status": "running", "current_step": 3,
+    "step_name": "Scoring complete \\u2014 awaiting selection",
+    "video_id": "hangfake", "video_title": "Hang Fake"}),
+    encoding="utf-8")
+(out_dir / "candidates.json").write_text(json.dumps([
+    {"start": 0.0, "end": 5.0, "duration": 5.0, "score": 0.5,
+     "hook_text": "hang candidate"}]), encoding="utf-8")
+print("[Pipeline] Stopping after scoring", flush=True)
+time.sleep(120)
+"""
+_hang_dir = tempfile.mkdtemp(prefix="fake_hang_pipeline_")
+_hang_path = os.path.join(_hang_dir, "fake_hang.py")
+with open(_hang_path, "w", encoding="utf-8") as _fh:
+    _fh.write(_FAKE_HANG)
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = _hang_path
+_orig_grace_rec = backend._REVIEW_EXIT_GRACE_SECONDS
+backend._REVIEW_EXIT_GRACE_SECONDS = 1.0
+try:
+    r = client.post("/api/jobs", json={
+        "source_type": "youtube",
+        "url": "https://www.youtube.com/watch?v=HANGFAKE000",
+        "options": {"num_clips": 1, "selection_mode": "review"}})
+    assert r.status_code == 202, r.text
+    _hang_id = r.json()["id"]
+    _job_rec = _wait_status(_hang_id, ("awaiting_selection", "failed"),
+                            timeout=60)
+    assert _job_rec["status"] == "awaiting_selection", _job_rec
+    assert len(_job_rec["candidates"]) == 1
+    print("review watchdog OK (hung pipeline terminated, job paused "
+          "for selection)")
+    client.delete(f"/api/jobs/{_hang_id}")
+finally:
+    backend._REVIEW_EXIT_GRACE_SECONDS = _orig_grace_rec
+    os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
+print("REVIEW RECOVERY CHECKS PASSED")
+
+
 print("SMOKE TEST PASSED")

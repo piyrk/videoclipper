@@ -56,7 +56,14 @@ def run_step(label: str, cmd: list) -> bool:
 # the EJS challenge solver, which silently breaks downloads.
 YT_DLP = [sys.executable, "-m", "yt_dlp"]
 
-DL_FORMAT = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+# Prefer H.264 (avc1) explicitly: yt-dlp's default format sorting ranks
+# AV1 above H.264 at the same resolution, and an AV1-in-MP4 download can
+# fail to decode in some FFmpeg builds and in OpenCV/MediaPipe face
+# tracking — every selected candidate then dies with "FFmpeg failed".
+# H.264 decodes everywhere; AV1/VP9 remain fallbacks if no avc1 exists.
+DL_FORMAT = ("bestvideo[height<=1080][ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/"
+             "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
+             "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best")
 
 # Pack C15: seconds of extra footage downloaded on each side of a clip in
 # two-pass mode, so keyframe-aligned section cuts never eat into the clip.

@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 from queue import Queue
@@ -375,6 +376,10 @@ def _step_index_for(raw_label: Optional[str], status: str) -> int:
     if not raw_label:
         return 0 if status == "running" else -1
     label = raw_label.lower()
+    # Before the "complete" check: the review pause label is "Scoring
+    # complete — awaiting selection", which is step 2, not finished.
+    if "awaiting selection" in label:
+        return 2
     if "complete" in label:
         return len(PIPELINE_STEPS)
     if "cleaning" in label or "finaliz" in label:
@@ -1456,13 +1461,81 @@ def _run_job(job_id: str) -> None:
                     text=True, encoding="utf-8", errors="replace",
                 )
                 assert proc.stdout is not None
-                for line in proc.stdout:  # stream to log; poll state file for step
-                    log.write(line)
-                    log.flush()  # keep the tail readable for in-step % parsing
-                    step = _read_pipeline_step(job_id)
-                    if step:
-                        _update_job(job_id, step=step)
-                return_code = proc.wait()
+                # Stream stdout on a side thread and wait on the PROCESS,
+                # not the pipe. Iterating proc.stdout directly blocks
+                # until every process that inherited the pipe closes it —
+                # a lingering grandchild (ffmpeg/yt-dlp helper) can hold
+                # it open long after the pipeline itself exited, which
+                # left a finished review job stuck at "running" with its
+                # candidates.json already written (2026-12-11 incident).
+                _reader_stop = threading.Event()
+
+                def _drain_stdout() -> None:
+                    try:
+                        for line in proc.stdout:
+                            try:
+                                log.write(line)
+                                log.flush()  # keep tail readable for % parsing
+                            except (OSError, ValueError):
+                                pass  # log closed under us after a timeout
+                            if _reader_stop.is_set():
+                                continue  # never overwrite a later step
+                            step = _read_pipeline_step(job_id)
+                            if step:
+                                _update_job(job_id, step=step)
+                    except (OSError, ValueError):
+                        pass
+
+                _reader = threading.Thread(
+                    target=_drain_stdout, daemon=True,
+                    name=f"job-stdout-{job_id}")
+                _reader.start()
+                # Review-mode watchdog: candidates.json is the pipeline's
+                # last act before returning, so if the process is STILL
+                # alive a full grace period after a parseable candidates
+                # file appears, it is hung in shutdown (e.g. waiting on a
+                # non-daemon thread) — terminate it and proceed to the
+                # review pause instead of spinning forever. Review mode
+                # only; auto/long jobs are never touched by this.
+                _candidates_seen_at = None
+                while True:
+                    try:
+                        return_code = proc.wait(timeout=5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not review_split:
+                            continue
+                        _cand = out_dir / "candidates.json"
+                        if not _cand.exists():
+                            continue
+                        if _candidates_seen_at is None:
+                            try:
+                                json.loads(_cand.read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError):
+                                continue  # still being written
+                            _candidates_seen_at = time.time()
+                            continue
+                        if time.time() - _candidates_seen_at < _REVIEW_EXIT_GRACE_SECONDS:
+                            continue
+                        try:
+                            log.write(
+                                "[Backend] Pipeline wrote candidates.json "
+                                "but did not exit within "
+                                f"{_REVIEW_EXIT_GRACE_SECONDS:.0f}s — "
+                                "terminating it and entering review.\n")
+                            log.flush()
+                        except (OSError, ValueError):
+                            pass
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                        return_code = 0  # candidates are the contract
+                        break
+                _reader.join(timeout=5)
+                _reader_stop.set()
         except Exception as exc:  # subprocess failed to even start
             # Keep the last step ("Starting") so the UI can show where it died.
             _update_job(job_id, status="failed", finished_at=time.time(),
@@ -1477,7 +1550,7 @@ def _run_job(job_id: str) -> None:
         # without it (a pipeline that ignored the flag), fall through to
         # the normal completion path.
         if review_split and (out_dir / "candidates.json").exists():
-            _enter_review(job_id)
+            _enter_review_guarded(job_id)
             return
         if review_split:
             # Review was requested but the run rendered end-to-end
@@ -1541,6 +1614,12 @@ def _run_job(job_id: str) -> None:
 # The system observes WHAT KIND of moment each candidate is, ranks
 # accordingly, and — in review mode (the default) — lets the user approve
 # which candidates get rendered. The human is the judge, not the labour.
+
+# Grace period between candidates.json appearing and the pipeline
+# process exiting before the backend treats it as hung in shutdown.
+# Module-level so the smoke test can shrink it.
+_REVIEW_EXIT_GRACE_SECONDS = 60.0
+
 
 def _candidate_count(num_clips: int) -> int:
     """How many candidates a review-mode run asks the scorer for: 3x the
@@ -1739,7 +1818,90 @@ def _enter_review(job_id: str) -> None:
         cand.pop("_excerpt_full", None)
     candidates.sort(key=lambda c: c["final_score"], reverse=True)
     _update_job(job_id, status="awaiting_selection", step="Awaiting selection",
-                candidates=candidates, ai_status=ai_status, error=None)
+                candidates=candidates, ai_status=ai_status, error=None,
+                finished_at=None)
+
+
+def _enter_review_guarded(job_id: str) -> bool:
+    """_enter_review with a safety net: any unexpected exception marks
+    the job failed with a clear error (and the traceback in the job log)
+    instead of killing the worker thread and leaving the job stuck at
+    "running" forever. Returns True when the review pause was entered
+    (or the job was already gone)."""
+    try:
+        _enter_review(job_id)
+        return True
+    except Exception as exc:
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_DIR / f"{job_id}.log", "a", encoding="utf-8") as log:
+                log.write("\n[Backend] _enter_review failed:\n")
+                log.write(traceback.format_exc())
+        except OSError:
+            pass
+        _update_job(
+            job_id, status="failed", finished_at=time.time(),
+            step="Scoring",
+            error=("Could not prepare the review candidates: "
+                   f"{type(exc).__name__}: {exc}"))
+        _notify_job_finished(_get_job(job_id) or {})
+        return False
+
+
+def _is_recoverable_review_job(job: dict) -> bool:
+    """A review job that can be returned to awaiting_selection without
+    re-running the pipeline:
+
+    * "running" left behind by a backend restart/hang after scoring, or
+    * "failed" during selection rendering (2026-12-11: every picked
+      candidate failed in FFmpeg) — the user re-picks and re-renders
+      instead of starting from zero (no re-download/re-transcribe).
+
+    Requires review mode, a non-empty candidates.json, and zero rendered
+    clips. A failed job additionally needs its source snapshot +
+    transcript, or the re-pick could not render anyway. Jobs that failed
+    before scoring have no candidates.json and are never touched;
+    deleted jobs are gone from the store, so nothing resurrects them."""
+    if job.get("status") not in ("running", "failed"):
+        return False
+    if (job.get("options") or {}).get("selection_mode") != "review":
+        return False
+    if job.get("clips"):
+        return False
+    out_dir = OUTPUTS_DIR / job["id"]
+    try:
+        scored = json.loads(
+            (out_dir / "candidates.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(scored, list) or not scored:
+        return False
+    if job.get("status") == "failed":
+        source_path = job.get("source_path")
+        if not source_path or not Path(source_path).exists():
+            return False
+        if not (out_dir / "transcript.json").exists():
+            return False
+    return True
+
+
+def _recover_stuck_review_jobs(job_ids: Optional[list] = None) -> list:
+    """Flip recoverable review jobs (stuck running, or failed during
+    selection rendering) back into awaiting_selection. With no
+    argument, scans the whole job store (the startup path passes the
+    ids it collected). Each job is guarded independently. Returns
+    recovered ids."""
+    if job_ids is None:
+        job_ids = [job["id"] for job in _load_jobs().values()
+                   if _is_recoverable_review_job(job)]
+    recovered = []
+    for job_id in job_ids:
+        job = _get_job(job_id)
+        if job is None or not _is_recoverable_review_job(job):
+            continue
+        if _enter_review_guarded(job_id):
+            recovered.append(job_id)
+    return recovered
 
 
 def _start_clip_tagging(job_id: str) -> None:
@@ -1890,7 +2052,7 @@ def _run_selection_render(job_id: str, selected: list) -> None:
                     or not produced.exists() or produced.stat().st_size == 0):
                 failures.append(
                     f"candidate {cand['candidate_id']}: "
-                    + (_publish_error_tail(output) if output
+                    + (_render_error_tail(output) if output
                        else "the renderer produced no file"))
                 continue
             final_name = (f"{stem}_clip{pos:02d}"
@@ -1924,8 +2086,14 @@ def _run_selection_render(job_id: str, selected: list) -> None:
             _update_job(job_id, broll_status=b_status,
                         broll_message=b_message)
         if not clips:
+            # Keep the first failure's FFmpeg tail in full (the rest are
+            # usually the same error repeated per candidate).
+            detail = failures[0] if failures else ""
+            if len(failures) > 1:
+                detail += (f" (+{len(failures) - 1} more candidate(s) "
+                           "failed the same way)")
             fail("None of the selected candidates could be rendered. "
-                 + "; ".join(failures)[:400])
+                 + detail[:1200])
             return
         # A combined summary keeps the output dir self-describing, in the
         # same shape a full pipeline run leaves behind.
@@ -2126,12 +2294,20 @@ _dispatcher.start()
 
 # On API restart, jobs left mid-flight can never finish (their subprocess is
 # gone) — mark them failed so the UI doesn't spin forever. Queued jobs are
-# re-queued.
+# re-queued. One exception: a review-mode job whose pipeline already wrote
+# candidates.json needs no subprocess to pause for the user's pick, so it is
+# recovered into awaiting_selection below instead of failed. The same
+# recovery covers review jobs that FAILED during selection rendering but
+# still hold candidates + source snapshot + transcript: they return to
+# awaiting_selection so the user can re-pick without starting from zero.
+_recover_review_ids: list = []
 with _store_lock:
     _jobs = _load_jobs()
     _changed = False
     for _job in _jobs.values():
-        if _job["status"] == "running":
+        if _is_recoverable_review_job(_job):
+            _recover_review_ids.append(_job["id"])
+        elif _job["status"] == "running":
             _job.update(status="failed", step=None,
                         error="Backend restarted while the job was running.")
             _changed = True
@@ -2163,6 +2339,11 @@ with _store_lock:
                 _changed = True
     if _changed:
         _save_jobs(_jobs)
+
+if _recover_review_ids:
+    threading.Thread(target=_recover_stuck_review_jobs,
+                     args=(_recover_review_ids,), daemon=True,
+                     name="review-recovery").start()
 
 # ── Optional admin login (Series 4) ──────────────────────────────────────────
 # ONE gate for the whole app, active ONLY when CLIPPER_ADMIN_PASSWORD is
@@ -2653,6 +2834,20 @@ def _publish_text(clip: dict) -> tuple[str, str, str]:
             f"{hook} {DEFAULT_HASHTAGS} #Reels")
 
 
+def _render_error_tail(output: str) -> str:
+    """Useful tail of renderer output for the job error: FFmpeg's own
+    last lines. render_clips prints "[Render][ERROR] FFmpeg failed:\n"
+    followed by the last 1000 chars of FFmpeg stderr — the generic
+    ERROR-line picker discarded exactly that part, leaving users (and
+    us) with a bare "FFmpeg failed" and nothing to act on."""
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    for i, ln in enumerate(lines):
+        if "FFmpeg failed" in ln:
+            tail = lines[i + 1:] or [ln]
+            return " | ".join(tail[-6:])[:700]
+    return " | ".join(lines[-6:])[:700] if lines else "no renderer output"
+
+
 def _publish_error_tail(output: str) -> str:
     """Short human reason from uploader output: prefer an ERROR line,
     else the last non-empty line (a traceback's final line is the
@@ -2924,7 +3119,7 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
         produced = work / entry["filename"] if entry else None
         if (proc.returncode != 0 or produced is None
                 or not produced.exists() or produced.stat().st_size == 0):
-            fail(_publish_error_tail(output) if output
+            fail(_render_error_tail(output) if output
                  else "The renderer produced no file")
             return
 
