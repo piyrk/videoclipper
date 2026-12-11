@@ -33,6 +33,10 @@ export interface JobOptions {
   cta_text: string
   /** Series 8 Step 4 thumbnail design. Classic = Series 2 look. */
   thumbnail_style: 'classic' | 'bold'
+  /** Series 8 Step 5 — Pexels b-roll overlays (needs a free
+   * PEXELS_API_KEY on the backend) and split-screen layout. */
+  broll: boolean
+  layout: 'standard' | 'split'
 }
 
 /** Series 6: the LLM's standalone-short rubric for a candidate —
@@ -206,6 +210,10 @@ export interface Job {
   /** Series 5: scene-tagging outcome —
    * generating | ready | not_configured | failed, or null. */
   ai_status: string | null
+  /** Series 8 Step 5: b-roll fetch outcome —
+   * ready | not_configured | failed, or null when b-roll was off. */
+  broll_status: string | null
+  broll_message: string | null
   /** Series 5: the selection mode that actually ran ('review' | 'auto'
    * | 'auto (two-pass)'), or null for pre-Series-5 records. */
   selection_mode_effective: string | null
@@ -297,6 +305,8 @@ export function createUploadJob(
     cta_card?: boolean
     cta_text?: string
     thumbnail_style?: string
+    broll?: boolean
+    layout?: string
   },
 ): Promise<Job> {
   const form = new FormData()
@@ -321,6 +331,10 @@ export function createUploadJob(
   }
   if (options.thumbnail_style && options.thumbnail_style !== 'classic') {
     form.append('thumbnail_style', options.thumbnail_style)
+  }
+  if (options.broll) form.append('broll', 'true')
+  if (options.layout && options.layout !== 'standard') {
+    form.append('layout', options.layout)
   }
   return request<Job>('/api/jobs', { method: 'POST', body: form })
 }

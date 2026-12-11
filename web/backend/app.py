@@ -65,7 +65,10 @@ LOG_DIR = DATA_DIR / "logs"
 # its own temp_work/ + pipeline_state.json per job) and the clients store.
 WORK_DIR = DATA_DIR / "work"
 CLIENTS_FILE = DATA_DIR / "clients.json"
-for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR, WORK_DIR):
+# Series 8 Step 5: downloaded Pexels b-roll + credits.json provenance
+# manifest, shared across jobs (cache hits need no network/key).
+BROLL_CACHE_DIR = DATA_DIR / "broll_cache"
+for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR, WORK_DIR, BROLL_CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity cap for MVP
@@ -110,6 +113,11 @@ class JobOptions(BaseModel):
     # design with scrim, brand pill and border.
     thumbnail_style: str = Field(default="classic",
                                  pattern="^(classic|bold)$")
+    # Series 8 Step 5 — b-roll stock overlays (Pexels; key only from
+    # the PEXELS_API_KEY env var) and split-screen layout. Same
+    # opt-in rule: default off / standard, automation never enables.
+    broll: bool = False
+    layout: str = Field(default="standard", pattern="^(standard|split)$")
 
 
 class JobCreate(BaseModel):
@@ -304,6 +312,10 @@ class JobOut(BaseModel):
     # back because the run took the two-pass path (which cannot split).
     candidates: list[CandidateOut] = []
     ai_status: Optional[str] = None
+    # Series 8 Step 5: b-roll fetch outcome — ready | not_configured |
+    # failed, or null when b-roll was off / not attempted yet.
+    broll_status: Optional[str] = None
+    broll_message: Optional[str] = None
     selection_mode_effective: Optional[str] = None
 
 
@@ -1282,7 +1294,61 @@ def _interactive_args(opts: dict) -> list:
         cta_text = str(opts.get("cta_text") or "").strip()
         if cta_text and cta_text != "Follow for more":
             extra += ["--cta-text", cta_text[:40]]
+    # Series 8 Step 5 — b-roll flag + split layout. The plan file is
+    # appended separately by whoever prepared it (pipeline for the
+    # main run, backend for review/trim single-clip renders).
+    if opts.get("broll"):
+        extra += ["--broll"]
+    if opts.get("layout") == "split":
+        extra += ["--layout", "split"]
     return extra
+
+
+_broll_module = None
+
+
+def _load_broll_module():
+    """pipeline/broll.py, loaded by path (the backend wraps the
+    pipeline as subprocesses and doesn't import its internals — this
+    one pure planner/fetcher is the exception, so review/trim renders
+    can prepare a plan before invoking the renderer CLI)."""
+    global _broll_module
+    if _broll_module is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "clipper_broll", REPO_ROOT / "pipeline" / "broll.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _broll_module = module
+    return _broll_module
+
+
+def _prepare_broll_plan(opts: dict, clips: list, words: list,
+                        work_dir: Path):
+    """Fetch/plan b-roll for single-clip renders (review selection,
+    trim). Returns (plan_path | None, status | None, message | None).
+    B-roll off → all None and no fetching. Never raises."""
+    if not opts.get("broll"):
+        return None, None, None
+    try:
+        plan, status, message = _load_broll_module().prepare_broll_plan(
+            clips, words, BROLL_CACHE_DIR)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        plan_path = work_dir / "broll_plan.json"
+        plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        return plan_path, status, message
+    except Exception as exc:
+        return None, "failed", f"B-roll planning failed: {exc}"
+
+
+def _worst_broll(outcomes: list):
+    """Worst (status, message) of several plan preparations:
+    failed > not_configured > ready."""
+    rank = {"ready": 0, "not_configured": 1, "failed": 2}
+    outcomes = [o for o in outcomes if o[0]]
+    if not outcomes:
+        return None, None
+    return max(outcomes, key=lambda o: rank.get(o[0], 2))
 
 
 def _run_job(job_id: str) -> None:
@@ -1328,6 +1394,11 @@ def _run_job(job_id: str) -> None:
         cmd += ["--brand-color", opts["brand_color"]]
     # Series 8 interactive options — opt-in flags only (see helper).
     cmd += _interactive_args(opts)
+    if opts.get("broll"):
+        # The pipeline fetches/plans b-roll after scoring; point its
+        # cache at the shared backend cache (per-job workspaces would
+        # otherwise each grow their own).
+        cmd += ["--broll-cache-dir", str(BROLL_CACHE_DIR)]
     # Series 3 insight bias — strictly opt-in per job, and only when the
     # published-clip insights produced a qualifying best pattern. Either
     # condition missing → the flag is absent and scoring is unchanged.
@@ -1416,6 +1487,21 @@ def _run_job(job_id: str) -> None:
             if _state.get("selection_fallback") == "two-pass":
                 _update_job(job_id,
                             selection_mode_effective="auto (two-pass)")
+        # Series 8 Step 5: surface the pipeline's b-roll outcome.
+        if opts.get("broll"):
+            try:
+                broll_state = json.loads(
+                    (out_dir / "broll_status.json").read_text(
+                        encoding="utf-8"))
+                _update_job(job_id,
+                            broll_status=broll_state.get("status"),
+                            broll_message=broll_state.get("message"))
+            except (OSError, json.JSONDecodeError):
+                _update_job(
+                    job_id, broll_status="failed",
+                    broll_message="B-roll was on but the pipeline "
+                                  "reported no b-roll status; clips "
+                                  "rendered without stock footage.")
         clips = _collect_clips(job_id)
         _update_job(job_id, clips=clips)
         # Series 2: snapshot the run's JSONs + source location for the
@@ -1735,6 +1821,14 @@ def _run_selection_render(job_id: str, selected: list) -> None:
         env["PYTHONIOENCODING"] = "utf-8"
         workdir = _prepare_workdir(job_id)
         shutil.rmtree(work_root, ignore_errors=True)
+        # Series 8 Step 5: transcript words for b-roll concept
+        # detection (plan prepared per candidate, before its render).
+        try:
+            transcript_words = json.loads(
+                transcript_path.read_text(encoding="utf-8")).get("words", [])
+        except (OSError, json.JSONDecodeError):
+            transcript_words = []
+        broll_outcomes: list = []
 
         clips: list[dict] = []
         summary_entries: list[dict] = []
@@ -1758,6 +1852,13 @@ def _run_selection_render(job_id: str, selected: list) -> None:
             if opts.get("brand_color"):
                 cmd += ["--brand-color", opts["brand_color"]]
             cmd += _interactive_args(opts)
+            plan_path, b_status, b_message = _prepare_broll_plan(
+                opts, [{"start": cand["start"], "end": cand["end"]}],
+                transcript_words, work)
+            if b_status:
+                broll_outcomes.append((b_status, b_message))
+            if plan_path:
+                cmd += ["--broll-plan", str(plan_path)]
             try:
                 proc = subprocess.run(
                     cmd, cwd=str(workdir), env=env, capture_output=True,
@@ -1813,6 +1914,10 @@ def _run_selection_render(job_id: str, selected: list) -> None:
                 "score": cand["base_score"] / 100.0,
             })
 
+        b_status, b_message = _worst_broll(broll_outcomes)
+        if b_status:
+            _update_job(job_id, broll_status=b_status,
+                        broll_message=b_message)
         if not clips:
             fail("None of the selected candidates could be rendered. "
                  + "; ".join(failures)[:400])
@@ -2310,6 +2415,9 @@ async def create_job(request: Request) -> JobOut:
             cta_text=(str(form["cta_text"])[:40]
                       if form.get("cta_text") else "Follow for more"),
             thumbnail_style=str(form.get("thumbnail_style", "classic")),
+            broll=str(form.get("broll", "")).lower()
+            in ("1", "true", "yes", "on"),
+            layout=str(form.get("layout", "standard")),
         )
         job_id = uuid.uuid4().hex[:12]
         dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
@@ -2764,6 +2872,20 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
             cmd += ["--brand-color", opts["brand_color"]]
         # Trim re-renders honour the job's Series 8 interactive options.
         cmd += _interactive_args(opts)
+        # Series 8 Step 5: re-plan b-roll for the trimmed range.
+        try:
+            transcript_words = json.loads(
+                transcript_path.read_text(encoding="utf-8")).get("words", [])
+        except (OSError, json.JSONDecodeError):
+            transcript_words = []
+        plan_path, b_status, b_message = _prepare_broll_plan(
+            opts, [{"start": new_start, "end": new_end}],
+            transcript_words, work)
+        if b_status:
+            _update_job(job_id, broll_status=b_status,
+                        broll_message=b_message)
+        if plan_path:
+            cmd += ["--broll-plan", str(plan_path)]
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"

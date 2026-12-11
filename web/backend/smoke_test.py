@@ -2378,4 +2378,226 @@ assert _ass_emoji8.count("💰") == 2, _ass_emoji8
 print("S8 polish emoji OK (page-level, max 1/page, off identical)")
 print("SERIES 8 POLISH CHECKS PASSED")
 
+
+# ── Series 8 Step 5: b-roll overlays + split-screen layout ──────────────
+# Opt-in, default off/standard. Pexels is stubbed (no key/network in
+# the sandbox); renders use a generated magenta "stock" clip.
+import broll as _broll85
+
+# A) Options plumbing + split ASS geometry; standard unchanged.
+_opts85 = backend.JobOptions()
+assert (_opts85.broll, _opts85.layout) == (False, "standard")
+assert backend._interactive_args({"broll": True, "layout": "split"}) == [
+    "--broll", "--layout", "split"]
+assert backend._interactive_args({"layout": "standard"}) == []
+_ass_split85 = _rc8.build_ass_captions(
+    _words8, 0, 6, layout="split", cta_text="Follow for more",
+    hook_text="Hook here")
+_style85 = next(l for l in _ass_split85.splitlines()
+                if l.startswith("Style: Default"))
+assert ",15,15,800,1" in _style85, _style85  # captions below the seam
+assert "\\move(540,960,540,900,0,300)" in _ass_split85  # CTA above them
+assert ",60,60,1020,1" in _ass_split85
+assert _rc8.build_ass_captions(_words8, 0, 6) == _ass_off8
+print("S8.5 options/ASS OK (default off/standard, split seam geometry)")
+
+# B) Concept detection: deterministic queries, spacing + cap.
+_words85 = [{"word": w, "start": a, "end": a + 0.4} for w, a in [
+    ("money", 0.5), ("city", 2.0), ("gym", 8.0), ("code", 15.0),
+    ("food", 22.0), ("travel", 29.0), ("paise", 36.0)]]
+_moments85 = _broll85.detect_broll_moments(_words85, 0, 40)
+assert [m["query"] for m in _moments85] == [
+    "money cash", "gym workout", "programming code", "food cooking"], \
+    _moments85  # city skipped (<6s), cap 4
+assert all(b["start"] - a["start"] >= 6
+           for a, b in zip(_moments85, _moments85[1:]))
+assert all(m["duration"] == 2.5 for m in _moments85)
+print("S8.5 concept detection OK (queries, 6s spacing, max 4)")
+
+# C) File choice: smallest >=720p, portrait preferred; else largest.
+_video85 = {"video_files": [
+    {"width": 1920, "height": 1080, "link": "https://x/big.mp4"},
+    {"width": 720, "height": 1280, "link": "https://x/portrait.mp4"},
+    {"width": 540, "height": 960, "link": "https://x/small.mp4"}]}
+assert _broll85.choose_video_file(_video85)["link"].endswith("portrait.mp4")
+assert _broll85.choose_video_file({"video_files": [
+    {"width": 640, "height": 360, "link": "https://x/a.mp4"},
+    {"width": 854, "height": 480, "link": "https://x/b.mp4"}]}
+)["link"].endswith("b.mp4")
+assert _broll85.choose_video_file({"video_files": []}) is None
+print("S8.5 file choice OK (portrait >=720p smallest, fallback largest)")
+
+# D) Stubbed fetch: cache + credits manifest; cache hit needs no
+# network/key; no-key and API-failure degrade gracefully.
+_cache85 = _tmp8 / "broll_cache"
+_calls85 = []
+
+
+def _fetch85(url, headers):
+    _calls85.append((url, headers))
+    assert headers["Authorization"] == "stub-key"
+    return {"videos": [{
+        "id": 4242, "url": "https://www.pexels.com/video/4242/",
+        "user": {"name": "Stub Photographer",
+                 "url": "https://www.pexels.com/@stub"},
+        "video_files": [
+            {"width": 720, "height": 1280,
+             "link": "https://videos.pexels.com/stub.mp4"}]}]}
+
+
+def _download85(url, dest):
+    dest.write_bytes(b"stub stock bytes")
+
+
+_clip85 = [{"start": 0, "end": 10}]
+_words_money85 = [{"word": "money", "start": 1.0, "end": 1.4}]
+_plan85, _status85, _msg85 = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _cache85, api_key="stub-key",
+    fetch_json=_fetch85, download=_download85)
+assert _status85 == "ready" and _msg85 is None, (_status85, _msg85)
+_moment85 = _plan85["clips"][0]["moments"][0]
+assert _moment85["start"] == 1.0 and _moment85["query"] == "money cash"
+assert _Path_top(_moment85["path"]).exists()
+assert _plan85["clips"][0]["split_files"] == [_moment85["path"]]
+_manifest85 = _json8.loads((_cache85 / "credits.json").read_text())
+assert len(_manifest85) == 1, _manifest85
+_entry85 = _manifest85[0]
+assert _entry85["query"] == "money cash" and _entry85["pexels_id"] == 4242
+assert _entry85["photographer"] == "Stub Photographer"
+assert _entry85["page_url"] == "https://www.pexels.com/video/4242/"
+assert "Pexels licence" in _entry85["licence"]
+# Cache hit: fetch must not be called, no key needed.
+_plan85b, _status85b, _ = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _cache85, api_key=None,
+    fetch_json=lambda *a: (_ for _ in ()).throw(AssertionError("network!")),
+    download=_download85)
+assert _status85b == "ready"
+assert _plan85b["clips"][0]["moments"][0]["path"] == _moment85["path"]
+# No key + empty cache -> not_configured, empty plan, no raise.
+os.environ.pop("PEXELS_API_KEY", None)
+_plan85c, _status85c, _msg85c = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _tmp8 / "broll_cache_empty")
+assert _status85c == "not_configured" and "PEXELS_API_KEY" in _msg85c
+assert _plan85c["clips"][0]["moments"] == []
+# API failure -> failed, empty plan, no raise.
+_plan85d, _status85d, _msg85d = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _tmp8 / "broll_cache_fail",
+    api_key="stub-key",
+    fetch_json=lambda *a: (_ for _ in ()).throw(OSError("api down")),
+    download=_download85)
+assert _status85d == "failed" and "api down" in _msg85d
+assert _plan85d["clips"][0]["moments"] == []
+# No concept words -> ready with an explanatory message.
+_, _status85e, _msg85e = _broll85.prepare_broll_plan(
+    _clip85, [{"word": "hello", "start": 1.0, "end": 1.4}], _cache85)
+assert _status85e == "ready" and "No visual concept" in _msg85e
+print("S8.5 fetch/cache OK (manifest, cache hit, no-key, failure)")
+
+# E) Synthetic renders: magenta stock clip; window present only
+# during the moment, border visible, captions intact; split seam,
+# bottom footage, seam captions, CTA; split blur fallback.
+_stock85 = _tmp8 / "stock85.mp4"
+_sp8.run([_ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+          "color=c=magenta:s=1280x720:r=30:d=4", "-c:v", "libx264",
+          "-pix_fmt", "yuv420p", str(_stock85)], check=True)
+_plan_file85 = _tmp8 / "broll_plan85.json"
+_plan_file85.write_text(_json8.dumps({"version": 1, "clips": [{
+    "moments": [{"concept": "money", "query": "money cash",
+                 "word": "money", "start": 1.0, "duration": 2.5,
+                 "path": str(_stock85)}],
+    "split_files": [str(_stock85)]}]}), encoding="utf-8")
+
+
+def _is_magenta85(px):
+    return px[0] > 180 and px[1] < 90 and px[2] > 180
+
+
+_broll_out85 = _render83("broll", ["--broll", "--broll-plan",
+                                   str(_plan_file85), "--hook-overlay"])
+assert not _is_magenta85(_frame83(_broll_out85, 0.5, "broll").getpixel((540, 740)))
+assert _is_magenta85(_frame83(_broll_out85, 2.0, "broll").getpixel((540, 740)))
+assert not _is_magenta85(_frame83(_broll_out85, 4.5, "broll").getpixel((540, 740)))
+_border85 = _frame83(_broll_out85, 2.0, "broll").getpixel((41, 700))
+assert _border85[1] > 90 and _border85[0] < 60, _border85  # emerald border
+_cap85 = _frame83(_broll_out85, 3.0, "broll")
+assert any(sum(_cap85.getpixel((x, y))) > 600
+           for y in range(1400, 1700, 4) for x in range(0, 1080, 4))
+print("S8.5 b-roll overlay OK (window timing, border, captions intact)")
+
+_split_out85 = _render83("split", ["--broll", "--broll-plan",
+                                   str(_plan_file85), "--layout", "split",
+                                   "--hook-overlay", "--progress-bar",
+                                   "--cta-card"])
+_split_frame85 = _frame83(_split_out85, 2.0, "split")
+assert not _is_magenta85(_split_frame85.getpixel((540, 480)))   # speaker
+assert _is_magenta85(_split_frame85.getpixel((540, 1440)))      # footage
+assert not _is_magenta85(_split_frame85.getpixel((200, 955)))   # seam
+assert _is_magenta85(_split_frame85.getpixel((200, 965)))
+_cap_split85 = _frame83(_split_out85, 3.0, "split")
+_bright_ys85 = [y for y in range(960, 1250, 2)
+                if any(sum(_cap_split85.getpixel((x, y))) > 600
+                       for x in range(0, 1080, 4))]
+assert _bright_ys85 and min(_bright_ys85) <= 1200, _bright_ys85[:3]
+_cta_split85 = _frame83(_split_out85, 5.3, "split")
+assert sum(1 for y in range(780, 960, 4) for x in range(150, 930, 4)
+           if _cta_split85.getpixel((x, y))[1] > 90
+           and _cta_split85.getpixel((x, y))[0] < 60) > 200
+_meta85 = _probe8(_split_out85)
+_vid85 = next(st for st in _meta85["streams"]
+              if st["codec_type"] == "video")
+assert (_vid85["width"], _vid85["height"]) == (1080, 1920)
+assert abs(float(_meta85["format"]["duration"]) - 6.0) < 0.2, _meta85
+print("S8.5 split OK (seam 960, footage bottom, seam captions, CTA)")
+
+_blur_out85 = _render83("splitblur", ["--layout", "split"])
+_blur_frame85 = _frame83(_blur_out85, 2.0, "splitblur")
+assert not _is_magenta85(_blur_frame85.getpixel((540, 1440)))
+assert sum(_blur_frame85.getpixel((540, 1440))) < \
+    sum(_blur_frame85.getpixel((540, 480)))  # darkened blur fallback
+print("S8.5 split blur fallback OK (no footage -> blurred source)")
+
+# F) Trim re-renders carry broll/layout flags + a prepared plan, and
+# the job records the b-roll status (no key -> not_configured).
+_trim85_id = "smokeseries85trim"
+_trim85_dir = backend.OUTPUTS_DIR / _trim85_id
+_trim85_dir.mkdir(parents=True, exist_ok=True)
+(_trim85_dir / "transcript.json").write_text(
+    _json8.dumps({"words": _words_money85}), encoding="utf-8")
+_trim85_job = {
+    "id": _trim85_id, "source_type": "upload", "source": "src.mp4",
+    "source_path": str(_src8), "video_id": None, "thumbnail_url": None,
+    "embed_url": None, "status": "done", "step": "Complete",
+    "error": None, "created_at": 1700000000.0,
+    "started_at": 1700000000.0, "finished_at": 1700000060.0,
+    "options": {"num_clips": 1, "language": None, "model": "base",
+                "broll": True, "layout": "split"},
+    "clips": [{"clip_id": "1", "title": "S8.5 trim", "score": 0.5,
+               "duration": 6.0, "filename": "clip1.mp4", "size_mb": 0.1,
+               "tracking_mode": None, "start": 0.0, "end": 6.0}],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs[_trim85_id] = _trim85_job
+    backend._save_jobs(_jobs)
+_captured85 = {}
+_orig_run85 = backend.subprocess.run
+_orig_cache85 = backend.BROLL_CACHE_DIR
+backend.BROLL_CACHE_DIR = _tmp8 / "broll_cache_trim"
+backend.subprocess.run = lambda cmd, **kw: (
+    _captured85.update(cmd=cmd), _FakeProc8())[1]
+try:
+    backend._run_trim(_trim85_id, "1", 0.0, 5.0)
+finally:
+    backend.subprocess.run = _orig_run85
+    backend.BROLL_CACHE_DIR = _orig_cache85
+for _flag85 in ("--broll", "--layout", "split", "--broll-plan"):
+    assert _flag85 in _captured85["cmd"], _captured85
+_job85 = client.get(f"/api/jobs/{_trim85_id}").json()
+assert _job85["broll_status"] == "not_configured", _job85["broll_status"]
+assert _job85["options"]["broll"] is True
+assert _job85["options"]["layout"] == "split"
+assert client.delete(f"/api/jobs/{_trim85_id}").status_code == 204
+print("S8.5 trim OK (flags + plan carried, status recorded)")
+print("SERIES 8 STEP 5 CHECKS PASSED")
+
 print("SMOKE TEST PASSED")

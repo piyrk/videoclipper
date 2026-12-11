@@ -32,6 +32,14 @@ function TagChip({ tags }: { tags: CandidateTags }) {
   )
 }
 
+/** Framing badge label from the renderer's tracking_mode string. */
+function trackingLabel(mode: string): string {
+  if (mode.includes('Split Screen')) return 'Split-screen'
+  if (mode.includes('Face Tracked')) return 'Face tracked'
+  if (mode.includes('Blurred')) return 'Blurred background'
+  return 'Previously rendered'
+}
+
 /** Series 8: small badges for the interactive options a job was
  * created with (punch-in zooms / keyword emphasis / emoji accents).
  * Renders nothing when the job used none — including pre-Series-8
@@ -46,6 +54,8 @@ function InteractiveBadges({ options }: { options: JobOptions }) {
   if (options.progress_bar) badges.push('Progress bar')
   if (options.cta_card) badges.push('CTA card')
   if (options.thumbnail_style === 'bold') badges.push('Bold thumbnail')
+  if (options.broll) badges.push('B-roll overlays')
+  if (options.layout === 'split') badges.push('Split-screen')
   if (badges.length === 0) return null
   return (
     <p className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -715,11 +725,7 @@ function TheaterOverlay({
                   }`}
                   aria-hidden
                 />
-                {clip.tracking_mode.includes('Face Tracked')
-                  ? 'Face tracked'
-                  : clip.tracking_mode.includes('Blurred')
-                    ? 'Blurred background'
-                    : 'Previously rendered'}
+                {trackingLabel(clip.tracking_mode)}
               </span>
             </p>
           )}
@@ -1103,6 +1109,21 @@ export default function JobDetail({ jobId, onBack }: Props) {
             </div>
           )}
 
+          {job.broll_status === 'not_configured' && (
+            <p className="mt-4 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
+              <span className="font-semibold">B-roll setup needed:</span>{' '}
+              {job.broll_message ??
+                'No PEXELS_API_KEY is set on the backend, so clips rendered without stock footage.'}
+            </p>
+          )}
+          {job.broll_status === 'failed' && (
+            <p className="mt-4 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
+              <span className="font-semibold">B-roll unavailable:</span>{' '}
+              {job.broll_message ??
+                'Stock footage could not be fetched; clips rendered without it.'}
+            </p>
+          )}
+
           {job.selection_mode_effective === 'auto (two-pass)' && (
             <p className="mt-4 text-sm text-ink-muted">
               Review was requested, but this run took the two-pass path,
@@ -1275,11 +1296,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
                           }`}
                           aria-hidden
                         />
-                        {clip.tracking_mode.includes('Face Tracked')
-                          ? 'Face tracked'
-                          : clip.tracking_mode.includes('Blurred')
-                            ? 'Blurred background'
-                            : 'Previously rendered'}
+                        {trackingLabel(clip.tracking_mode)}
                       </span>
                     </p>
                   )}

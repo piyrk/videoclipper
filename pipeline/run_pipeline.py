@@ -336,12 +336,53 @@ def caption_args(args) -> list:
         cta_text = getattr(args, "cta_text", None)
         if cta_text and cta_text != "Follow for more":
             extra += ["--cta-text", cta_text]
+    # Series 8 Step 5 — b-roll flag + split layout. The plan file
+    # itself is appended by the render paths below (it is prepared
+    # after scoring, once clip ranges are known).
+    if getattr(args, "broll", False):
+        extra += ["--broll"]
+    if getattr(args, "layout", "standard") == "split":
+        extra += ["--layout", "split"]
     return extra
+
+
+def prepare_broll(clips: list, words: list, cache_dir, plan_path: Path):
+    """Series 8 Step 5: fetch/plan b-roll BEFORE rendering (the
+    renderer does no network). Writes the plan JSON to plan_path and
+    returns (status, message) — ready | not_configured | failed.
+    Never raises: b-roll problems degrade to no footage."""
+    try:
+        import broll as broll_mod
+        plan, status, message = broll_mod.prepare_broll_plan(
+            clips, words, cache_dir)
+    except Exception as exc:  # planner itself broken — still render
+        print(f"[B-roll][WARN] Planning failed ({exc}) — no b-roll")
+        return "failed", f"B-roll planning failed: {exc}"
+    try:
+        plan_path.parent.mkdir(parents=True, exist_ok=True)
+        plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    except OSError as exc:
+        return "failed", f"Could not write the b-roll plan: {exc}"
+    moments = sum(len(c.get("moments") or []) for c in plan["clips"])
+    print(f"[B-roll] Status: {status} · {moments} moment(s) planned"
+          + (f" · {message}" if message else ""))
+    return status, message
+
+
+def write_broll_status(output_dir: Path, status: str, message) -> None:
+    """Job-level b-roll outcome for the web backend to surface."""
+    try:
+        (output_dir / "broll_status.json").write_text(
+            json.dumps({"status": status, "message": message}),
+            encoding="utf-8")
+    except OSError:
+        pass
 
 
 def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
                     output_dir: Path, force: bool = False,
-                    extra_render_args: list = None) -> bool:
+                    extra_render_args: list = None,
+                    broll: bool = False, broll_cache_dir=None) -> bool:
     """Pack C15 render stage: for each scored clip, download only that
     section of the source video, render it with timestamps shifted into
     section-local time, and rename the result to the standard
@@ -359,6 +400,7 @@ def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
     failures = 0
     summary_clips = []
     summary_time = 0.0
+    broll_outcomes = []  # (status, message) per clip, worst wins
 
     for i, clip in enumerate(clips, 1):
         score_str = str(int(clip.get("score", 0) * 100))
@@ -393,6 +435,17 @@ def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
             json.dump(make_section_transcript(transcript, sec_start), f,
                       ensure_ascii=False, indent=2)
 
+        # Series 8 Step 5: plan this section's b-roll (section-local
+        # times) before rendering it.
+        plan_args = []
+        if broll:
+            shifted = make_section_transcript(transcript, sec_start)
+            plan_path = TEMP_DIR / f"{section_stem}.broll_plan.json"
+            broll_outcomes.append(prepare_broll(
+                [make_section_clip(clip, sec_start)],
+                shifted.get("words", []), broll_cache_dir, plan_path))
+            plan_args = ["--broll-plan", str(plan_path)]
+
         run_step(f"Render clip {i} (two-pass section)", [
             sys.executable, str(PIPELINE_DIR / "render_clips.py"),
             "--video", str(section_path),
@@ -400,6 +453,7 @@ def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
             "--transcript", str(section_transcript),
             "--output-dir", str(output_dir),
             *(extra_render_args or []),
+            *plan_args,
         ])
 
         # Genuine success is proven by this call's render_summary.json —
@@ -441,6 +495,11 @@ def render_two_pass(url: str, stem: str, clips: list, transcript_json: Path,
             os.replace(produced, target_path)
         print(f"[Two-Pass] ✓ Clip {i} → {target_name}")
         rendered += 1
+
+    if broll and broll_outcomes:
+        rank = {"ready": 0, "not_configured": 1, "failed": 2}
+        worst = max(broll_outcomes, key=lambda o: rank.get(o[0], 2))
+        write_broll_status(output_dir, worst[0], worst[1])
 
     if summary_clips:
         with open(output_dir / "render_summary.json", "w", encoding="utf-8") as f:
@@ -508,6 +567,17 @@ Examples:
                              "~1.5s. Default off.")
     parser.add_argument("--cta-text", default="Follow for more",
                         help="CTA card text (only with --cta-card).")
+    parser.add_argument("--broll", action="store_true",
+                        help="Series 8, opt-in: Pexels b-roll overlays "
+                             "on concept words (needs PEXELS_API_KEY "
+                             "env var; default off).")
+    parser.add_argument("--layout", default="standard",
+                        choices=["standard", "split"],
+                        help="Series 8: standard 9:16 or split-screen.")
+    parser.add_argument("--broll-cache-dir", default=None,
+                        help="B-roll download cache + credits manifest "
+                             "directory (default: "
+                             "web/backend/data/broll_cache).")
     parser.add_argument("--insight-boost", default=None,
                         choices=["question", "number", "statement"],
                         help="Series 3, opt-in: bias scoring toward candidates whose "
@@ -702,17 +772,33 @@ Examples:
 
     # ── Step 4: Render ────────────────────────────────────────────────────────
     write_state(status="running", current_step=4, step_name="Rendering 9:16 Shorts")
+    broll_cache_dir = (Path(args.broll_cache_dir) if args.broll_cache_dir
+                       else WORKSPACE_DIR / "web" / "backend" / "data"
+                       / "broll_cache")
     if two_pass:
         # Pack C15: download + render one section per clip. Individual
         # failures skip that clip; only "nothing rendered at all" is fatal.
         ok = render_two_pass(args.url, stem, clips, transcript_json,
                              output_dir, force=args.force,
-                             extra_render_args=caption_args(args))
+                             extra_render_args=caption_args(args),
+                             broll=args.broll,
+                             broll_cache_dir=broll_cache_dir)
         if not ok:
             write_state(status="failed", step_name="Rendering failed")
             print("[Pipeline][FATAL] Two-pass rendering produced no clips. Exiting.")
             sys.exit(1)
     else:
+        # Series 8 Step 5: fetch/plan b-roll after scoring, before
+        # rendering; the renderer only receives local paths + timings.
+        plan_args = []
+        if args.broll:
+            with open(transcript_json, encoding="utf-8") as f:
+                words = json.load(f).get("words", [])
+            plan_path = output_dir / "broll_plan.json"
+            status, message = prepare_broll(
+                clips, words, broll_cache_dir, plan_path)
+            write_broll_status(output_dir, status, message)
+            plan_args = ["--broll-plan", str(plan_path)]
         ok = run_step("Render 9:16 Shorts (FFmpeg + MediaPipe)", [
             sys.executable, str(PIPELINE_DIR / "render_clips.py"),
             "--video", str(video_path),
@@ -720,6 +806,7 @@ Examples:
             "--transcript", str(transcript_json),
             "--output-dir", str(output_dir),
             *caption_args(args),
+            *plan_args,
         ])
         if not ok:
             write_state(status="failed", step_name="Rendering failed")

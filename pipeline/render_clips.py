@@ -180,7 +180,8 @@ def _rgb_to_ass_colour(rgb) -> str:
 def build_ass_header(template: str = "classic",
                      highlight_colour: str = HIGHLIGHT_COLOUR,
                      overlay: bool = False,
-                     cta_colour: str = "&H00577804&") -> str:
+                     cta_colour: str = "&H00577804&",
+                     layout: str = "standard") -> str:
     """ASS_HEADER with the Style line parameterised by caption template and
     highlight (brand) colour. With the defaults it returns ASS_HEADER
     unchanged, byte for byte.
@@ -196,13 +197,19 @@ def build_ass_header(template: str = "classic",
     captions); CTA = text on a brand-colour pill (alignment 2,
     MarginV 520 — above the raised caption zone), with the text colour
     chosen by pill luminance (pill_text_rgb) so a light brand colour
-    gets near-black text instead of unreadable white."""
+    gets near-black text instead of unreadable white.
+
+    Series 8 Step 5: layout="split" moves ONLY the caption margin —
+    MarginV 800 puts the caption block's bottom at y=1120, just below
+    the 960 seam — and the CTA style margin to match its raised
+    anchor (see _overlay_events). Standard layout is unchanged."""
     t = CAPTION_TEMPLATES.get(template) or CAPTION_TEMPLATES["classic"]
+    margin_v = 800 if layout == "split" else t['margin_v']
     style = (
         f"Style: Default,Arial Black,{t['fontsize']},&H00FFFFFF,"
         f"{highlight_colour.rstrip('&')},&H00000000,&HAA000000,{t['bold']},"
         f"0,0,0,100,100,0,0,{t['border_style']},{t['outline']},{t['shadow']},"
-        f"2,15,15,{t['margin_v']},1"
+        f"2,15,15,{margin_v},1"
     )
     header = ASS_HEADER.replace(_CLASSIC_STYLE_LINE, style)
     if overlay:
@@ -214,7 +221,8 @@ def build_ass_header(template: str = "classic",
             "&H66000000,&H66000000,-1,0,0,0,100,100,0,0,3,16,0,8,60,60,250,1"
             f"\nStyle: CTA,Arial Black,56,{cta_text},{cta_text},"
             f"{cta_colour.rstrip('&')},{cta_colour.rstrip('&')},"
-            "-1,0,0,0,100,100,0,0,3,18,0,2,60,60,520,1"
+            "-1,0,0,0,100,100,0,0,3,18,0,2,60,60,"
+            f"{1020 if layout == 'split' else 520},1"
             "\n\n[Events]")
     return header
 
@@ -324,9 +332,13 @@ def _wrap_overlay_text(text: str, fontsize: int, max_lines: int = 2) -> str:
     return "\\N".join(lines)
 
 
-def _overlay_events(hook_text, cta_text, duration: float) -> list:
+def _overlay_events(hook_text, cta_text, duration: float,
+                    layout: str = "standard") -> list:
     """ASS Dialogue lines (layer 1, above captions) for the hook overlay
-    and CTA card. Empty list when neither is requested/usable."""
+    and CTA card. Empty list when neither is requested/usable.
+    Split layout: the hook stays in the top zone; the CTA anchor rises
+    to y=900 (bottom of the speaker half) so it stays above the
+    seam-zone captions instead of covering the bottom footage."""
     events = []
     hook = _sanitise_overlay_text(hook_text, 120)
     if hook:
@@ -343,10 +355,12 @@ def _overlay_events(hook_text, cta_text, duration: float) -> list:
         cta_start = (max(0.0, duration - CTA_SECONDS) if duration >= 2.5
                      else duration * 0.55)
         wrapped = _wrap_overlay_text(cta, 56)
+        cta_y = 900 if layout == "split" else 1400
         events.append(
             f"Dialogue: 1,{seconds_to_ass(cta_start)},"
             f"{seconds_to_ass(duration)},CTA,,0,0,0,,"
-            f"{{\\an2\\move(540,1460,540,1400,0,300)\\fad(250,0)}}{wrapped}")
+            f"{{\\an2\\move(540,{cta_y + 60},540,{cta_y},0,300)"
+            f"\\fad(250,0)}}{wrapped}")
     return events
 
 
@@ -356,7 +370,8 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
                        emphasis: bool = False, emoji: bool = False,
                        emphasis_colour: str = None,
                        hook_text: str = None, cta_text: str = None,
-                       cta_colour: str = "&H00577804&") -> str:
+                       cta_colour: str = "&H00577804&",
+                       layout: str = "standard") -> str:
     """
     Build ASS subtitle content with karaoke word-level highlighting.
 
@@ -385,9 +400,10 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
     Neither set = byte-identical output.
     """
     duration = clip_end - clip_start
-    overlay = _overlay_events(hook_text, cta_text, duration)
+    overlay = _overlay_events(hook_text, cta_text, duration, layout=layout)
     header = build_ass_header(template, highlight_colour,
-                              overlay=bool(overlay), cta_colour=cta_colour)
+                              overlay=bool(overlay), cta_colour=cta_colour,
+                              layout=layout)
     groups = _caption_groups(words, clip_start, clip_end)
     if not groups and not overlay:
         return header
@@ -521,12 +537,14 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
     avg_cx = statistics.median(face_xs)
     avg_cy = statistics.median(face_ys)
 
-    if vid_w / vid_h > 9 / 16:
+    # Crop aspect follows the requested output box: 1080x1920 for the
+    # standard layout, 1080x960 for the split-screen speaker half.
+    if vid_w / vid_h > out_w / out_h:
         crop_h = vid_h
-        crop_w = int(vid_h * 9 / 16)
+        crop_w = int(vid_h * out_w / out_h)
     else:
         crop_w = vid_w
-        crop_h = int(vid_w * 16 / 9)
+        crop_h = int(vid_w * out_h / out_w)
 
     crop_x = int(avg_cx - crop_w / 2)
     crop_y = int(avg_cy - crop_h / 2)
@@ -693,9 +711,168 @@ def probe_has_audio(video_path: str) -> bool:
         return False
 
 
+# ─── B-roll overlays + split-screen (Series 8 Step 5, opt-in) ───────────────
+# The renderer receives a PLAN (local file paths + clip-relative
+# timings) prepared before the render by pipeline/broll.py — it never
+# touches the network itself.
+#
+# Standard layout + b-roll: a window overlay in the upper area —
+# content 994x559 (92% of the 1080 width, 16:9) at x=43, y=460 when
+# the hook overlay is on (below the hook pill zone, which ends
+# ~y=430) or y=300 when it is off; a 4 px brand-colour border via
+# pad; fade in/out 0.3 s; a slight Ken Burns zoom (1.03→1.10) across
+# the ~2.5 s moment. Captions (bottom zone), CTA (y=1400) and the
+# progress bar (top edge) are never covered. B-roll is muted —
+# speaker audio continues.
+#
+# Split layout: speaker top half 1080x960 (face-tracked crop, else
+# centre crop; punch-in zooms this half only), bottom half 1080x960
+# cycling the fetched b-roll clips (equal segments, looped inputs),
+# or a blurred zoomed source when no footage is available. In split
+# layout the b-roll fills the bottom half INSTEAD of window overlays.
+# Captions sit just below the seam (ASS MarginV 800), CTA anchor
+# y=900, hook pill stays in the top zone, progress bar top edge.
+BROLL_W, BROLL_H = 994, 559
+BROLL_X = 43
+BROLL_Y_HOOK, BROLL_Y_PLAIN = 460, 300
+
+
+def _zoom_stage(w: int, h: int, zoom: str, ax: float, ay: float) -> str:
+    """scale(eval=frame)+crop zoom stage for a w×h box (see punch-in
+    notes above _video_filter)."""
+    return (f"scale=w='trunc({w}*({zoom})/2)*2'"
+            f":h='trunc({h}*({zoom})/2)*2':eval=frame,"
+            f"crop={w}:{h}:x='({w}*({zoom})-{w})*{ax:.3f}'"
+            f":y='({h}*({zoom})-{h})*{ay:.3f}'")
+
+
+def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
+                          video_size, progress, bar_input,
+                          layout, broll_events, split_inputs,
+                          duration, brand_hex, hook_overlay):
+    """Filter_complex graph for split layout and/or b-roll overlays.
+    Always ends in [outv]; captions are burned into the base before
+    b-roll windows / progress bar are overlaid (their zones never
+    overlap the caption zone)."""
+    ass_filter_path = ass_rel_path.replace("\\", "/")
+    zoom = _zoom_expr(punch_keyframes)
+    ax = min(0.8, max(0.2, anchor[0]))
+    ay = min(0.8, max(0.2, anchor[1]))
+    parts = []
+
+    if layout == "split":
+        # Speaker half (1080x960).
+        if crop:
+            speaker = (f"crop={crop['w']}:{crop['h']}:"
+                       f"{crop['x']}:{crop['y']},scale=1080:960")
+        else:
+            speaker = ("scale=1080:960:force_original_aspect_ratio=increase,"
+                       "crop=1080:960")
+        if zoom:
+            speaker += "," + _zoom_stage(1080, 960, zoom, ax, ay)
+        speaker += ",fps=30,setsar=1,format=yuv420p"
+        if split_inputs:
+            parts.append(f"[0:v]{speaker}[top]")
+            seg = (duration or 4.0 * len(split_inputs)) / len(split_inputs)
+            labels = []
+            for i, idx in enumerate(split_inputs):
+                # Inputs are -stream_loop -1 (render_clip), so a short
+                # stock clip loops to fill its segment.
+                parts.append(
+                    f"[{idx}:v]trim=duration={seg + 0.1:.3f},"
+                    f"setpts=PTS-STARTPTS,fps=30,"
+                    f"scale=1080:960:force_original_aspect_ratio=increase,"
+                    f"crop=1080:960,setsar=1,format=yuv420p[seg{i}]")
+                labels.append(f"[seg{i}]")
+            if len(labels) == 1:
+                parts.append(f"{labels[0]}null[bottom]")
+            else:
+                parts.append(
+                    f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0[bottom]")
+        else:
+            # Blur fallback: blurred, darkened zoom of the source.
+            parts.append("[0:v]split=2[sp][bt]")
+            parts.append(f"[sp]{speaker}[top]")
+            parts.append(
+                "[bt]scale=1080:960:force_original_aspect_ratio=increase,"
+                "crop=1080:960,boxblur=25:5,eq=brightness=-0.08,"
+                "fps=30,setsar=1,format=yuv420p[bottom]")
+        parts.append(
+            f"[top][bottom]vstack=inputs=2,ass={ass_filter_path}[base]")
+    else:
+        # Standard base (same framing as _video_filter's paths),
+        # retargeted to [base] so b-roll windows can overlay it.
+        if crop:
+            chain = (f"crop={crop['w']}:{crop['h']}:"
+                     f"{crop['x']}:{crop['y']},scale=1080:1920")
+            if zoom:
+                chain += "," + _zoom_stage(1080, 1920, zoom, ax, ay)
+            parts.append(f"[0:v]{chain},ass={ass_filter_path}[base]")
+        else:
+            fg_stage = "scale=1080:-2"
+            if zoom and video_size:
+                vid_w, vid_h = video_size
+                fg_h = max(2, int(round(1080 * vid_h / vid_w / 2)) * 2)
+                crop_h = min(fg_h, 1920)
+                fg_stage = (
+                    f"scale=w='trunc(1080*({zoom})/2)*2'"
+                    f":h='trunc({fg_h}*({zoom})/2)*2':eval=frame,"
+                    f"crop=1080:{crop_h}:x='(1080*({zoom})-1080)*0.5'"
+                    f":y='({fg_h}*({zoom})-{crop_h})*0.5'")
+            parts.append("[0:v]split=2[bg][fg]")
+            parts.append(
+                "[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
+                "crop=1080:1920,boxblur=25:5[blurred]")
+            parts.append(f"[fg]{fg_stage}[scaled]")
+            parts.append(
+                f"[blurred][scaled]overlay=(W-w)/2:(H-h)/2,"
+                f"ass={ass_filter_path}[base]")
+
+    current = "base"
+    if layout != "split":
+        y = BROLL_Y_HOOK if hook_overlay else BROLL_Y_PLAIN
+        for i, ev in enumerate(broll_events or []):
+            start, dur = float(ev["start"]), float(ev["duration"])
+            u = (f"min(max((t-{start:.3f})/{dur:.3f}\\,0)\\,1)")
+            parts.append(
+                f"[{ev['input_idx']}:v]trim=duration={dur:.3f},"
+                f"setpts=PTS-STARTPTS+{start:.3f}/TB,fps=30,"
+                f"scale={BROLL_W}:{BROLL_H}:"
+                f"force_original_aspect_ratio=increase,"
+                f"crop={BROLL_W}:{BROLL_H},"
+                # Ken Burns: slow 1.03 -> 1.10 push across the moment.
+                f"scale=w='trunc({BROLL_W}*(1.03+0.07*{u})/2)*2'"
+                f":h='trunc({BROLL_H}*(1.03+0.07*{u})/2)*2':eval=frame,"
+                f"crop={BROLL_W}:{BROLL_H},"
+                f"pad={BROLL_W + 8}:{BROLL_H + 8}:4:4:color=0x{brand_hex},"
+                f"format=yuva420p,"
+                f"fade=t=in:st={start:.3f}:d=0.3:alpha=1,"
+                f"fade=t=out:st={start + max(0.0, dur - 0.3):.3f}"
+                f":d=0.3:alpha=1[broll{i}]")
+            nxt = f"withbroll{i}"
+            parts.append(
+                f"[{current}][broll{i}]overlay={BROLL_X - 4}:{y - 4}"
+                f":enable='between(t,{start:.3f},{start + dur:.3f})'"
+                f":eof_action=pass[{nxt}]")
+            current = nxt
+
+    if progress:
+        colour, prog_duration = progress
+        parts.append(
+            f"[{bar_input}:v]scale=w='max(2,trunc(1080*"
+            f"min(t/{prog_duration:.3f}\\,1)))':h=8:eval=frame[pbar]")
+        parts.append(f"[{current}][pbar]overlay=0:0[outv]")
+    else:
+        parts.append(f"[{current}]null[outv]")
+    return ";".join(parts), True
+
+
 def _video_filter(ass_rel_path: str, crop: dict = None,
                   punch_keyframes: list = None, anchor=(0.5, 0.5),
-                  video_size=None, progress=None, bar_input: int = 1):
+                  video_size=None, progress=None, bar_input: int = 1,
+                  layout: str = "standard", broll_events: list = None,
+                  split_inputs: list = None, duration: float = None,
+                  brand_hex: str = "047857", hook_overlay: bool = False):
     """(filter_string, is_filter_complex) for one clip render.
 
     With no punch keyframes and no progress bar this returns the exact
@@ -707,7 +884,16 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
     duration); the bar is a lavfi colour strip (input `bar_input`,
     added by render_clip) scaled per-frame and overlaid at the top
     edge. drawbox was rejected empirically: its `t` is NOT time, so
-    w='1080*t/DUR' renders full-width from frame one."""
+    w='1080*t/DUR' renders full-width from frame one.
+
+    Series 8 Step 5: split layout and/or b-roll window overlays go
+    through _general_video_filter; standard layout with no b-roll
+    keeps the exact strings below."""
+    if layout == "split" or broll_events:
+        return _general_video_filter(
+            ass_rel_path, crop, punch_keyframes, anchor, video_size,
+            progress, bar_input, layout, broll_events, split_inputs,
+            duration, brand_hex, hook_overlay)
     if progress:
         colour, duration = progress
         bar = (f"[{bar_input}:v]scale=w='max(2,trunc(1080*"
@@ -791,7 +977,10 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
                 clip_start: float, clip_duration: float,
                 crop: dict = None, punch_keyframes: list = None,
                 anchor=(0.5, 0.5), video_size=None,
-                sfx_events: list = None, progress=None):
+                sfx_events: list = None, progress=None,
+                layout: str = "standard", broll_moments: list = None,
+                split_files: list = None, brand_hex: str = "047857",
+                hook_overlay: bool = False):
     """Render a single clip to 1080x1920 MP4 with ASS captions.
     Series 8: `punch_keyframes` (from punch_in_keyframes) adds face-anchored
     punch-in zooms; `progress` is (colour_hex, duration) for the top
@@ -804,9 +993,17 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
     amix normalize=0, and an alimiter ceiling (0.89) guarantees no
     clipping. The speech branch is pinned to 48 kHz stereo only in
     this path (loudnorm internally upsamples; amix needs matching
-    formats)."""
+    formats).
+
+    Series 8 Step 5: `broll_moments` (standard layout window overlays)
+    and `split_files` (split layout bottom-half footage) are local
+    files from the pre-render plan — this function does no network.
+    In split layout the footage fills the bottom half instead of
+    window overlays. All None/standard renders exactly as before."""
 
     sfx_events = sfx_events or []
+    broll_moments = broll_moments or []
+    split_files = split_files or []
     cmd = [
         FFMPEG_BIN, "-y",
         "-ss", str(clip_start),
@@ -820,6 +1017,21 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
         cmd += ["-f", "lavfi", "-i",
                 f"color=c=0x{progress[0]}:s=1080x8:r=30"
                 f":d={clip_duration:.3f}"]
+    # B-roll inputs come after the progress strip, before SFX, so the
+    # filtergraph indices stay deterministic. Split footage loops so a
+    # short stock clip can fill its segment; window overlays play once.
+    broll_events = []
+    split_inputs = []
+    if layout == "split":
+        for path in split_files:
+            split_inputs.append(next_input)
+            next_input += 1
+            cmd += ["-stream_loop", "-1", "-i", str(path)]
+    else:
+        for moment in broll_moments:
+            broll_events.append({**moment, "input_idx": next_input})
+            next_input += 1
+            cmd += ["-i", str(moment["path"])]
     sfx_inputs = []
     for name, _t in sfx_events:
         sfx_inputs.append(next_input)
@@ -835,9 +1047,12 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
     # 1920 px wide on a 1080 px canvas — FFmpeg's centred overlay then
     # cropped ~420 px off the left AND the right, so slide text and the
     # speaker at the frame edges were cut out of every fallback clip.
-    vf, is_complex = _video_filter(ass_rel_path, crop, punch_keyframes,
-                                   anchor, video_size, progress=progress,
-                                   bar_input=bar_input or 1)
+    vf, is_complex = _video_filter(
+        ass_rel_path, crop, punch_keyframes, anchor, video_size,
+        progress=progress, bar_input=bar_input or 1, layout=layout,
+        broll_events=broll_events, split_inputs=split_inputs,
+        duration=clip_duration, brand_hex=brand_hex,
+        hook_overlay=hook_overlay)
     if sfx_events:
         # Audio graph appended to the video graph (forcing
         # filter_complex even on the crop path).
@@ -898,7 +1113,9 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
                punch_in: bool = False, caption_emphasis: bool = False,
                caption_emoji: bool = False, sfx: bool = False,
                hook_overlay: bool = False, progress_bar: bool = False,
-               cta_card: bool = False, cta_text: str = "Follow for more"):
+               cta_card: bool = False, cta_text: str = "Follow for more",
+               broll: bool = False, layout: str = "standard",
+               broll_plan=None):
     # Series 2: resolve the brand colour once; an invalid value is warned
     # about and ignored so a typo can never break a render.
     highlight_colour = hex_to_ass_colour(brand_color) if brand_color else None
@@ -912,11 +1129,29 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
     # built-in orange (distinct from the classic yellow karaoke fill).
     emphasis_colour = highlight_colour if brand_color else EMPHASIS_COLOUR
     if punch_in or caption_emphasis or sfx or hook_overlay \
-            or progress_bar or cta_card:
+            or progress_bar or cta_card or broll or layout == "split":
         print(f"[Render] Interactive: punch-in={punch_in} "
               f"caption-emphasis={caption_emphasis} emoji={caption_emoji} "
               f"sfx={sfx} hook-overlay={hook_overlay} "
-              f"progress-bar={progress_bar} cta-card={cta_card}")
+              f"progress-bar={progress_bar} cta-card={cta_card} "
+              f"broll={broll} layout={layout}")
+    # Series 8 Step 5: the b-roll plan (local paths + timings) is
+    # prepared BEFORE the render by pipeline/broll.py — the renderer
+    # itself never touches the network. --broll without a plan (or
+    # with an unreadable one) renders without footage, with a warning.
+    plan_clips = []
+    if broll_plan:
+        try:
+            plan_data = (json.loads(Path(broll_plan).read_text(
+                encoding="utf-8")) if isinstance(broll_plan, (str, Path))
+                else broll_plan)
+            plan_clips = plan_data.get("clips") or []
+        except Exception as exc:
+            print(f"[Render][WARN] Could not read b-roll plan "
+                  f"({exc}) — rendering without b-roll")
+    elif broll:
+        print("[Render][WARN] --broll without --broll-plan — the "
+              "renderer does no fetching; rendering without b-roll")
     video_size = probe_video_size(str(video_path)) if punch_in else None
     if punch_in and not video_size:
         print("[Render][WARN] Could not probe source size — punch-in will "
@@ -984,7 +1219,7 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
             emphasis_colour=emphasis_colour,
             hook_text=hook_title if hook_overlay else None,
             cta_text=cta_text if cta_card else None,
-            cta_colour=cta_colour)
+            cta_colour=cta_colour, layout=layout)
 
         # Write ASS to temp_work so path is clean and relative
         temp_dir = Path("./temp_work")
@@ -993,12 +1228,21 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         with open(ass_file, "w", encoding="utf-8") as f:
             f.write(ass_content)
 
-        # Detect face crop
+        # Detect face crop (split layout crops for the 1080x960
+        # speaker half; no face there means a centre crop, not blur)
         print(f"[Render] Checking for face tracking...")
-        crop = detect_face_crop(str(video_path), start, duration)
-        tracking_mode = "MediaPipe Face Tracked" if crop else "Blurred Background Fill (1080x1920)"
+        if layout == "split":
+            crop = detect_face_crop(str(video_path), start, duration,
+                                    out_w=1080, out_h=960)
+            tracking_mode = ("Split Screen (Face Tracked)" if crop
+                             else "Split Screen (Centre Crop)")
+        else:
+            crop = detect_face_crop(str(video_path), start, duration)
+            tracking_mode = "MediaPipe Face Tracked" if crop else "Blurred Background Fill (1080x1920)"
         if crop:
             print(f"[Render] Face found at x={crop['x']}, y={crop['y']} — smart crop enabled")
+        elif layout == "split":
+            print(f"[Render] No face detected — split speaker half uses a centre crop")
         else:
             print(f"[Render] No face detected — using blurred-background fill (full frame letterboxed)")
 
@@ -1037,12 +1281,39 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
             emphasis=caption_emphasis, cta=cta_card) if sfx else None)
         if sfx_events:
             print(f"[Render] SFX: {sfx_events}")
+        # This clip's slice of the b-roll plan (aligned by position).
+        # Moments are clamped to the rendered duration (the trailing
+        # trim may have shortened it) and missing files are dropped —
+        # a stale plan can never break a render.
+        clip_plan = plan_clips[idx - 1] if idx - 1 < len(plan_clips) else {}
+        broll_moments, split_files = [], []
+        if broll:
+            for moment in clip_plan.get("moments") or []:
+                m_start = float(moment.get("start") or 0)
+                m_dur = min(float(moment.get("duration") or 0),
+                            duration - m_start)
+                if m_dur < 0.3 or not Path(moment.get("path") or "").exists():
+                    continue
+                broll_moments.append({**moment, "start": m_start,
+                                      "duration": round(m_dur, 3)})
+            split_files = [p for p in clip_plan.get("split_files") or []
+                           if Path(p).exists()]
+            if layout == "split" and not split_files:
+                split_files = list(dict.fromkeys(
+                    m["path"] for m in broll_moments))
+            if broll_moments or split_files:
+                print(f"[Render] B-roll: {len(broll_moments)} moment(s), "
+                      f"{len(split_files)} split file(s)")
         ok = render_clip(str(video_path), str(ass_file).replace("\\", "/"),
                          str(out_path), start, duration, crop,
                          punch_keyframes=punch_keyframes, anchor=anchor,
                          video_size=video_size, sfx_events=sfx_events,
                          progress=(progress_colour, duration)
-                         if progress_bar else None)
+                         if progress_bar else None,
+                         layout=layout, broll_moments=broll_moments,
+                         split_files=split_files,
+                         brand_hex=progress_colour,
+                         hook_overlay=hook_overlay)
 
         # Clean up temp ASS
         try:
@@ -1111,10 +1382,22 @@ if __name__ == "__main__":
                              "for the last ~1.5s (default: off)")
     parser.add_argument("--cta-text", default="Follow for more",
                         help="CTA card text (max 40 chars; only with --cta-card)")
+    parser.add_argument("--broll", action="store_true",
+                        help="Series 8: b-roll stock overlays from a "
+                             "pre-fetched plan (default: off)")
+    parser.add_argument("--layout", default="standard",
+                        choices=["standard", "split"],
+                        help="Series 8: standard 9:16 or split-screen "
+                             "(speaker top, b-roll/blur bottom)")
+    parser.add_argument("--broll-plan", default=None,
+                        help="B-roll plan JSON from pipeline/broll.py "
+                             "(local paths + timings; only with --broll)")
     args = parser.parse_args()
     render_all(args.video, args.clips, args.transcript, args.output_dir,
                caption_template=args.caption_template, brand_color=args.brand_color,
                punch_in=args.punch_in, caption_emphasis=args.caption_emphasis,
                caption_emoji=args.caption_emoji, sfx=args.sfx,
                hook_overlay=args.hook_overlay, progress_bar=args.progress_bar,
-               cta_card=args.cta_card, cta_text=args.cta_text)
+               cta_card=args.cta_card, cta_text=args.cta_text,
+               broll=args.broll, layout=args.layout,
+               broll_plan=args.broll_plan)

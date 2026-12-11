@@ -87,8 +87,9 @@ Job options: `num_clips` (1–25, default 7), `language` (`en` / `hi` / auto),
 `selection_mode` (`review` / `auto`, default `review` — see
 [Smart scene detection](#smart-scene-detection-series-5) below),
 `punch_in`, `caption_emphasis`, `caption_emoji`, `sfx`, `hook_overlay`,
-`progress_bar`, `cta_card` and `cta_text` (Series 8 interactive
-styling — all opt-in, default off; see below). Jobs created by
+`progress_bar`, `cta_card`, `cta_text`, `broll` and `layout`
+(`standard` / `split`) (Series 8 interactive
+styling — all opt-in, default off/standard; see below). Jobs created by
 a monitor or a live session carry an `origin` object and are badged in
 the UI ("Auto · \<channel\>" / "Live · window N").
 
@@ -586,6 +587,52 @@ so the exact typeface depends on the machine. An emoji appears only
 when emoji accents are on, a colour emoji font exists on the machine,
 and the title carries a concept word; otherwise it is skipped
 silently. Trim regeneration honours the job's stored style.
+
+**B-roll overlays** (`broll`, step 5). When a visual concept word is
+spoken — *money, city, gym, code, food, travel, nature, success,
+learn, speak* and the other emoji concepts, Hinglish included — a
+stock-footage window (92% of the frame width, 16:9, thin brand
+border, 0.3 s fades, slight Ken Burns push) pops into the upper area
+for ~2.5 s, below the hook pill when that is on, never covering
+captions, CTA or the progress bar. At most 4 moments per clip, at
+least 6 s apart; the speaker's audio continues (b-roll is muted).
+Footage comes from the **Pexels Videos API** and is fetched/planned
+*before* rendering by `pipeline/broll.py` — the renderer itself only
+receives local file paths + timings and never touches the network.
+Setup is one environment variable, a free key from
+[pexels.com/api](https://www.pexels.com/api/):
+
+```bash
+export PEXELS_API_KEY=<your key>   # env var only — never in chat/code
+uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+Downloads (smallest file at least 720p, portrait preferred) are
+cached in `web/backend/data/broll_cache/`, keyed by query + Pexels
+video id, with a `credits.json` provenance manifest (query, Pexels
+id, photographer, page URL, licence note — Pexels stock is free for
+commercial use with no attribution required; provenance is recorded
+anyway). A cache hit needs no network and no key. **No key or an API
+failure never fails the job**: clips render without the missing
+footage and the job carries `broll_status`
+(`ready` / `not_configured` / `failed`) with a setup note on the job
+page. Honest limits: concept detection is a deterministic word list,
+not understanding — stock relevance varies, and the first real
+Pexels fetch still needs a live key to prove end-to-end (the smoke
+suite stubs the API).
+
+**Split-screen layout** (`layout: "split"`, step 5). Speaker in the
+top half (1080×960, face-tracked crop when available, else centre
+crop; punch-in zooms this half only), bottom half cycling the
+fetched b-roll clips in equal looped segments — or a blurred,
+darkened zoom of the source when b-roll is off or no footage was
+available. In split layout the b-roll fills the bottom half
+*instead of* window overlays. Captions sit just below the seam, the
+CTA pill anchors at the bottom of the speaker half (above the
+captions), the hook pill stays in the top zone and the progress bar
+on the top edge. Keyword emphasis, emoji, SFX and the bold
+thumbnail are unchanged. `standard` (default) is byte-identical to
+before.
 
 ## MVP limits (known, deliberate)
 

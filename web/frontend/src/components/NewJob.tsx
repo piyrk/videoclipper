@@ -51,6 +51,9 @@ export default function NewJob({ onCreated }: Props) {
   const [ctaCard, setCtaCard] = useState(false)
   const [ctaText, setCtaText] = useState('Follow for more')
   const [thumbnailStyle, setThumbnailStyle] = useState<'classic' | 'bold'>('classic')
+  // Series 8 Step 5: b-roll overlays + split-screen layout, opt-in.
+  const [broll, setBroll] = useState(false)
+  const [layout, setLayout] = useState<'standard' | 'split'>('standard')
   const [insights, setInsights] = useState<Insights | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -96,6 +99,8 @@ export default function NewJob({ onCreated }: Props) {
         cta_card: ctaCard,
         cta_text: ctaText.trim() || 'Follow for more',
         thumbnail_style: thumbnailStyle,
+        broll,
+        layout,
       }
       const job =
         mode === 'youtube'
@@ -504,6 +509,46 @@ export default function NewJob({ onCreated }: Props) {
               <span className="mt-0.5 block text-sm font-normal text-ink-muted">
                 Bold picks the strongest face frame and puts a short,
                 huge hook on a brand-colour pill.
+              </span>
+            </div>
+            <label htmlFor="broll" className="flex cursor-pointer items-start gap-2.5">
+              <input
+                id="broll"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={broll}
+                onChange={(e) => setBroll(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">B-roll overlays</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  Stock footage pops in when a visual word is spoken —
+                  money, city, gym, code… Needs a free Pexels API key
+                  set on the backend (PEXELS_API_KEY).
+                </span>
+              </span>
+            </label>
+            <div>
+              <label htmlFor="layout" className="text-sm font-medium">
+                Layout
+              </label>
+              <select
+                id="layout"
+                value={layout}
+                onChange={(e) =>
+                  setLayout(e.target.value as 'standard' | 'split')
+                }
+                className="field mt-1 w-full"
+              >
+                <option value="standard">Standard — full-frame 9:16</option>
+                <option value="split">
+                  Split-screen — speaker top, b-roll bottom
+                </option>
+              </select>
+              <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                Split puts the speaker in the top half and looping
+                b-roll (or a blurred backdrop) below, captions on the
+                seam.
               </span>
             </div>
           </div>
