@@ -273,7 +273,20 @@ class FrameSampler:
                 return False
             self._cv2 = cv2
             self._cap = cap
-            self._mesh = mp.solutions.face_mesh.FaceMesh(
+            solutions = getattr(mp, "solutions", None)
+            if solutions is None:
+                try:
+                    from mediapipe.python import solutions
+                except Exception:
+                    print("[VisualSignals][WARN] mediapipe legacy "
+                          "solutions API unavailable (removed in "
+                          "newer mediapipe) — expression signal off. "
+                          'For FaceMesh: pip install '
+                          '"mediapipe==0.10.21"')
+                    self._broken = True
+                    cap.release()
+                    return False
+            self._mesh = solutions.face_mesh.FaceMesh(
                 static_image_mode=True, max_num_faces=1,
                 refine_landmarks=False, min_detection_confidence=0.5)
             return True

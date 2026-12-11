@@ -978,7 +978,10 @@ def _detect_largest_face(img) -> Optional[tuple]:
         import numpy as np
 
         rgb = np.asarray(img.convert("RGB"))
-        with mp.solutions.face_detection.FaceDetection(
+        solutions = getattr(mp, "solutions", None)
+        if solutions is None:
+            from mediapipe.python import solutions
+        with solutions.face_detection.FaceDetection(
                 model_selection=1, min_detection_confidence=0.5) as det:
             results = det.process(rgb)
         best = None

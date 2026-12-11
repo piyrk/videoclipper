@@ -3087,6 +3087,53 @@ if "libsvtav1" in _enc_hard:
     print("AV1 intermediate transcode render OK")
 else:
     print("AV1 intermediate check skipped (no libsvtav1 encoder)")
+
+# Truncated/gapped intermediate detection + corrupt-AV1 recovery
+# (2026-12-11 second live failure: plain AV1 transcode exited 0 with
+# a ~12 s hole in the video stream; every render graph froze there).
+_trunc_inter = os.path.join(_hard_dir, "inter_truncated.mp4")
+_sp8.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+          "-i", "testsrc2=size=640x360:rate=30:duration=3",
+          "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+          "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt",
+          "yuv420p", "-c:a", "aac", _trunc_inter], check=True)
+_ok_t, _info_t, _reason_t = _rc8.validate_intermediate(_trunc_inter, 8.0)
+assert not _ok_t and "truncated" in _reason_t, (_info_t, _reason_t)
+print("truncated intermediate rejected OK ->", _reason_t)
+if "libsvtav1" in _enc_hard:
+    _corrupt_av1 = os.path.join(_hard_dir, "src_av1_corrupt.mp4")
+    _data_c = bytearray(open(_hard_av1, "rb").read())
+    for _i in range(int(len(_data_c) * 0.45), int(len(_data_c) * 0.80)):
+        _data_c[_i] = 0
+    open(_corrupt_av1, "wb").write(_data_c)
+    # Plain (legacy) transcode of the corrupt segment must NOT pass
+    # validation — that silent pass was the live bug.
+    _plain_inter = os.path.join(_hard_dir, "inter_plain.mp4")
+    _sp8.run(["ffmpeg", "-y", "-v", "error", "-ss", "0",
+              "-i", _corrupt_av1, "-t", "6", "-map", "0:v:0",
+              "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+              "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac",
+              _plain_inter], check=False)
+    _ok_p, _info_p, _reason_p = _rc8.validate_intermediate(
+        _plain_inter, 6.0)
+    assert not _ok_p, (_info_p, _reason_p)
+    print("gapped/truncated plain transcode rejected OK ->", _reason_p)
+    # Full render from the corrupt AV1 source recovers via fps-fill.
+    _buf_c = _io_hard.StringIO()
+    with _ctx_hard.redirect_stdout(_buf_c):
+        _info_c = _rc8.render_all(
+            _corrupt_av1, _hard_clips, _hard_transcript,
+            os.path.join(_hard_dir, "out_corrupt_av1"),
+            caption_template="bold", brand_color="#FFFF00",
+            punch_in=True, caption_emphasis=True, caption_emoji=True,
+            sfx=True, hook_overlay=True, progress_bar=True,
+            cta_card=True, layout="split")
+    assert "Intermediate transcode" in _buf_c.getvalue(), _buf_c.getvalue()
+    assert len(_info_c) == 1, _buf_c.getvalue()
+    print("corrupt AV1 recovery render OK")
+else:
+    print("corrupt AV1 recovery check skipped (no libsvtav1 encoder)")
+
 print("RENDER HARDENING CHECKS PASSED")
 
 

@@ -3,7 +3,10 @@ yt-dlp-ejs
 faster-whisper
 av==13.1.0
 opencv-python
-mediapipe
+# Legacy mp.solutions (face_detection/face_mesh) was removed from
+# newer mediapipe releases; 0.10.21 is the last line known to ship
+# it. Code degrades to OpenCV Haar / no expression signal without it.
+mediapipe==0.10.21
 google-api-python-client
 google-auth-oauthlib
 instagrapi

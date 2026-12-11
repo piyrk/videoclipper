@@ -460,6 +460,20 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
 
 # ─── Face Detection (MediaPipe) ───────────────────────────────────────────────
 
+_mediapipe_warned = False
+
+
+def _warn_mediapipe_solutions_once():
+    global _mediapipe_warned
+    if _mediapipe_warned:
+        return
+    _mediapipe_warned = True
+    print("[Render][WARN] mediapipe legacy solutions API unavailable "
+          "(removed in newer mediapipe) — using OpenCV Haar face "
+          "detection instead. For MediaPipe face tracking: "
+          'pip install "mediapipe==0.10.21"')
+
+
 def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080, out_h=1920) -> dict:
     """
     Sample frames across the whole clip segment and find the dominant face
@@ -469,10 +483,26 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
     """
     try:
         import cv2
-        import mediapipe as mp
     except Exception as e:
-        print(f"[Render][WARN] MediaPipe import issue: {e}")
+        print(f"[Render][WARN] OpenCV import issue: {e} — no face "
+              f"detection, centre/blur fallback")
         return None
+    # Legacy mp.solutions was removed from newer mediapipe releases
+    # (user's laptop, 2026-12-11: "module 'mediapipe' has no attribute
+    # 'solutions'"). Try both import paths; if neither exists, fall
+    # back to OpenCV Haar below instead of silently losing face
+    # tracking. Pin for the legacy API: mediapipe==0.10.21.
+    mp_face = None
+    try:
+        import mediapipe as mp
+        mp_face = getattr(getattr(mp, "solutions", None),
+                          "face_detection", None)
+        if mp_face is None:
+            from mediapipe.python.solutions import face_detection as mp_face
+    except Exception:
+        mp_face = None
+    if mp_face is None:
+        _warn_mediapipe_solutions_once()
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -500,24 +530,47 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
     # talking-head video with slides routinely fell through to the blur
     # fallback even though a real face was on screen.
     try:
-        mp_face = mp.solutions.face_detection
-        with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
-            for t in sample_times:
-                cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    continue
-                frames_read += 1
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = detector.process(rgb)
-                if results.detections:
-                    frames_with_face += 1
-                    for det in results.detections:
-                        bbox = det.location_data.relative_bounding_box
-                        cx = (bbox.xmin + bbox.width / 2) * vid_w
-                        cy = (bbox.ymin + bbox.height / 2) * vid_h
-                        face_xs.append(cx)
-                        face_ys.append(cy)
+        if mp_face is not None:
+            with mp_face.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
+                for t in sample_times:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+                    ret, frame = cap.read()
+                    if not ret or frame is None:
+                        continue
+                    frames_read += 1
+                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    results = detector.process(rgb)
+                    if results.detections:
+                        frames_with_face += 1
+                        for det in results.detections:
+                            bbox = det.location_data.relative_bounding_box
+                            cx = (bbox.xmin + bbox.width / 2) * vid_w
+                            cy = (bbox.ymin + bbox.height / 2) * vid_h
+                            face_xs.append(cx)
+                            face_ys.append(cy)
+        else:
+            # Haar cascade fallback (ships with opencv-python): less
+            # accurate than MediaPipe, far better than centre crop.
+            cascade = cv2.CascadeClassifier(
+                cv2.data.haarcascades
+                + "haarcascade_frontalface_default.xml")
+            if cascade.empty():
+                print("[Render][WARN] Haar cascade unavailable — "
+                      "centre/blur fallback")
+            else:
+                for t in sample_times:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+                    ret, frame = cap.read()
+                    if not ret or frame is None:
+                        continue
+                    frames_read += 1
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    faces = cascade.detectMultiScale(gray, 1.1, 5)
+                    if len(faces):
+                        frames_with_face += 1
+                        for x, y, fw, fh in faces:
+                            face_xs.append(x + fw / 2)
+                            face_ys.append(y + fh / 2)
     except Exception as e:
         print(f"[Render][WARN] Face detection error: {e}")
     finally:
@@ -1102,23 +1155,200 @@ def _run_ffmpeg(cmd: list, clip_duration: float):
 TRANSCODE_CODECS = {"av1", "vp9"}
 
 
+def _ffprobe_bin() -> str:
+    if FFMPEG_BIN != "ffmpeg":
+        candidate = Path(FFMPEG_BIN).with_name(
+            Path(FFMPEG_BIN).name.replace("ffmpeg", "ffprobe"))
+        if candidate.exists():
+            return str(candidate)
+    return "ffprobe"
+
+
+def probe_stream_info(path: str) -> dict:
+    """ffprobe stream/format info as a dict ({} on any failure)."""
+    try:
+        result = subprocess.run(
+            [_ffprobe_bin(), "-v", "error", "-show_entries",
+             "stream=codec_type,codec_name,duration,avg_frame_rate,"
+             "r_frame_rate,nb_frames:format=duration",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60)
+        return json.loads(result.stdout or "{}")
+    except Exception:
+        return {}
+
+
+def _stream_duration(info: dict, codec_type: str):
+    for stream in info.get("streams") or []:
+        if stream.get("codec_type") == codec_type:
+            try:
+                return float(stream["duration"])
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
+
+
+def probe_video_pts_stats(path: str):
+    """(packet_count, last_pts, max_pts_gap) for the video stream, or
+    None. A big pts gap = the decoder dropped a chunk of frames and
+    preserved timestamps (corrupt AV1 segment): the file's duration
+    still looks right, but complex filtergraphs stall at the gap
+    while audio keeps encoding — the 2026-12-11 live failure, where
+    every retry froze at output ~12 s. Container/video duration
+    alone cannot see this; packet pts can."""
+    try:
+        result = subprocess.run(
+            [_ffprobe_bin(), "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+             str(path)],
+            capture_output=True, text=True, timeout=120)
+        pts = sorted(float(line) for line in result.stdout.splitlines()
+                     if line.strip() and line.strip() != "N/A")
+    except Exception:
+        return None
+    if not pts:
+        return None
+    max_gap = max((b - a for a, b in zip(pts, pts[1:])), default=0.0)
+    return len(pts), pts[-1], max_gap
+
+
+def validate_intermediate(path: str, expected_duration: float):
+    """(ok, info, reason) for an H.264 intermediate. ok requires an
+    h264 video stream whose own duration covers the clip (audio/
+    container duration does NOT count — a truncated video stream
+    under full-length audio is exactly what stalls renders) and no
+    video pts gap > 0.5 s."""
+    info = {"video_duration": None, "audio_duration": None,
+            "max_pts_gap": None, "packets": None}
+    p = Path(path)
+    if not p.exists() or p.stat().st_size == 0:
+        return False, info, "file missing/empty"
+    probe = probe_stream_info(path)
+    video = next((st for st in probe.get("streams") or []
+                  if st.get("codec_type") == "video"), None)
+    if video is None:
+        return False, info, "no video stream"
+    if video.get("codec_name") != "h264":
+        return False, info, f"video codec is {video.get('codec_name')}"
+    info["video_duration"] = _stream_duration(probe, "video")
+    info["audio_duration"] = _stream_duration(probe, "audio")
+    stats = probe_video_pts_stats(path)
+    if stats:
+        info["packets"], last_pts, info["max_pts_gap"] = stats
+        if info["video_duration"] is None:
+            info["video_duration"] = last_pts
+    if info["video_duration"] is None:
+        return False, info, "video duration unprobeable"
+    if info["video_duration"] < expected_duration - 0.5:
+        return False, info, (
+            f"video stream truncated: {info['video_duration']:.2f}s "
+            f"< {expected_duration:.2f}s clip")
+    if info["max_pts_gap"] is not None and info["max_pts_gap"] > 0.5:
+        return False, info, (
+            f"video pts gap {info['max_pts_gap']:.2f}s "
+            f"(decoder dropped frames)")
+    return True, info, "ok"
+
+
+def _probe_fps(path: str) -> float:
+    """Source frame rate clamped to 24–60 (30 default) for the
+    fps-fill transcode."""
+    info = probe_stream_info(path)
+    for stream in info.get("streams") or []:
+        if stream.get("codec_type") != "video":
+            continue
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            try:
+                num, den = str(stream.get(key, "")).split("/")
+                fps = float(num) / float(den)
+                if 1 < fps <= 240:
+                    return min(60.0, max(24.0, round(fps)))
+            except (ValueError, ZeroDivisionError):
+                continue
+    return 30.0
+
+
 def transcode_segment(video_path: str, start: float, duration: float,
-                      out_path: str) -> bool:
+                      out_path: str):
     """Transcode one source segment to an H.264/AAC intermediate.
-    Returns True on success (caller falls back to the original)."""
-    cmd = [FFMPEG_BIN, "-y", "-ss", str(start), "-i", str(video_path),
-           "-t", str(duration), "-map", "0:v:0", "-map", "0:a?",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-           str(out_path)]
-    returncode, output, stall = _run_ffmpeg(cmd, duration)
-    if returncode != 0 or not Path(out_path).exists() \
-            or Path(out_path).stat().st_size == 0:
-        print(f"[Render][WARN] H.264 intermediate transcode failed"
-              f"{': ' + stall if stall else ''} — rendering from the "
-              f"original source instead\n{output[-500:]}")
-        return False
-    return True
+
+    Returns (status, usable_video_duration):
+      "ok"      — validated intermediate at out_path, full length
+      "partial" — best intermediate is gap-free but shorter than the
+                  clip (>= 3 s); caller clamps the clip to it rather
+                  than stalling/failing on the original
+      "failed"  — nothing usable; caller falls back to the original
+
+    Every strategy's output is probed (video-stream duration + pts
+    gaps) before it is trusted: the 2026-12-11 live failure was an
+    AV1 segment whose plain transcode exited 0 with a ~12 s hole in
+    the video stream, and every render graph then froze at the hole.
+    The fps filter forces CFR output, duplicating the last frame
+    across decoder-dropped spans so no hole survives."""
+    fps = _probe_fps(video_path)
+    encode = ["-map", "0:v:0", "-map", "0:a?",
+              "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+              "-avoid_negative_ts", "make_zero"]
+    robust_in = ["-err_detect", "ignore_err",
+                 "-fflags", "+discardcorrupt+genpts"]
+    pre = min(15.0, start)
+    strategies = [
+        ("input-seek+fps-fill",
+         [FFMPEG_BIN, "-y", *robust_in, "-ss", str(start),
+          "-i", str(video_path), "-t", str(duration),
+          "-vf", f"fps={fps:g}", *encode]),
+        ("hybrid-seek+fps-fill",
+         [FFMPEG_BIN, "-y", *robust_in, "-ss", str(start - pre),
+          "-i", str(video_path), "-ss", str(pre), "-t", str(duration),
+          "-vf", f"fps={fps:g}", *encode]),
+        ("input-seek plain",
+         [FFMPEG_BIN, "-y", "-ss", str(start), "-i", str(video_path),
+          "-t", str(duration), *encode]),
+    ]
+    best = None  # (video_duration, tmp_path, info)
+    for name, cmd in strategies:
+        tmp_path = f"{out_path}.try.mp4"
+        returncode, output, stall = _run_ffmpeg(
+            [*cmd, tmp_path], duration)
+        ok, info, reason = validate_intermediate(tmp_path, duration)
+        print(f"[Render] Intermediate transcode ({name}): "
+              f"rc={returncode}"
+              f"{' stall=' + stall if stall else ''} "
+              f"video={info['video_duration']}s "
+              f"audio={info['audio_duration']}s "
+              f"packets={info['packets']} "
+              f"max_pts_gap={info['max_pts_gap']}s -> {reason}")
+        if ok and returncode == 0:
+            os.replace(tmp_path, out_path)
+            return "ok", info["video_duration"]
+        # Keep the longest gap-free attempt as a partial fallback.
+        if info["video_duration"] and (info["max_pts_gap"] or 0) <= 0.5 \
+                and (best is None
+                     or info["video_duration"] > best[0]):
+            if best:
+                Path(best[1]).unlink(missing_ok=True)
+            keep = f"{out_path}.best.mp4"
+            os.replace(tmp_path, keep)
+            best = (info["video_duration"], keep, info)
+        else:
+            Path(tmp_path).unlink(missing_ok=True)
+            if output.strip():
+                print(f"[Render] Transcode ({name}) output tail:\n"
+                      f"{output[-500:]}")
+    if best and best[0] >= 3.0:
+        os.replace(best[1], out_path)
+        print(f"[Render][WARN] H.264 intermediate is partial: "
+              f"{best[0]:.2f}s of video for a {duration:.2f}s clip — "
+              f"rendering the shorter clip instead of stalling on "
+              f"the original")
+        return "partial", best[0]
+    if best:
+        Path(best[1]).unlink(missing_ok=True)
+    print("[Render][WARN] H.264 intermediate transcode failed every "
+          "strategy — rendering from the original source instead "
+          "(may stall if its decoder is the problem)")
+    return "failed", None
 
 
 # ─── FFmpeg Rendering ─────────────────────────────────────────────────────────
@@ -1156,6 +1386,10 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
     split_files = split_files or []
     cmd = [
         FFMPEG_BIN, "-y",
+        # Tolerate corrupt packets in the source instead of dying /
+        # stalling on them (2026-12-11 AV1 incident).
+        "-err_detect", "ignore_err",
+        "-fflags", "+discardcorrupt",
         "-ss", str(clip_start),
         "-i", video_path,
     ]
@@ -1394,14 +1628,25 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         # stays in absolute source time; only the render seek and
         # face detection switch to the intermediate's 0-based time.
         render_source, render_start, intermediate = str(video_path), start, None
+        tracking_mode_note = ""
         if _codec in TRANSCODE_CODECS and not os.environ.get(
                 "CLIPPER_NO_CODEC_TRANSCODE"):
             intermediate = output_dir / f"_source_h264_clip{idx}.mp4"
             print(f"[Render] Source is {_codec} — transcoding segment "
                   f"to an H.264 intermediate first")
-            if transcode_segment(str(video_path), start, duration,
-                                 str(intermediate)):
+            _tc_status, _tc_usable = transcode_segment(
+                str(video_path), start, duration, str(intermediate))
+            if _tc_status in ("ok", "partial"):
                 render_source, render_start = str(intermediate), 0.0
+                if _tc_status == "partial" and _tc_usable \
+                        and _tc_usable < duration:
+                    # Source video itself is damaged past this point;
+                    # a shorter finished clip beats a stalled render.
+                    # make_ass/punch/SFX below all read the clamped
+                    # end/duration.
+                    end = start + _tc_usable
+                    duration = _tc_usable
+                    tracking_mode_note = " (partial source)"
             else:
                 intermediate = None
 
@@ -1416,6 +1661,7 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         else:
             crop = detect_face_crop(render_source, render_start, duration)
             tracking_mode = "MediaPipe Face Tracked" if crop else "Blurred Background Fill (1080x1920)"
+        tracking_mode += tracking_mode_note
         if crop:
             print(f"[Render] Face found at x={crop['x']}, y={crop['y']} — smart crop enabled")
         elif layout == "split":
