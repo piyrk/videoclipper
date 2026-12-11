@@ -12,7 +12,7 @@ echo.
 set PYTHONUTF8=1
 
 echo Starting backend...
-start "Clipper Backend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\backend"" && set PYTHONUTF8=1 && .venv\Scripts\python -m uvicorn app:app --port 8000"
+start "Clipper Backend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\backend"" && set "PYTHONUTF8=1" && .venv\Scripts\python -m uvicorn app:app --port 8000"
 
 echo Starting frontend...
 start "Clipper Frontend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\frontend"" && npm run dev"
