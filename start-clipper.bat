@@ -10,6 +10,9 @@ echo ============================================
 echo.
 
 set PYTHONUTF8=1
+rem GPU libraries for Whisper (installed via pip into the backend venv).
+rem Harmless if absent - transcription then falls back to CPU automatically.
+set "PATH=C:\Users\Piyush Kumar\Desktop\aads\web\backend\.venv\Lib\site-packages\nvidia\cublas\bin;C:\Users\Piyush Kumar\Desktop\aads\web\backend\.venv\Lib\site-packages\nvidia\cudnn\bin;%PATH%"
 
 echo Starting backend...
 start "Clipper Backend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\backend"" && set "PYTHONUTF8=1" && .venv\Scripts\python -m uvicorn app:app --port 8000"
