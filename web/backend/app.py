@@ -2340,10 +2340,10 @@ with _store_lock:
     if _changed:
         _save_jobs(_jobs)
 
-if _recover_review_ids:
-    threading.Thread(target=_recover_stuck_review_jobs,
-                     args=(_recover_review_ids,), daemon=True,
-                     name="review-recovery").start()
+# NOTE: the recovery thread is started at the very END of this module.
+# Starting it here races module import: _enter_review uses helpers
+# defined further down (e.g. _clip_transcript_excerpt), which do not
+# exist yet while this top-level block runs -> NameError on recovery.
 
 # ── Optional admin login (Series 4) ──────────────────────────────────────────
 # ONE gate for the whole app, active ONLY when CLIPPER_ADMIN_PASSWORD is
@@ -4247,3 +4247,10 @@ _FRONTEND_DIST = BACKEND_DIR.parent / "frontend" / "dist"
 if _FRONTEND_DIST.is_dir():
     app.mount("/", StaticFiles(directory=str(_FRONTEND_DIST), html=True),
               name="frontend")
+
+
+# ── Review-job recovery (started last, after every def exists) ─────────────
+if _recover_review_ids:
+    threading.Thread(target=_recover_stuck_review_jobs,
+                     args=(_recover_review_ids,), daemon=True,
+                     name="review-recovery").start()
