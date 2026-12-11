@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiUrl, clipFileUrl, generateText, getJob, publishClip, refreshStats, selectCandidates, trimClip, updateClipText } from '../api'
-import type { CandidateTags, Clip, Job, PublishPlatform } from '../api'
+import type { CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
 import Waveform from './Waveform'
@@ -29,6 +29,31 @@ function TagChip({ tags }: { tags: CandidateTags }) {
     <span className="rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900">
       {CATEGORY_LABELS[tags.category] ?? tags.category} · {tags.score}
     </span>
+  )
+}
+
+/** Series 8: small badges for the interactive options a job was
+ * created with (punch-in zooms / keyword emphasis / emoji accents).
+ * Renders nothing when the job used none — including pre-Series-8
+ * jobs whose stored options lack the keys. */
+function InteractiveBadges({ options }: { options: JobOptions }) {
+  const badges: string[] = []
+  if (options.punch_in) badges.push('Punch-in zooms')
+  if (options.caption_emphasis) badges.push('Keyword emphasis')
+  if (options.caption_emphasis && options.caption_emoji) badges.push('Emoji accents')
+  if (badges.length === 0) return null
+  return (
+    <p className="mt-2 flex flex-wrap items-center gap-1.5">
+      {badges.map((label) => (
+        <span
+          key={label}
+          className="inline-flex items-center gap-1.5 rounded-full bg-brand-100 px-2.5 py-1 font-mono text-[11px] font-medium text-brand-800"
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-brand-700" aria-hidden />
+          {label}
+        </span>
+      ))}
+    </p>
   )
 }
 
@@ -693,6 +718,7 @@ function TheaterOverlay({
               </span>
             </p>
           )}
+          <InteractiveBadges options={job.options} />
           {clip.tags && (
             <p className="mt-2 flex flex-wrap items-center gap-1.5">
               <TagChip tags={clip.tags} />
@@ -1252,6 +1278,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
                       </span>
                     </p>
                   )}
+                  <InteractiveBadges options={job.options} />
                   {clip.tags && (
                     <p className="mt-2 flex flex-wrap items-center gap-1.5">
                       <TagChip tags={clip.tags} />

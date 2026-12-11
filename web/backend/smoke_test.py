@@ -1736,4 +1736,204 @@ assert r.status_code == 204
 print("S6 performance row OK (outcome label joins the publish row's key)")
 print("SERIES 6 CHECKS PASSED")
 
+
+# ── Series 8: interactive clips (punch-in zooms + keyword emphasis) ─────
+# All three toggles are opt-in, default off; off must be byte-identical.
+import json as _json8
+import subprocess as _sp8
+import sys as _sys8
+import tempfile as _tf8
+
+_sys8.path.insert(0, str(backend.REPO_ROOT / "pipeline"))
+import render_clips as _rc8
+
+# A) Options plumbing: defaults off, flag mapping, stored on the job.
+_opts8 = backend.JobOptions()
+assert (_opts8.punch_in, _opts8.caption_emphasis, _opts8.caption_emoji) == (False, False, False)
+assert backend._interactive_args({}) == []
+assert backend._interactive_args({"punch_in": True}) == ["--punch-in"]
+assert backend._interactive_args({"caption_emoji": True}) == []  # needs emphasis
+assert backend._interactive_args(
+    {"punch_in": True, "caption_emphasis": True, "caption_emoji": True}
+) == ["--punch-in", "--caption-emphasis", "--caption-emoji"]
+print("S8 options OK (default off, emoji gated on emphasis)")
+
+# B) ASS emphasis: off = byte-identical to the classic baseline (hardcoded
+# expected output), on = exactly one pop per page, strongest word wins.
+_words8 = [{"word": w, "start": a, "end": b} for w, a, b in [
+    ("This", 0.0, 0.3), ("secret", 0.3, 0.7), ("trick", 0.7, 1.0),
+    ("works.", 1.0, 1.4),
+    ("You", 2.2, 2.5), ("save", 2.5, 2.8), ("5000", 2.8, 3.2),
+    ("money", 3.2, 3.6), ("fast.", 3.6, 4.0),
+    ("save", 4.2, 4.5), ("money", 4.5, 4.9), ("today", 4.9, 5.3),
+    ("please.", 5.3, 5.7),
+]]
+_ass_off8 = _rc8.build_ass_captions(_words8, 0, 6)
+assert _ass_off8 == _rc8.build_ass_captions(
+    _words8, 0, 6, emphasis=False, emoji=False)
+assert "\\fscx" not in _ass_off8
+_expected8 = (
+    "Dialogue: 0,0:00:00.00,0:00:01.39,Default,,0,0,0,,"
+    "{\\k30}This {\\k40\\c&H0000FFFF&}secret{\\c&H00FFFFFF&} "
+    "{\\k30\\c&H0000FFFF&}trick{\\c&H00FFFFFF&} {\\k39}works.")
+assert _expected8 in _ass_off8, _ass_off8
+_ass_on8 = _rc8.build_ass_captions(_words8, 0, 6, emphasis=True)
+# One pop per caption page (3 pages), accent colour on the chosen words:
+# page 1 "secret" (power), page 2 "5000" (number beats money), page 3 "money".
+assert _ass_on8.count("\\fscx132") == 3, _ass_on8
+assert "\\c&H0000A5FF&" in _ass_on8  # default orange accent
+assert "5000{" in _ass_on8 and "money{" in _ass_on8
+# Emoji only with the sub-toggle, appended after the concept word.
+assert "💰" not in _ass_on8
+_ass_emoji8 = _rc8.build_ass_captions(_words8, 0, 6, emphasis=True, emoji=True)
+assert "money 💰{" in _ass_emoji8, _ass_emoji8
+# Brand colour becomes the accent when set; templates still work.
+_ass_brand8 = _rc8.build_ass_captions(
+    _words8, 0, 6, template="bold", emphasis=True,
+    emphasis_colour=_rc8.hex_to_ass_colour("#047857"))
+assert "SECRET" in _ass_brand8 and "\\c&H00577804&" in _ass_brand8
+print("S8 ASS emphasis OK (off byte-identical, 1 pop/page, emoji gated)")
+
+# C) Punch-in keyframes: sentence + pause triggers, min hold, alternating.
+_kf8 = _rc8.punch_in_keyframes(_words8, 0, 6)
+assert _kf8 == [(0.0, 1.0), (2.2, 1.2), (4.2, 1.0)], _kf8
+_words8b = [{"word": w, "start": a, "end": b} for w, a, b in [
+    ("One.", 0.0, 0.4), ("Two", 0.5, 0.8), ("three.", 0.8, 1.2),
+    ("Four", 2.0, 2.4), ("five.", 2.4, 2.8), ("Six", 4.0, 4.4),
+    ("seven", 4.4, 4.8), ("eight.", 4.8, 5.2), ("Nine", 6.5, 6.9),
+    ("ten", 6.9, 7.3)]]
+_kf8b = _rc8.punch_in_keyframes(_words8b, 0, 8)
+assert [z for _, z in _kf8b] == [1.0, 1.2, 1.0, 1.2], _kf8b
+assert all(b[0] - a[0] >= 1.2 for a, b in zip(_kf8b, _kf8b[1:]))
+print("S8 keyframes OK (triggers, min hold, alternating 1.0/1.2)")
+
+# D) Filtergraph: off = exact pre-Series-8 strings; on = zoom stage with
+# captions still burned last, in output space.
+_vf_off8, _cx8 = _rc8._video_filter(
+    "x.ass", {"x": 1, "y": 2, "w": 405, "h": 720})
+assert (_vf_off8, _cx8) == ("crop=405:720:1:2,scale=1080:1920,ass=x.ass", False)
+_vf_blur8, _cx8 = _rc8._video_filter("x.ass", None)
+assert _cx8 and "[fg]scale=1080:-2[scaled]" in _vf_blur8
+_vf_on8, _ = _rc8._video_filter(
+    "x.ass", {"x": 1, "y": 2, "w": 405, "h": 720}, _kf8b, (0.5, 0.4), (1280, 720))
+assert "eval=frame" in _vf_on8 and _vf_on8.endswith("ass=x.ass"), _vf_on8
+print("S8 filtergraph OK (off identical, on = zoom then captions)")
+
+# E) Synthetic renders: grid + red marker + sine audio. Blur mode via the
+# real CLI (no face in a synthetic frame), face-crop mode via render_clip
+# with a fabricated crop. Zoom must move the marker's size, not its centre.
+_tmp8 = _Path_top(_tf8.mkdtemp(prefix="clipper_s8_"))
+_src8 = _tmp8 / "src.mp4"
+_sp8.run([_ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+          "color=c=0x204060:s=1280x720:r=30:d=6", "-f", "lavfi", "-i",
+          "sine=frequency=440:d=6", "-vf",
+          "drawgrid=w=80:h=80:t=4:c=white,"
+          "drawbox=x=600:y=320:w=80:h=80:color=red:t=fill",
+          "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+          "-shortest", str(_src8)], check=True)
+(_tmp8 / "transcript.json").write_text(
+    _json8.dumps({"words": _words8}), encoding="utf-8")
+(_tmp8 / "clips.json").write_text(
+    _json8.dumps([{"start": 0, "end": 6, "score": 0.9}]), encoding="utf-8")
+_proc8 = _sp8.run(
+    [_sys8.executable, str(backend.REPO_ROOT / "pipeline" / "render_clips.py"),
+     "--video", str(_src8), "--clips", str(_tmp8 / "clips.json"),
+     "--transcript", str(_tmp8 / "transcript.json"),
+     "--output-dir", str(_tmp8 / "out"),
+     "--punch-in", "--caption-emphasis", "--caption-emoji"],
+    cwd=str(_tmp8), capture_output=True, text=True,
+    encoding="utf-8", errors="replace", timeout=300)
+assert _proc8.returncode == 0, (_proc8.stdout + _proc8.stderr)[-800:]
+_out8 = next((_tmp8 / "out").glob("*.mp4"))
+
+
+def _probe8(path):
+    out = _sp8.run(["ffprobe", "-v", "error", "-show_entries",
+                    "stream=width,height,codec_type", "-show_entries",
+                    "format=duration", "-of", "json", str(path)],
+                   capture_output=True, text=True, check=True).stdout
+    return _json8.loads(out)
+
+
+def _red_bbox8(video, at):
+    frame = _tmp8 / f"frame_{at}.png"
+    _sp8.run([_ffmpeg, "-y", "-v", "error", "-ss", str(at), "-i", str(video),
+              "-frames:v", "1", str(frame)], check=True)
+    im = _Image.open(frame).convert("RGB")
+    pts = [(x, y) for y in range(0, im.height, 2) for x in range(0, im.width, 2)
+           if im.getpixel((x, y))[0] > 180 and im.getpixel((x, y))[1] < 90]
+    xs = [q[0] for q in pts]
+    return im.size, min(xs), max(xs)
+
+
+_meta8 = _probe8(_out8)
+_vid8 = next(st for st in _meta8["streams"] if st["codec_type"] == "video")
+assert (_vid8["width"], _vid8["height"]) == (1080, 1920), _meta8
+assert any(st["codec_type"] == "audio" for st in _meta8["streams"])
+assert abs(float(_meta8["format"]["duration"]) - 6.0) < 0.2, _meta8
+_, _x0, _x1 = _red_bbox8(_out8, 1)   # before the 2.2 s trigger: zoom 1.0
+_, _y0, _y1 = _red_bbox8(_out8, 3)   # after: zoomed in 1.2x
+assert (_y1 - _y0) > (_x1 - _x0) * 1.1, ((_x0, _x1), (_y0, _y1))
+assert abs((_y0 + _y1) / 2 - (_x0 + _x1) / 2) <= 16  # centre anchored
+print("S8 synthetic blur render OK (1080x1920, audio, zoom in, anchored)")
+
+# Face-crop path directly (fabricated crop around the marker).
+_ass8 = _tmp8 / "cap.ass"
+_ass8.write_text(_ass_emoji8, encoding="utf-8")
+_face_out8 = _tmp8 / "face.mp4"
+assert _rc8.render_clip(
+    str(_src8), str(_ass8), str(_face_out8), 0, 6,
+    crop={"x": 437, "y": 0, "w": 405, "h": 720,
+          "vid_w": 1280, "vid_h": 720, "cx": 640, "cy": 360},
+    punch_keyframes=_kf8, anchor=(0.5, 0.5), video_size=(1280, 720))
+_, _x0, _x1 = _red_bbox8(_face_out8, 1)
+_, _y0, _y1 = _red_bbox8(_face_out8, 3)
+assert (_y1 - _y0) > (_x1 - _x0) * 1.1, ((_x0, _x1), (_y0, _y1))
+assert abs((_y0 + _y1) / 2 - (_x0 + _x1) / 2) <= 16
+print("S8 synthetic face-crop render OK (zoom in, face anchored)")
+
+# F) Trim re-renders honour the job's stored interactive options.
+_trim8_id = "smokeseries8trim"
+_trim8_dir = backend.OUTPUTS_DIR / _trim8_id
+_trim8_dir.mkdir(parents=True, exist_ok=True)
+(_trim8_dir / "transcript.json").write_text('{"words": []}', encoding="utf-8")
+_trim8_job = {
+    "id": _trim8_id, "source_type": "upload", "source": "src.mp4",
+    "source_path": str(_src8), "video_id": None, "thumbnail_url": None,
+    "embed_url": None, "status": "done", "step": "Complete", "error": None,
+    "created_at": 1700000000.0, "started_at": 1700000000.0,
+    "finished_at": 1700000060.0,
+    "options": {"num_clips": 1, "language": None, "model": "base",
+                "punch_in": True, "caption_emphasis": True,
+                "caption_emoji": True},
+    "clips": [{"clip_id": "1", "title": "S8 trim", "score": 0.5,
+               "duration": 6.0, "filename": "clip1.mp4", "size_mb": 0.1,
+               "tracking_mode": None, "start": 0.0, "end": 6.0}],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs[_trim8_id] = _trim8_job
+    backend._save_jobs(_jobs)
+_captured8 = {}
+
+
+class _FakeProc8:
+    stdout = ""
+    stderr = "stubbed"
+    returncode = 1
+
+
+_orig_run8 = backend.subprocess.run
+backend.subprocess.run = lambda cmd, **kw: (
+    _captured8.update(cmd=cmd), _FakeProc8())[1]
+try:
+    backend._run_trim(_trim8_id, "1", 0.0, 5.0)
+finally:
+    backend.subprocess.run = _orig_run8
+for _flag8 in ("--punch-in", "--caption-emphasis", "--caption-emoji"):
+    assert _flag8 in _captured8["cmd"], _captured8
+assert client.delete(f"/api/jobs/{_trim8_id}").status_code == 204
+print("S8 trim OK (re-render carries the job's interactive flags)")
+print("SERIES 8 CHECKS PASSED")
+
 print("SMOKE TEST PASSED")

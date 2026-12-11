@@ -85,7 +85,9 @@ Job options: `num_clips` (1–25, default 7), `language` (`en` / `hi` / auto),
 (Series 3 scoring bias — opt-in, default off; see below), `focus`
 (`mixed` / `comedy` / `educational`, default `mixed`) and
 `selection_mode` (`review` / `auto`, default `review` — see
-[Smart scene detection](#smart-scene-detection-series-5) below). Jobs created by
+[Smart scene detection](#smart-scene-detection-series-5) below),
+`punch_in`, `caption_emphasis` and `caption_emoji` (Series 8 interactive
+styling — all opt-in, default off; see below). Jobs created by
 a monitor or a live session carry an `origin` object and are badged in
 the UI ("Auto · \<channel\>" / "Live · window N").
 
@@ -480,6 +482,47 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 
 Unset = completely silent no-op. A failed notification never affects the
 job — it is best-effort only.
+
+## Interactive clips (Series 8, step 1)
+
+Three per-job styling toggles in the New Job form's **Interactive**
+group — all **opt-in, default off**, and automation (monitors, live
+windows) never enables them. With all three off, renders and caption
+files are byte-identical to before. Trim re-renders and review-mode
+selection renders honour the job's stored toggles. Finished clips show
+small badges for whichever toggles the job used.
+
+**Punch-in zooms** (`punch_in`). The frame eases between 1.0× and
+1.2× on sentence starts and after pauses of ~0.6 s or more (word
+timestamps; minimum 1.2 s between changes, 0.25 s smoothstep ease).
+The zoom is anchored on the tracked face centre when face tracking is
+active, so the speaker stays put while the frame breathes; in
+blur-letterbox mode the foreground zooms around its centre and the
+blurred backdrop stays still. Captions are burned after the zoom, in
+output space, so they are never cropped. (The scorer's reaction signal
+is a per-clip boolean without a timestamp, so it cannot place zooms —
+triggers are sentence/pause only.)
+
+**Keyword emphasis** (`caption_emphasis`). In each caption page, the
+single strongest keyword scale-pops (to 132%, settling back over
+~230 ms, timed to when the word is spoken) in an accent colour — the
+job's brand colour when one is set, otherwise a built-in orange kept
+distinct from the classic yellow karaoke fill. Candidates, strongest
+first: numbers/percentages/amounts, a small curated power-word list
+(English + Hinglish: *secret, never, mistake, kabhi, galti, sach, …*),
+ALL-CAPS words, mid-sentence Capitalised words, then emoji-concept
+words. At most one word per caption page pops, so it stays special.
+Works with all three caption templates.
+
+**Emoji accents** (`caption_emoji`, only with keyword emphasis). A
+curated emoji is appended after concept words (*money* 💰, *fire* 🔥,
+*time* ⏰, *growth* 📈, *warning* ⚠️, *love* ❤️, *idea* 💡, *check* ✅,
+plus Hinglish equivalents). **Honest caveat:** whether the emoji
+renders in colour depends on a colour-emoji font on the machine doing
+the rendering (Windows ships Segoe UI Emoji; libass may still draw it
+monochrome or as a box on systems without one) — which is exactly why
+this is a separate default-off toggle. Try one clip before enabling it
+for a batch.
 
 ## MVP limits (known, deliberate)
 

@@ -19,6 +19,11 @@ export interface JobOptions {
   /** Series 5: 'review' pauses after scoring for a human pick (the
    * default); 'auto' renders the top-N end-to-end. */
   selection_mode: 'review' | 'auto'
+  /** Series 8 interactive clips — opt-in per job, default off.
+   * caption_emoji only takes effect with caption_emphasis. */
+  punch_in: boolean
+  caption_emphasis: boolean
+  caption_emoji: boolean
 }
 
 /** Series 6: the LLM's standalone-short rubric for a candidate —
@@ -274,6 +279,9 @@ export function createUploadJob(
     client_id?: string | null
     focus?: string
     selection_mode?: string
+    punch_in?: boolean
+    caption_emphasis?: boolean
+    caption_emoji?: boolean
   },
 ): Promise<Job> {
   const form = new FormData()
@@ -286,6 +294,9 @@ export function createUploadJob(
   if (options.client_id) form.append('client_id', options.client_id)
   if (options.focus) form.append('focus', options.focus)
   if (options.selection_mode) form.append('selection_mode', options.selection_mode)
+  if (options.punch_in) form.append('punch_in', 'true')
+  if (options.caption_emphasis) form.append('caption_emphasis', 'true')
+  if (options.caption_emoji) form.append('caption_emoji', 'true')
   return request<Job>('/api/jobs', { method: 'POST', body: form })
 }
 

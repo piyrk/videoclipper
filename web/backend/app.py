@@ -92,6 +92,12 @@ class JobOptions(BaseModel):
     # no selection_mode key and are treated as "auto" (see _run_job).
     focus: str = Field(default="mixed", pattern="^(mixed|comedy|educational)$")
     selection_mode: str = Field(default="review", pattern="^(review|auto)$")
+    # Series 8 interactive clips — strictly opt-in per job, default off
+    # (automation never enables them). caption_emoji only takes effect
+    # together with caption_emphasis.
+    punch_in: bool = False
+    caption_emphasis: bool = False
+    caption_emoji: bool = False
 
 
 class JobCreate(BaseModel):
@@ -943,6 +949,23 @@ def _generate_thumbnails(job_id: str) -> None:
         _update_job(job_id, clips=clips)
 
 
+def _interactive_args(opts: dict) -> list:
+    """Series 8 interactive flags for the pipeline / renderer, shared by
+    the main run, review-selection renders and trim re-renders so every
+    render of a job honours the options it was created with. All three
+    are opt-in and default off — with none set this returns [] and the
+    invocation is byte-identical to before. caption_emoji is only
+    passed together with caption_emphasis."""
+    extra = []
+    if opts.get("punch_in"):
+        extra += ["--punch-in"]
+    if opts.get("caption_emphasis"):
+        extra += ["--caption-emphasis"]
+        if opts.get("caption_emoji"):
+            extra += ["--caption-emoji"]
+    return extra
+
+
 def _run_job(job_id: str) -> None:
     job = _get_job(job_id)
     if job is None:
@@ -984,6 +1007,8 @@ def _run_job(job_id: str) -> None:
         cmd += ["--caption-template", opts["caption_template"]]
     if opts.get("brand_color"):
         cmd += ["--brand-color", opts["brand_color"]]
+    # Series 8 interactive options — opt-in flags only (see helper).
+    cmd += _interactive_args(opts)
     # Series 3 insight bias — strictly opt-in per job, and only when the
     # published-clip insights produced a qualifying best pattern. Either
     # condition missing → the flag is absent and scoring is unchanged.
@@ -1411,6 +1436,7 @@ def _run_selection_render(job_id: str, selected: list) -> None:
                 cmd += ["--caption-template", opts["caption_template"]]
             if opts.get("brand_color"):
                 cmd += ["--brand-color", opts["brand_color"]]
+            cmd += _interactive_args(opts)
             try:
                 proc = subprocess.run(
                     cmd, cwd=str(workdir), env=env, capture_output=True,
@@ -1946,6 +1972,12 @@ async def create_job(request: Request) -> JobOut:
             in ("1", "true", "yes", "on"),
             focus=str(form.get("focus", "mixed")),
             selection_mode=str(form.get("selection_mode", "review")),
+            punch_in=str(form.get("punch_in", "")).lower()
+            in ("1", "true", "yes", "on"),
+            caption_emphasis=str(form.get("caption_emphasis", "")).lower()
+            in ("1", "true", "yes", "on"),
+            caption_emoji=str(form.get("caption_emoji", "")).lower()
+            in ("1", "true", "yes", "on"),
         )
         job_id = uuid.uuid4().hex[:12]
         dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
@@ -2396,6 +2428,8 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
             cmd += ["--caption-template", opts["caption_template"]]
         if opts.get("brand_color"):
             cmd += ["--brand-color", opts["brand_color"]]
+        # Trim re-renders honour the job's Series 8 interactive options.
+        cmd += _interactive_args(opts)
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"

@@ -40,6 +40,10 @@ export default function NewJob({ onCreated }: Props) {
   // renders the top clips end-to-end (auto).
   const [focus, setFocus] = useState<'mixed' | 'comedy' | 'educational'>('mixed')
   const [selectionMode, setSelectionMode] = useState<'review' | 'auto'>('review')
+  // Series 8 interactive clips: explicit opt-ins, NEVER preselected.
+  const [punchIn, setPunchIn] = useState(false)
+  const [captionEmphasis, setCaptionEmphasis] = useState(false)
+  const [captionEmoji, setCaptionEmoji] = useState(false)
   const [insights, setInsights] = useState<Insights | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -76,6 +80,9 @@ export default function NewJob({ onCreated }: Props) {
         use_insights: useInsights && boostPattern !== null,
         focus,
         selection_mode: selectionMode,
+        punch_in: punchIn,
+        caption_emphasis: captionEmphasis,
+        caption_emoji: captionEmphasis && captionEmoji,
       }
       const job =
         mode === 'youtube'
@@ -320,6 +327,71 @@ export default function NewJob({ onCreated }: Props) {
             </span>
           </label>
         </div>
+        </div>
+
+        <div className="surface-tint">
+          <p className="eyebrow">Interactive</p>
+          <p className="mt-1 text-sm text-ink-muted">
+            Optional styling that makes clips feel alive. All off unless
+            you tick them.
+          </p>
+          <div className="mt-3 space-y-3">
+            <label htmlFor="punch_in" className="flex cursor-pointer items-start gap-2.5">
+              <input
+                id="punch_in"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={punchIn}
+                onChange={(e) => setPunchIn(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Punch-in zooms</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  The frame eases in and out on sentence starts and pauses,
+                  anchored on the speaker's face.
+                </span>
+              </span>
+            </label>
+            <label htmlFor="caption_emphasis" className="flex cursor-pointer items-start gap-2.5">
+              <input
+                id="caption_emphasis"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={captionEmphasis}
+                onChange={(e) => {
+                  setCaptionEmphasis(e.target.checked)
+                  if (!e.target.checked) setCaptionEmoji(false)
+                }}
+              />
+              <span>
+                <span className="font-medium">Keyword emphasis</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  The strongest word in each caption — a number, a power
+                  word — pops in your brand colour.
+                </span>
+              </span>
+            </label>
+            <label
+              htmlFor="caption_emoji"
+              className={`flex items-start gap-2.5 ${captionEmphasis ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`}
+            >
+              <input
+                id="caption_emoji"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={captionEmphasis && captionEmoji}
+                disabled={!captionEmphasis}
+                onChange={(e) => setCaptionEmoji(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Emoji accents</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  Adds a small emoji after words like money, fire or idea.
+                  Needs keyword emphasis on.
+                </span>
+              </span>
+            </label>
+          </div>
         </div>
 
         {previewId && (

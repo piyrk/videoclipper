@@ -308,14 +308,22 @@ def _write_score_params(stem: str, args):
 
 
 def caption_args(args) -> list:
-    """Series 2 caption-look flags for render_clips.py, shared by both
-    render paths. Only non-default values are passed, so an invocation
-    without the new flags behaves exactly as before."""
+    """Series 2 caption-look + Series 8 interactive flags for
+    render_clips.py, shared by both render paths. Only non-default
+    values are passed, so an invocation without the new flags behaves
+    exactly as before."""
     extra = []
     if getattr(args, "caption_template", "classic") != "classic":
         extra += ["--caption-template", args.caption_template]
     if getattr(args, "brand_color", None):
         extra += ["--brand-color", args.brand_color]
+    # Series 8 interactive options — opt-in per job, default off.
+    if getattr(args, "punch_in", False):
+        extra += ["--punch-in"]
+    if getattr(args, "caption_emphasis", False):
+        extra += ["--caption-emphasis"]
+        if getattr(args, "caption_emoji", False):
+            extra += ["--caption-emoji"]
     return extra
 
 
@@ -465,6 +473,15 @@ Examples:
     parser.add_argument("--brand-color", default=None,
                         help="Caption highlight (brand) colour, hex like #FF5733 "
                              "(default: the classic yellow)")
+    parser.add_argument("--punch-in", action="store_true",
+                        help="Series 8, opt-in: face-anchored punch-in zooms "
+                             "in render_clips.py. Default off.")
+    parser.add_argument("--caption-emphasis", action="store_true",
+                        help="Series 8, opt-in: keyword scale-pop + accent "
+                             "colour in captions. Default off.")
+    parser.add_argument("--caption-emoji", action="store_true",
+                        help="Series 8, opt-in: emoji after concept words "
+                             "(only with --caption-emphasis). Default off.")
     parser.add_argument("--insight-boost", default=None,
                         choices=["question", "number", "statement"],
                         help="Series 3, opt-in: bias scoring toward candidates whose "
