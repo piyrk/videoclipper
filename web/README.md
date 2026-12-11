@@ -596,30 +596,51 @@ border, 0.3 s fades, slight Ken Burns push) pops into the upper area
 for ~2.5 s, below the hook pill when that is on, never covering
 captions, CTA or the progress bar. At most 4 moments per clip, at
 least 6 s apart; the speaker's audio continues (b-roll is muted).
-Footage comes from the **Pexels Videos API** and is fetched/planned
-*before* rendering by `pipeline/broll.py` — the renderer itself only
-receives local file paths + timings and never touches the network.
-Setup is one environment variable, a free key from
-[pexels.com/api](https://www.pexels.com/api/):
+Footage is resolved per concept in this order, fetched/planned
+*before* rendering by `pipeline/broll.py` (the renderer itself only
+receives local file paths + timings and never touches the network):
+
+1. **Local folder (zero-API, most robust).** Drop your own mp4 files
+   into `web/backend/data/broll_local/<concept>/` — e.g.
+   `broll_local/money/anything.mp4`. No key, no network, and local
+   files **win over every API provider** for that concept, so
+   hand-picked footage is always what renders. The first file
+   (sorted by name) in the folder is used; `.mov`/`.webm` also work.
+   Concept slugs: `brain, car, city, code, fire, food, gaming, gym,
+   health, idea, learn, love, money, music, nature, phone, rocket,
+   speak, success, target, time, travel, warning`.
+2. **Download cache** (`web/backend/data/broll_cache/`, see below).
+3. **An API provider**: **Pexels** when `PEXELS_API_KEY` is set,
+   else **Pixabay** (`PIXABAY_API_KEY`), else **Coverr**
+   (`COVERR_API_KEY`). Pexels paused new API key issuance (Dec 2026)
+   and Pixabay can rate-limit by IP, so for a new setup Pixabay
+   ([pixabay.com/api/docs](https://pixabay.com/api/docs)) or Coverr
+   ([coverr.co/developers](https://coverr.co/developers)) is the way
+   in — free keys, set as environment variables on the backend,
+   never pasted in chat:
 
 ```bash
-export PEXELS_API_KEY=<your key>   # env var only — never in chat/code
+export PIXABAY_API_KEY=your-key-here
+# or: export COVERR_API_KEY=your-key-here
+# or, if you already have one: export PEXELS_API_KEY=your-key-here
 uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Downloads (smallest file at least 720p, portrait preferred) are
-cached in `web/backend/data/broll_cache/`, keyed by query + Pexels
-video id, with a `credits.json` provenance manifest (query, Pexels
-id, photographer, page URL, licence note — Pexels stock is free for
-commercial use with no attribution required; provenance is recorded
-anyway). A cache hit needs no network and no key. **No key or an API
+Downloads (smallest file at least 720p, portrait preferred — same
+rule for every provider) are cached in
+`web/backend/data/broll_cache/`, keyed by query + provider + video
+id, with a `credits.json` provenance manifest (provider — including
+`local` for folder footage — query, provider id, photographer, page
+URL, licence note). A cache hit needs no network and no key,
+whichever provider fetched it originally. **No route or an API
 failure never fails the job**: clips render without the missing
 footage and the job carries `broll_status`
 (`ready` / `not_configured` / `failed`) with a setup note on the job
 page. Honest limits: concept detection is a deterministic word list,
-not understanding — stock relevance varies, and the first real
-Pexels fetch still needs a live key to prove end-to-end (the smoke
-suite stubs the API).
+not understanding — stock relevance varies; the first real provider
+fetch still needs a live key to prove end-to-end (the smoke suite
+stubs all three APIs, Coverr's parser being deliberately tolerant of
+response-shape variations); local files' rights are yours.
 
 **Split-screen layout** (`layout: "split"`, step 5). Speaker in the
 top half (1080×960, face-tracked crop when available, else centre

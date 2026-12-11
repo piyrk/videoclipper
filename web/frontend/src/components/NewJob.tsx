@@ -523,8 +523,10 @@ export default function NewJob({ onCreated }: Props) {
                 <span className="font-medium">B-roll overlays</span>
                 <span className="mt-0.5 block text-sm font-normal text-ink-muted">
                   Stock footage pops in when a visual word is spoken —
-                  money, city, gym, code… Needs a free Pexels API key
-                  set on the backend (PEXELS_API_KEY).
+                  money, city, gym, code… Easiest: drop mp4s into
+                  web/backend/data/broll_local/&lt;concept&gt;/ (no key
+                  needed). Or set a free PIXABAY_API_KEY /
+                  COVERR_API_KEY (or PEXELS_API_KEY) on the backend.
                 </span>
               </span>
             </label>

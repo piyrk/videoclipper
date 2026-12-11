@@ -2463,6 +2463,8 @@ _manifest85 = _json8.loads((_cache85 / "credits.json").read_text())
 assert len(_manifest85) == 1, _manifest85
 _entry85 = _manifest85[0]
 assert _entry85["query"] == "money cash" and _entry85["pexels_id"] == 4242
+assert _entry85["provider"] == "pexels" and _entry85["provider_id"] == 4242
+assert "_pexels4242" in _entry85["file"]
 assert _entry85["photographer"] == "Stub Photographer"
 assert _entry85["page_url"] == "https://www.pexels.com/video/4242/"
 assert "Pexels licence" in _entry85["licence"]
@@ -2475,9 +2477,14 @@ assert _status85b == "ready"
 assert _plan85b["clips"][0]["moments"][0]["path"] == _moment85["path"]
 # No key + empty cache -> not_configured, empty plan, no raise.
 os.environ.pop("PEXELS_API_KEY", None)
+os.environ.pop("PIXABAY_API_KEY", None)
+os.environ.pop("COVERR_API_KEY", None)
 _plan85c, _status85c, _msg85c = _broll85.prepare_broll_plan(
     _clip85, _words_money85, _tmp8 / "broll_cache_empty")
 assert _status85c == "not_configured" and "PEXELS_API_KEY" in _msg85c
+assert "PIXABAY_API_KEY" in _msg85c and "paused" in _msg85c
+assert "pixabay.com/api/docs" in _msg85c
+assert "COVERR_API_KEY" in _msg85c and "broll_local" in _msg85c
 assert _plan85c["clips"][0]["moments"] == []
 # API failure -> failed, empty plan, no raise.
 _plan85d, _status85d, _msg85d = _broll85.prepare_broll_plan(
@@ -2486,12 +2493,209 @@ _plan85d, _status85d, _msg85d = _broll85.prepare_broll_plan(
     fetch_json=lambda *a: (_ for _ in ()).throw(OSError("api down")),
     download=_download85)
 assert _status85d == "failed" and "api down" in _msg85d
+assert "Pexels" in _msg85d
 assert _plan85d["clips"][0]["moments"] == []
 # No concept words -> ready with an explanatory message.
 _, _status85e, _msg85e = _broll85.prepare_broll_plan(
     _clip85, [{"word": "hello", "start": 1.0, "end": 1.4}], _cache85)
 assert _status85e == "ready" and "No visual concept" in _msg85e
 print("S8.5 fetch/cache OK (manifest, cache hit, no-key, failure)")
+
+# D2) Pixabay fallback provider (Pexels paused new key issuance):
+# precedence, file choice, stubbed fetch -> cache + manifest with
+# provider, cache hit, failure, and legacy Pexels cache entries.
+assert _broll85.select_provider("p", "x", "c") == ("pexels", "p")
+assert _broll85.select_provider(None, "x", "c") == ("pixabay", "x")
+assert _broll85.select_provider("", "x", "c") == ("pixabay", "x")
+assert _broll85.select_provider(None, None, "c") == ("coverr", "c")
+assert _broll85.select_provider(None, None, None) == (None, None)
+_hit85 = {"id": 777, "pageURL": "https://pixabay.com/videos/777/",
+          "user": "Stub Pixabay User",
+          "videos": {
+              "large": {"url": "https://cdn.pixabay.com/big.mp4",
+                        "width": 1920, "height": 1080, "size": 9},
+              "medium": {"url": "https://cdn.pixabay.com/portrait.mp4",
+                         "width": 720, "height": 1280, "size": 5},
+              "small": {"url": "https://cdn.pixabay.com/small.mp4",
+                        "width": 640, "height": 360, "size": 2},
+              "tiny": {"url": "https://cdn.pixabay.com/tiny.mp4",
+                       "width": 320, "height": 180, "size": 1}}}
+assert _broll85.choose_pixabay_video_file(_hit85)["link"].endswith(
+    "portrait.mp4")
+assert _broll85.choose_pixabay_video_file({"videos": {
+    "small": {"url": "https://x/a.mp4", "width": 640, "height": 360},
+    "medium": {"url": "https://x/b.mp4", "width": 854, "height": 480}}
+})["link"].endswith("b.mp4")  # nothing >=720p -> largest
+assert _broll85.choose_pixabay_video_file({"videos": {}}) is None
+assert _broll85.choose_pixabay_video_file({}) is None
+
+_pix_calls85 = []
+
+
+def _fetch_pix85(url, headers):
+    _pix_calls85.append((url, headers))
+    assert url.startswith("https://pixabay.com/api/videos/?"), url
+    assert "key=pix-stub" in url and "q=money+cash" in url, url
+    assert "per_page=5" in url, url
+    assert "Authorization" not in headers, headers
+    return {"total": 1, "totalHits": 1, "hits": [_hit85]}
+
+
+_pix_cache85 = _tmp8 / "broll_cache_pixabay"
+_plan_pix85, _status_pix85, _msg_pix85 = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _pix_cache85, api_key="",
+    pixabay_api_key="pix-stub", fetch_json=_fetch_pix85,
+    download=_download85)
+assert _status_pix85 == "ready" and _msg_pix85 is None
+_moment_pix85 = _plan_pix85["clips"][0]["moments"][0]
+assert _Path_top(_moment_pix85["path"]).exists()
+assert "_pixabay777" in _moment_pix85["path"]
+_manifest_pix85 = _json8.loads((_pix_cache85 / "credits.json").read_text())
+assert len(_manifest_pix85) == 1, _manifest_pix85
+_entry_pix85 = _manifest_pix85[0]
+assert _entry_pix85["provider"] == "pixabay"
+assert _entry_pix85["provider_id"] == 777
+assert _entry_pix85["pixabay_id"] == 777
+assert _entry_pix85["query"] == "money cash"
+assert _entry_pix85["photographer"] == "Stub Pixabay User"
+assert _entry_pix85["page_url"] == "https://pixabay.com/videos/777/"
+assert "Pixabay" in _entry_pix85["licence"]
+assert (_entry_pix85["width"], _entry_pix85["height"]) == (720, 1280)
+# Pixabay cache hit: no network, no keys of either kind.
+_plan_pix85b, _status_pix85b, _ = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _pix_cache85, api_key="",
+    pixabay_api_key="",
+    fetch_json=lambda *a: (_ for _ in ()).throw(AssertionError("network!")),
+    download=_download85)
+assert _status_pix85b == "ready"
+assert _plan_pix85b["clips"][0]["moments"][0]["path"] == \
+    _moment_pix85["path"]
+# Both keys set -> Pexels wins (fetch sees the Pexels endpoint).
+_both_calls85 = []
+
+
+def _fetch_both85(url, headers):
+    _both_calls85.append((url, headers))
+    if "api.pexels.com" in url:
+        assert headers["Authorization"] == "pex-stub"
+        return {"videos": [{
+            "id": 4242, "url": "https://www.pexels.com/video/4242/",
+            "user": {"name": "Stub Photographer", "url": None},
+            "video_files": [{"width": 720, "height": 1280,
+                             "link": "https://videos.pexels.com/s.mp4"}]}]}
+    raise AssertionError(f"Pixabay must not be called: {url}")
+
+
+_plan_both85, _status_both85, _ = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _tmp8 / "broll_cache_both",
+    api_key="pex-stub", pixabay_api_key="pix-stub",
+    fetch_json=_fetch_both85, download=_download85)
+assert _status_both85 == "ready" and len(_both_calls85) == 1
+assert "_pexels4242" in _plan_both85["clips"][0]["moments"][0]["path"]
+# Pixabay API failure -> failed naming Pixabay, empty plan, no raise.
+_plan_pixfail85, _status_pixfail85, _msg_pixfail85 = \
+    _broll85.prepare_broll_plan(
+        _clip85, _words_money85, _tmp8 / "broll_cache_pixfail",
+        api_key="", pixabay_api_key="pix-stub",
+        fetch_json=lambda *a: (_ for _ in ()).throw(OSError("pix down")),
+        download=_download85)
+assert _status_pixfail85 == "failed" and "pix down" in _msg_pixfail85
+assert "Pixabay" in _msg_pixfail85
+assert _plan_pixfail85["clips"][0]["moments"] == []
+# Legacy cache entry (no provider field, pexels_id only) still hits
+# with no keys at all.
+_legacy85 = _tmp8 / "broll_cache_legacy"
+_legacy85.mkdir(parents=True, exist_ok=True)
+(_legacy85 / "money-cash_pexels99.mp4").write_bytes(b"legacy bytes")
+(_legacy85 / "credits.json").write_text(_json8.dumps([{
+    "query": "money cash", "pexels_id": 99,
+    "file": "money-cash_pexels99.mp4"}]), encoding="utf-8")
+_plan_legacy85, _status_legacy85, _ = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _legacy85, api_key="", pixabay_api_key="",
+    fetch_json=lambda *a: (_ for _ in ()).throw(AssertionError("network!")),
+    download=_download85)
+assert _status_legacy85 == "ready"
+assert _plan_legacy85["clips"][0]["moments"][0]["path"].endswith(
+    "money-cash_pexels99.mp4")
+print("S8.5 pixabay OK (precedence, file choice, manifest, cache, "
+      "failure, legacy cache)")
+
+# D3) Coverr third provider + local-folder zero-API route.
+# Coverr file choice: urls dict, mp4_download preferred, junk ignored.
+assert _broll85.choose_coverr_video_file({
+    "urls": {"preview": "https://x/prev.jpg",
+             "mp4": "https://x/plain.mp4",
+             "mp4_download": "https://x/dl.mp4"}})["link"].endswith("dl.mp4")
+assert _broll85.choose_coverr_video_file(
+    {"download_url": "https://x/direct.mp4"})["link"].endswith("direct.mp4")
+assert _broll85.choose_coverr_video_file(
+    {"url": "https://coverr.co/videos/abc"}) is None  # page, not a file
+assert _broll85.choose_coverr_video_file({}) is None
+_cov_calls85 = []
+
+
+def _fetch_cov85(url, headers):
+    _cov_calls85.append((url, headers))
+    assert url.startswith("https://api.coverr.co/videos?"), url
+    assert "query=money+cash" in url, url
+    assert headers["Authorization"] == "Bearer cov-stub", headers
+    return {"hits": [{
+        "id": "cov123", "width": 1920, "height": 1080,
+        "urls": {"mp4_download": "https://storage.coverr.co/cov.mp4",
+                 "preview": "https://storage.coverr.co/cov.jpg"},
+        "user": {"name": "Stub Coverr User", "url": None}}]}
+
+
+_cov_cache85 = _tmp8 / "broll_cache_coverr"
+_plan_cov85, _status_cov85, _msg_cov85 = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _cov_cache85, api_key="",
+    pixabay_api_key="", coverr_api_key="cov-stub",
+    fetch_json=_fetch_cov85, download=_download85)
+assert _status_cov85 == "ready" and _msg_cov85 is None
+assert "_coverrcov123" in _plan_cov85["clips"][0]["moments"][0]["path"]
+_entry_cov85 = _json8.loads((_cov_cache85 / "credits.json").read_text())[0]
+assert _entry_cov85["provider"] == "coverr"
+assert _entry_cov85["provider_id"] == "cov123"
+assert _entry_cov85["photographer"] == "Stub Coverr User"
+assert "Coverr" in _entry_cov85["licence"]
+# Coverr failure -> failed naming Coverr, no raise.
+_, _status_covfail85, _msg_covfail85 = _broll85.prepare_broll_plan(
+    _clip85, _words_money85, _tmp8 / "broll_cache_covfail",
+    api_key="", pixabay_api_key="", coverr_api_key="cov-stub",
+    fetch_json=lambda *a: (_ for _ in ()).throw(OSError("cov down")),
+    download=_download85)
+assert _status_covfail85 == "failed" and "Coverr" in _msg_covfail85
+# Local folder: concept dir wins with NO keys and NO network, and
+# beats an API key that is also set (fetch must not be called).
+_local85 = _tmp8 / "local_case" / "broll_local"
+(_local85 / "money").mkdir(parents=True, exist_ok=True)
+(_local85 / "money" / "b-second.mp4").write_bytes(b"local b")
+(_local85 / "money" / "a-first.mp4").write_bytes(b"local a")
+(_local85 / "money" / "notes.txt").write_bytes(b"not a video")
+_local_cache85 = _tmp8 / "broll_cache_local"
+_plan_local85, _status_local85, _msg_local85 = \
+    _broll85.prepare_broll_plan(
+        _clip85, _words_money85, _local_cache85, api_key="pex-stub",
+        pixabay_api_key="pix-stub", coverr_api_key="cov-stub",
+        local_dir=_local85,
+        fetch_json=lambda *a: (_ for _ in ()).throw(
+            AssertionError("API must not be called when local exists")),
+        download=_download85)
+assert _status_local85 == "ready" and _msg_local85 is None
+_moment_local85 = _plan_local85["clips"][0]["moments"][0]
+assert _moment_local85["path"].endswith("a-first.mp4"), _moment_local85
+_entry_local85 = _json8.loads(
+    (_local_cache85 / "credits.json").read_text())[0]
+assert _entry_local85["provider"] == "local"
+assert _entry_local85["concept"] == "money"
+assert _entry_local85["provider_id"] == "a-first.mp4"
+# Default local dir is the cache dir's broll_local sibling.
+assert _broll85.default_local_dir(_tmp8 / "broll_cache") == \
+    _tmp8 / "broll_local"
+assert "money" in _broll85.BROLL_CONCEPT_SLUGS
+assert "success" in _broll85.BROLL_CONCEPT_SLUGS
+print("S8.5 coverr+local OK (stub fetch, manifest, local wins, "
+      "no key/network)")
 
 # E) Synthetic renders: magenta stock clip; window present only
 # during the moment, border visible, captions intact; split seam,

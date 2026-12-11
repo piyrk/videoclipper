@@ -10,6 +10,9 @@ echo ============================================
 echo.
 
 set PYTHONUTF8=1
+rem Your private API keys live in clipper-keys.bat next to this file.
+rem That file is gitignored - it never goes to GitHub.
+if exist "%~dp0clipper-keys.bat" call "%~dp0clipper-keys.bat"
 rem GPU libraries for Whisper (installed via pip into the backend venv).
 rem Harmless if absent - transcription then falls back to CPU automatically.
 set "PATH=C:\Users\Piyush Kumar\Desktop\aads\web\backend\.venv\Lib\site-packages\nvidia\cublas\bin;C:\Users\Piyush Kumar\Desktop\aads\web\backend\.venv\Lib\site-packages\nvidia\cudnn\bin;%PATH%"

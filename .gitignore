@@ -6,6 +6,7 @@ instagram_config.json
 instagram_graph.json
 cookies.txt
 .env
+clipper-keys.bat
 *.token
 *.session
 

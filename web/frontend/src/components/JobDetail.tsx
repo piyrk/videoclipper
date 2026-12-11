@@ -1113,7 +1113,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
             <p className="mt-4 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
               <span className="font-semibold">B-roll setup needed:</span>{' '}
               {job.broll_message ??
-                'No PEXELS_API_KEY is set on the backend, so clips rendered without stock footage.'}
+                'No b-roll route is configured, so some clips rendered without stock footage. Drop mp4s into web/backend/data/broll_local/<concept>/ (no key needed), or set a free PIXABAY_API_KEY / COVERR_API_KEY (or PEXELS_API_KEY) on the backend.'}
             </p>
           )}
           {job.broll_status === 'failed' && (

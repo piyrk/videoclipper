@@ -65,10 +65,14 @@ LOG_DIR = DATA_DIR / "logs"
 # its own temp_work/ + pipeline_state.json per job) and the clients store.
 WORK_DIR = DATA_DIR / "work"
 CLIENTS_FILE = DATA_DIR / "clients.json"
-# Series 8 Step 5: downloaded Pexels b-roll + credits.json provenance
-# manifest, shared across jobs (cache hits need no network/key).
+# Series 8 Step 5: downloaded stock b-roll (Pexels/Pixabay/Coverr) +
+# credits.json provenance manifest, shared across jobs (cache hits
+# need no network/key). BROLL_LOCAL_DIR is the zero-API route: the
+# user drops mp4s into broll_local/<concept>/ and they win over APIs.
 BROLL_CACHE_DIR = DATA_DIR / "broll_cache"
-for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR, WORK_DIR, BROLL_CACHE_DIR):
+BROLL_LOCAL_DIR = DATA_DIR / "broll_local"
+for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR, WORK_DIR, BROLL_CACHE_DIR,
+           BROLL_LOCAL_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity cap for MVP
@@ -113,8 +117,9 @@ class JobOptions(BaseModel):
     # design with scrim, brand pill and border.
     thumbnail_style: str = Field(default="classic",
                                  pattern="^(classic|bold)$")
-    # Series 8 Step 5 — b-roll stock overlays (Pexels; key only from
-    # the PEXELS_API_KEY env var) and split-screen layout. Same
+    # Series 8 Step 5 — b-roll stock overlays (local folder first,
+    # then Pexels > Pixabay > Coverr; keys only from their env vars)
+    # and split-screen layout. Same
     # opt-in rule: default off / standard, automation never enables.
     broll: bool = False
     layout: str = Field(default="standard", pattern="^(standard|split)$")

@@ -568,9 +568,11 @@ Examples:
     parser.add_argument("--cta-text", default="Follow for more",
                         help="CTA card text (only with --cta-card).")
     parser.add_argument("--broll", action="store_true",
-                        help="Series 8, opt-in: Pexels b-roll overlays "
-                             "on concept words (needs PEXELS_API_KEY "
-                             "env var; default off).")
+                        help="Series 8, opt-in: stock b-roll overlays "
+                             "on concept words (local broll_local/ "
+                             "folder, or PIXABAY_API_KEY / "
+                             "COVERR_API_KEY / PEXELS_API_KEY env var; "
+                             "default off).")
     parser.add_argument("--layout", default="standard",
                         choices=["standard", "split"],
                         help="Series 8: standard 9:16 or split-screen.")

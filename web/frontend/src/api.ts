@@ -33,8 +33,10 @@ export interface JobOptions {
   cta_text: string
   /** Series 8 Step 4 thumbnail design. Classic = Series 2 look. */
   thumbnail_style: 'classic' | 'bold'
-  /** Series 8 Step 5 — Pexels b-roll overlays (needs a free
-   * PEXELS_API_KEY on the backend) and split-screen layout. */
+  /** Series 8 Step 5 — stock b-roll overlays (local folder
+   * data/broll_local/<concept>/, or a free PIXABAY_API_KEY /
+   * COVERR_API_KEY / PEXELS_API_KEY on the backend) and
+   * split-screen layout. */
   broll: boolean
   layout: 'standard' | 'split'
 }
