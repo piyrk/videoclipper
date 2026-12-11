@@ -3134,6 +3134,72 @@ if "libsvtav1" in _enc_hard:
 else:
     print("corrupt AV1 recovery check skipped (no libsvtav1 encoder)")
 
+# Stall #2 (2026-12-11 night): intermediate validated ok on pts yet
+# every graph froze ~4.5 s in, just after the first punch-in
+# transition. Defences: clamped/even punch crop maths, full-decode
+# validation of the intermediate, deeper retry ladder.
+for _w2, _h2 in [(1080, 960), (1080, 1920)]:
+    for _ax2 in (0.0, 0.2, 0.5, 0.8, 1.0):
+        for _ay2 in (0.0, 0.5, 1.0):
+            for _zi2 in range(0, 151):
+                _z2 = 1 + _zi2 * 0.001
+                _sw2, _sh2, _x2, _y2 = _rc8.zoom_crop_rect(
+                    _w2, _h2, _z2, _ax2, _ay2)
+                assert _sw2 >= _w2 and _sh2 >= _h2
+                assert 0 <= _x2 <= _sw2 - _w2 and _x2 % 2 == 0
+                assert 0 <= _y2 <= _sh2 - _h2 and _y2 % 2 == 0
+print("punch crop rect extremes OK (even, in-bounds, z=1..1.15)")
+
+_ok_d2, _frames_d2, _secs_d2, _reason_d2 = _rc8.decode_validate(
+    _hard_src, 8.0, 30.0)
+assert _ok_d2 and _frames_d2 >= 200, (_frames_d2, _secs_d2, _reason_d2)
+_ok_d3, _frames_d3, _secs_d3, _reason_d3 = _rc8.decode_validate(
+    _trunc_inter, 8.0, 30.0)
+assert not _ok_d3 and "short" in _reason_d3, (_frames_d3, _reason_d3)
+print("intermediate decode validation OK ->", _reason_d3)
+
+# Ladder: fail until the no-punch-in rung, which must succeed and be
+# named in tracking_mode. Attempts: as requested, no emoji,
+# no SFX/progress, no punch-in.
+_attempts2 = []
+
+
+def _flaky2(*args, **kwargs):
+    _attempts2.append(kwargs.get("punch_keyframes") is not None)
+    if len(_attempts2) < 4:
+        return False
+    return _orig_render_clip_hard(*args, **kwargs)
+
+
+# Pause-triggered words so punch-in actually has transitions
+# (the shared _hard_words produce none).
+_words2 = [{"word": "money.", "start": 0.5, "end": 0.9},
+           {"word": "fire", "start": 2.2, "end": 2.6},
+           {"word": "secret.", "start": 3.0, "end": 3.4},
+           {"word": "truth", "start": 4.6, "end": 5.0}]
+assert len(_rc8.punch_in_keyframes(_words2, 0, 6)) > 1
+_transcript2 = os.path.join(_hard_dir, "transcript2.json")
+with open(_transcript2, "w", encoding="utf-8") as _fh:
+    _json8.dump({"words": _words2}, _fh)
+_rc8.render_clip = _flaky2
+try:
+    _buf2 = _io_hard.StringIO()
+    with _ctx_hard.redirect_stdout(_buf2):
+        _info2 = _rc8.render_all(
+            _hard_src, _hard_clips, _transcript2,
+            os.path.join(_hard_dir, "out_ladder2"),
+            caption_template="bold", brand_color="#FFFF00",
+            punch_in=True, caption_emphasis=True, caption_emoji=True,
+            sfx=True, hook_overlay=True, progress_bar=True,
+            cta_card=True, layout="split")
+finally:
+    _rc8.render_clip = _orig_render_clip_hard
+assert _attempts2 == [True, True, True, False], _attempts2
+assert len(_info2) == 1, _buf2.getvalue()
+assert "without punch-in" in _info2[0]["tracking_mode"], _info2
+assert "without punch-in zooms" in _buf2.getvalue()
+print("retry ladder no-punch rung OK ->", _info2[0]["tracking_mode"])
+
 print("RENDER HARDENING CHECKS PASSED")
 
 

@@ -809,13 +809,43 @@ BROLL_X = 43
 BROLL_Y_HOOK, BROLL_Y_PLAIN = 460, 300
 
 
+def zoom_crop_rect(w: int, h: int, z: float, ax: float, ay: float):
+    """(scaled_w, scaled_h, crop_x, crop_y) for one punch-in frame.
+
+    Python mirror of _zoom_stage's expressions, kept so the crop maths
+    can be unit-tested at anchor/zoom extremes. Offsets are clamped
+    even and in-bounds for every z in [1, PUNCH_ZOOM]: the scaled
+    size is trunc(w*z/2)*2 (up to 2 px under w*z), so an unclamped
+    (w*z-w)*ax offset can point the crop window past the scaled
+    frame's edge near z=1 / extreme anchors — some FFmpeg builds
+    stall instead of erroring on that (2026-12-11 stall #2, freeze
+    clustered at the first punch transition)."""
+    import math
+    ax = min(0.8, max(0.2, ax))
+    ay = min(0.8, max(0.2, ay))
+    scaled_w = int(w * z // 2) * 2
+    scaled_h = int(h * z // 2) * 2
+    max_x = max(0, scaled_w - w)
+    max_y = max(0, scaled_h - h)
+    x = int(math.trunc((w * z - w) * ax / 2) * 2)
+    y = int(math.trunc((h * z - h) * ay / 2) * 2)
+    return scaled_w, scaled_h, min(max(x, 0), max_x), min(max(y, 0), max_y)
+
+
 def _zoom_stage(w: int, h: int, zoom: str, ax: float, ay: float) -> str:
     """scale(eval=frame)+crop zoom stage for a w×h box (see punch-in
-    notes above _video_filter)."""
+    notes above _video_filter). Crop offsets are even and clamped
+    in-bounds in-expression (see zoom_crop_rect); commas inside
+    min()/max() are escaped for filtergraph parsing."""
+    ax = min(0.8, max(0.2, ax))
+    ay = min(0.8, max(0.2, ay))
     return (f"scale=w='trunc({w}*({zoom})/2)*2'"
             f":h='trunc({h}*({zoom})/2)*2':eval=frame,"
-            f"crop={w}:{h}:x='({w}*({zoom})-{w})*{ax:.3f}'"
-            f":y='({h}*({zoom})-{h})*{ay:.3f}'")
+            f"crop={w}:{h}"
+            f":x='min(max(trunc(({w}*({zoom})-{w})*{ax:.3f}/2)*2\\,0)"
+            f"\\,trunc({w}*({zoom})/2)*2-{w})'"
+            f":y='min(max(trunc(({h}*({zoom})-{h})*{ay:.3f}/2)*2\\,0)"
+            f"\\,trunc({h}*({zoom})/2)*2-{h})'")
 
 
 def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
@@ -892,8 +922,11 @@ def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
                 fg_stage = (
                     f"scale=w='trunc(1080*({zoom})/2)*2'"
                     f":h='trunc({fg_h}*({zoom})/2)*2':eval=frame,"
-                    f"crop=1080:{crop_h}:x='(1080*({zoom})-1080)*0.5'"
-                    f":y='({fg_h}*({zoom})-{crop_h})*0.5'")
+                    f"crop=1080:{crop_h}"
+                    f":x='min(max(trunc((1080*({zoom})-1080)*0.5/2)*2\\,0)"
+                    f"\\,trunc(1080*({zoom})/2)*2-1080)'"
+                    f":y='min(max(trunc(({fg_h}*({zoom})-{crop_h})*0.5/2)*2\\,0)"
+                    f"\\,trunc({fg_h}*({zoom})/2)*2-{crop_h})'")
             parts.append("[0:v]split=2[bg][fg]")
             parts.append(
                 "[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -991,11 +1024,16 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
             return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
                     f"scale=1080:1920,"
                     f"ass={ass_filter_path}"), False
+        # Single scale straight from the face crop to the zoomed size
+        # (guarded offsets as in _zoom_stage).
         return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
                 f"scale=w='trunc(1080*({zoom})/2)*2'"
                 f":h='trunc(1920*({zoom})/2)*2':eval=frame,"
-                f"crop=1080:1920:x='(1080*({zoom})-1080)*{ax:.3f}'"
-                f":y='(1920*({zoom})-1920)*{ay:.3f}',"
+                f"crop=1080:1920"
+                f":x='min(max(trunc((1080*({zoom})-1080)*{ax:.3f}/2)*2\\,0)"
+                f"\\,trunc(1080*({zoom})/2)*2-1080)'"
+                f":y='min(max(trunc((1920*({zoom})-1920)*{ay:.3f}/2)*2\\,0)"
+                f"\\,trunc(1920*({zoom})/2)*2-1920)',"
                 f"ass={ass_filter_path}"), False
 
     # Blur-background fill (see render_clip history): blurred source fills
@@ -1010,8 +1048,11 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
         fg_stage = (
             f"scale=w='trunc(1080*({zoom})/2)*2'"
             f":h='trunc({fg_h}*({zoom})/2)*2':eval=frame,"
-            f"crop=1080:{crop_h}:x='(1080*({zoom})-1080)*0.5'"
-            f":y='({fg_h}*({zoom})-{crop_h})*0.5'"
+            f"crop=1080:{crop_h}"
+            f":x='min(max(trunc((1080*({zoom})-1080)*0.5/2)*2\\,0)"
+            f"\\,trunc(1080*({zoom})/2)*2-1080)'"
+            f":y='min(max(trunc(({fg_h}*({zoom})-{crop_h})*0.5/2)*2\\,0)"
+            f"\\,trunc({fg_h}*({zoom})/2)*2-{crop_h})'"
         )
     return (
         f"[0:v]split=2[bg][fg];"
@@ -1064,7 +1105,8 @@ def _ffmpeg_stall_seconds() -> float:
         return 75.0
 
 
-def _run_ffmpeg(cmd: list, clip_duration: float):
+def _run_ffmpeg(cmd: list, clip_duration: float,
+                stall_after: float = None):
     """Run FFmpeg with a stall watchdog.
 
     Returns (returncode, output_text, stall_message_or_None).
@@ -1073,7 +1115,8 @@ def _run_ffmpeg(cmd: list, clip_duration: float):
     slow laptop still advances frames continuously, just slowly).
     An absolute cap (clip_duration*25 + 300 s, min 900 s) bounds the
     pathological cases the frame counter can't see."""
-    stall_after = _ffmpeg_stall_seconds()
+    if stall_after is None:
+        stall_after = _ffmpeg_stall_seconds()
     absolute_cap = max(900.0, clip_duration * 25 + 300)
     try:
         absolute_cap = float(os.environ.get(
@@ -1212,6 +1255,42 @@ def probe_video_pts_stats(path: str):
     return len(pts), pts[-1], max_gap
 
 
+def decode_validate(path: str, expected_duration: float, fps: float):
+    """(ok, frames, decoded_seconds, reason): fully decode the video
+    stream to null and check it actually yields the expected frames.
+
+    Packet-pts validation cannot see a stream whose packets are all
+    present but whose frames hang/crash a decoder mid-stream
+    (2026-12-11 stall #2: intermediate validated ok on pts, every
+    render graph then froze ~4.5 s in). A plain decode is the
+    cheapest graph that proves the frames themselves are sound.
+    Watchdog-guarded (20 s stall) so validation itself can't hang."""
+    # Default verbosity so frame=/time= progress lines are available.
+    cmd = [FFMPEG_BIN, "-hide_banner", "-err_detect", "ignore_err",
+           "-fflags", "+discardcorrupt", "-i", str(path),
+           "-map", "0:v:0", "-f", "null", "-"]
+    returncode, output, stall = _run_ffmpeg(
+        cmd, expected_duration, stall_after=20.0)
+    frames = [int(m) for m in re.findall(r"frame=\s*(\d+)", output)]
+    times = []
+    for m in re.findall(r"time=(\d+):(\d+):([\d.]+)", output):
+        times.append(int(m[0]) * 3600 + int(m[1]) * 60 + float(m[2]))
+    n_frames = max(frames) if frames else 0
+    decoded = max(times) if times else 0.0
+    if stall:
+        return False, n_frames, decoded, f"decode stalled ({stall})"
+    if returncode != 0:
+        return False, n_frames, decoded, f"decode rc={returncode}"
+    if decoded < expected_duration - 0.5:
+        return False, n_frames, decoded, (
+            f"decode short: {decoded:.2f}s < {expected_duration:.2f}s")
+    if fps and n_frames < 0.9 * expected_duration * fps:
+        return False, n_frames, decoded, (
+            f"decode frames short: {n_frames} < "
+            f"{0.9 * expected_duration * fps:.0f} expected")
+    return True, n_frames, decoded, "ok"
+
+
 def validate_intermediate(path: str, expected_duration: float):
     """(ok, info, reason) for an H.264 intermediate. ok requires an
     h264 video stream whose own duration covers the clip (audio/
@@ -1219,7 +1298,8 @@ def validate_intermediate(path: str, expected_duration: float):
     under full-length audio is exactly what stalls renders) and no
     video pts gap > 0.5 s."""
     info = {"video_duration": None, "audio_duration": None,
-            "max_pts_gap": None, "packets": None}
+            "max_pts_gap": None, "packets": None, "fps": None,
+            "decoded_frames": None, "decoded_seconds": None}
     p = Path(path)
     if not p.exists() or p.stat().st_size == 0:
         return False, info, "file missing/empty"
@@ -1247,6 +1327,23 @@ def validate_intermediate(path: str, expected_duration: float):
         return False, info, (
             f"video pts gap {info['max_pts_gap']:.2f}s "
             f"(decoder dropped frames)")
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        try:
+            num, den = str(video.get(key, "")).split("/")
+            fps = float(num) / float(den)
+            if 1 < fps <= 240:
+                info["fps"] = fps
+                break
+        except (ValueError, ZeroDivisionError):
+            continue
+    # Full decode proof (stall #2): pts can look perfect while the
+    # frames themselves hang a decoder mid-stream.
+    ok_d, n_frames, decoded, reason_d = decode_validate(
+        path, expected_duration, info["fps"] or 30.0)
+    info["decoded_frames"] = n_frames
+    info["decoded_seconds"] = round(decoded, 2)
+    if not ok_d:
+        return False, info, reason_d
     return True, info, "ok"
 
 
@@ -1318,12 +1415,18 @@ def transcode_segment(video_path: str, start: float, duration: float,
               f"video={info['video_duration']}s "
               f"audio={info['audio_duration']}s "
               f"packets={info['packets']} "
-              f"max_pts_gap={info['max_pts_gap']}s -> {reason}")
+              f"max_pts_gap={info['max_pts_gap']}s "
+              f"decoded={info.get('decoded_frames')}f/"
+              f"{info.get('decoded_seconds')}s -> {reason}")
         if ok and returncode == 0:
             os.replace(tmp_path, out_path)
             return "ok", info["video_duration"]
-        # Keep the longest gap-free attempt as a partial fallback.
-        if info["video_duration"] and (info["max_pts_gap"] or 0) <= 0.5 \
+        # Keep the longest gap-free attempt as a partial fallback —
+        # only when it failed purely on length. A decode-stalling or
+        # gapped file must never become the partial source.
+        if reason.startswith("video stream truncated") \
+                and info["video_duration"] \
+                and (info["max_pts_gap"] or 0) <= 0.5 \
                 and (best is None
                      or info["video_duration"] > best[0]):
             if best:
@@ -1609,16 +1712,17 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
             print(f"[Render][WARN] Clip {idx} has no hook title — "
                   f"hook overlay skipped for it")
 
-        def make_ass(emoji_on, layout_use):
+        def make_ass(emoji_on, layout_use, captions_on=True):
             return build_ass_captions(
-                words, start, end,
+                words if captions_on else [], start, end,
                 template=caption_template,
                 highlight_colour=highlight_colour,
                 emphasis=caption_emphasis,
                 emoji=emoji_on,
                 emphasis_colour=emphasis_colour,
-                hook_text=hook_title if hook_overlay else None,
-                cta_text=cta_text if cta_card else None,
+                hook_text=hook_title if (hook_overlay and captions_on)
+                else None,
+                cta_text=cta_text if (cta_card and captions_on) else None,
                 cta_colour=cta_colour, layout=layout_use)
 
         # AV1/VP9 sources: pre-transcode this segment to an H.264
@@ -1730,40 +1834,68 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
                 print(f"[Render] B-roll: {len(broll_moments)} moment(s), "
                       f"{len(split_files)} split file(s)")
 
-        # Retry ladder (2026-12-11): a machine-specific FFmpeg
-        # stall/crash in one part of the graph must not lose the
-        # whole job. Each retry removes one suspect, in order:
-        # caption emoji (libass font fallback), SFX+progress inputs,
-        # then the split graph itself. Every retry is logged; the
+        # Retry ladder (2026-12-11, extended after stall #2): a
+        # machine-specific FFmpeg stall/crash in one part of the
+        # graph must not lose the whole job. Each retry removes one
+        # suspect, least visual loss first: caption emoji (libass
+        # font fallback), SFX+progress inputs, punch-in zooms
+        # (scale eval=frame — stall #2 froze at the first punch
+        # transition on the user's build), captions/hook/CTA (the
+        # whole ASS burn), then the split graph itself, and finally
+        # a bare standard render. Every retry is logged; the
         # summary's tracking_mode says when a fallback produced it.
         temp_dir = Path("./temp_work")
         temp_dir.mkdir(parents=True, exist_ok=True)
         ass_file = temp_dir / f"_temp_clip{idx}.ass"
+        punch_on = bool(punch_keyframes and len(punch_keyframes) > 1)
+        # (label, emoji, sfx, progress, layout, crop, punch, captions)
         attempts = [("as requested", caption_emoji, sfx_events,
-                     progress_bar, layout, crop)]
+                     progress_bar, layout, crop, punch_on, True)]
         if caption_emoji:
             attempts.append(("without caption emoji", False, sfx_events,
-                             progress_bar, layout, crop))
+                             progress_bar, layout, crop, punch_on, True))
         if sfx_events or progress_bar:
             attempts.append(("without SFX/progress inputs", False, None,
-                             False, layout, crop))
+                             False, layout, crop, punch_on, True))
+        if punch_on:
+            attempts.append(("without punch-in zooms", False, None,
+                             False, layout, crop, False, True))
+        attempts.append(("without captions/hook", False, None, False,
+                         layout, crop, False, False))
         if layout == "split":
             attempts.append(("standard-layout fallback", False, None,
-                             False, "standard", None))
+                             False, "standard", None, False, True))
+        attempts.append(("bare minimum render", False, None, False,
+                         "standard", None, False, False))
+        # Dedupe identical configs (e.g. no captions requested at all
+        # upstream still yields distinct labels only when they differ).
+        _seen, _deduped = set(), []
+        for _att in attempts:
+            _cfg = _att[1:]
+            # sfx_events list is unhashable; key on its presence.
+            _key = (_cfg[0], _cfg[1] is not None, _cfg[2], _cfg[3],
+                    _cfg[4] is not None, _cfg[5], _cfg[6])
+            if _key in _seen:
+                continue
+            _seen.add(_key)
+            _deduped.append(_att)
+        attempts = _deduped
         ok = False
         for attempt_no, (label, emoji_on, sfx_use, progress_use,
-                         layout_use, crop_use) in enumerate(attempts):
+                         layout_use, crop_use, punch_use,
+                         captions_use) in enumerate(attempts):
             if attempt_no:
                 print(f"[Render][WARN] Clip {idx} retry "
                       f"{attempt_no}: {label}")
                 out_path.unlink(missing_ok=True)
             with open(ass_file, "w", encoding="utf-8") as f:
-                f.write(make_ass(emoji_on, layout_use))
+                f.write(make_ass(emoji_on, layout_use, captions_use))
             ok = render_clip(render_source,
                              str(ass_file).replace("\\", "/"),
                              str(out_path), render_start, duration,
                              crop_use,
-                             punch_keyframes=punch_keyframes,
+                             punch_keyframes=punch_keyframes
+                             if punch_use else None,
                              anchor=anchor, video_size=video_size,
                              sfx_events=sfx_use,
                              progress=(progress_colour, duration)
