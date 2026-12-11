@@ -1796,16 +1796,16 @@ print("S8 ASS emphasis OK (off byte-identical, 1 pop/page, emoji gated)")
 
 # C) Punch-in keyframes: sentence + pause triggers, min hold, alternating.
 _kf8 = _rc8.punch_in_keyframes(_words8, 0, 6)
-assert _kf8 == [(0.0, 1.0), (2.2, 1.2), (4.2, 1.0)], _kf8
+assert _kf8 == [(0.0, 1.0), (2.2, 1.15), (4.2, 1.0)], _kf8
 _words8b = [{"word": w, "start": a, "end": b} for w, a, b in [
     ("One.", 0.0, 0.4), ("Two", 0.5, 0.8), ("three.", 0.8, 1.2),
     ("Four", 2.0, 2.4), ("five.", 2.4, 2.8), ("Six", 4.0, 4.4),
     ("seven", 4.4, 4.8), ("eight.", 4.8, 5.2), ("Nine", 6.5, 6.9),
     ("ten", 6.9, 7.3)]]
 _kf8b = _rc8.punch_in_keyframes(_words8b, 0, 8)
-assert [z for _, z in _kf8b] == [1.0, 1.2, 1.0, 1.2], _kf8b
-assert all(b[0] - a[0] >= 1.2 for a, b in zip(_kf8b, _kf8b[1:]))
-print("S8 keyframes OK (triggers, min hold, alternating 1.0/1.2)")
+assert [z for _, z in _kf8b] == [1.0, 1.15, 1.0, 1.15], _kf8b
+assert all(b[0] - a[0] >= 1.6 for a, b in zip(_kf8b, _kf8b[1:]))
+print("S8 keyframes OK (triggers, min hold, alternating 1.0/1.15)")
 
 # D) Filtergraph: off = exact pre-Series-8 strings; on = zoom stage with
 # captions still burned last, in output space.
@@ -1872,8 +1872,8 @@ assert (_vid8["width"], _vid8["height"]) == (1080, 1920), _meta8
 assert any(st["codec_type"] == "audio" for st in _meta8["streams"])
 assert abs(float(_meta8["format"]["duration"]) - 6.0) < 0.2, _meta8
 _, _x0, _x1 = _red_bbox8(_out8, 1)   # before the 2.2 s trigger: zoom 1.0
-_, _y0, _y1 = _red_bbox8(_out8, 3)   # after: zoomed in 1.2x
-assert (_y1 - _y0) > (_x1 - _x0) * 1.1, ((_x0, _x1), (_y0, _y1))
+_, _y0, _y1 = _red_bbox8(_out8, 3)   # after: zoomed in 1.15x
+assert (_y1 - _y0) > (_x1 - _x0) * 1.08, ((_x0, _x1), (_y0, _y1))
 assert abs((_y0 + _y1) / 2 - (_x0 + _x1) / 2) <= 16  # centre anchored
 print("S8 synthetic blur render OK (1080x1920, audio, zoom in, anchored)")
 
@@ -1888,7 +1888,7 @@ assert _rc8.render_clip(
     punch_keyframes=_kf8, anchor=(0.5, 0.5), video_size=(1280, 720))
 _, _x0, _x1 = _red_bbox8(_face_out8, 1)
 _, _y0, _y1 = _red_bbox8(_face_out8, 3)
-assert (_y1 - _y0) > (_x1 - _x0) * 1.1, ((_x0, _x1), (_y0, _y1))
+assert (_y1 - _y0) > (_x1 - _x0) * 1.08, ((_x0, _x1), (_y0, _y1))
 assert abs((_y0 + _y1) / 2 - (_x0 + _x1) / 2) <= 16
 print("S8 synthetic face-crop render OK (zoom in, face anchored)")
 
@@ -2088,17 +2088,21 @@ for _at83, _exp83 in [(1.5, 270), (3, 540), (5.5, 990)]:
     assert _edge83 is not None and abs(_edge83 - _exp83) < 40, (
         _at83, _edge83)
 assert _bar_edge83(_frame83(_off83, 3, "off")) is None
-# CTA emerald pill at t=5.3, absent in baseline.
-_cta_px83 = _frame83(_cta83, 5.3, "cta").getpixel((540, 1450))
-assert _cta_px83[1] > 90 and _cta_px83[0] < 60, _cta_px83
-_off_px83 = _frame83(_off83, 5.3, "off").getpixel((540, 1450))
-assert sum(abs(a - b) for a, b in zip(_cta_px83, _off_px83)) > 60, (
-    _cta_px83, _off_px83)
+# CTA emerald pill at t=5.3, absent in baseline. (Polish: pill bottom
+# anchor moved 1500 -> 1400, above the raised caption zone; scan the
+# pill band for emerald pixels instead of one point sample.)
+def _emerald_px83(im):
+    return sum(1 for y in range(1250, 1430, 4) for x in range(150, 930, 4)
+               if im.getpixel((x, y))[1] > 90
+               and im.getpixel((x, y))[0] < 60)
+
+
+assert _emerald_px83(_frame83(_cta83, 5.3, "cta")) > 200
+assert _emerald_px83(_frame83(_off83, 5.3, "off")) == 0
 # Full stack: hook + bar + CTA together, duration/dims intact.
 assert _frame83(_full83, 1, "full").getpixel((540, 300))[0] < 40
 assert abs(_bar_edge83(_frame83(_full83, 3, "full")) - 540) < 40
-_full_cta83 = _frame83(_full83, 5.3, "full").getpixel((540, 1450))
-assert _full_cta83[1] > 90 and _full_cta83[0] < 60, _full_cta83
+assert _emerald_px83(_frame83(_full83, 5.3, "full")) > 200
 _meta83 = _probe8(_full83)
 assert abs(float(_meta83["format"]["duration"]) - 6.0) < 0.2, _meta83
 print("S8.23 synthetic renders OK (each alone + full stack, pixel-proved)")
@@ -2254,5 +2258,124 @@ assert _im84b.getpixel((5, 960))[1] > 90  # bold border → style honoured
 assert client.delete(f"/api/jobs/{_thumb4_id}").status_code == 204
 print("S8.4 stored style OK (_generate_thumbnails honours bold)")
 print("SERIES 8 STEP 4 CHECKS PASSED")
+
+
+# ── Series 8 polish (from the user's first real full-interactive clip) ──
+# 1) Smoother zoom constants; 2) CTA/thumbnail pill contrast by
+# luminance; 3) caption safe zone; 4) clip-end trailing trim;
+# 5) page-level emoji. (Keyframe/synthetic-zoom asserts above already
+# cover the new 1.15 depth + 1.6 s hold on real renders.)
+assert (_rc8.PUNCH_ZOOM, _rc8.PUNCH_MIN_HOLD, _rc8.PUNCH_EASE) == \
+    (1.15, 1.6, 0.5)
+assert "pow(" in _rc8._zoom_expr(_kf8) and "6*" in _rc8._zoom_expr(_kf8)
+print("S8 polish zoom OK (1.15 depth, 1.6s hold, 0.5s smootherstep)")
+
+# 2) Contrast: light pills get ink text, dark pills keep white — in the
+# renderer (CTA style line) and the backend (bold thumbnail pill).
+for _rgb_pol, _want_pol in [((255, 212, 0), (28, 42, 33)),      # yellow
+                            ((4, 120, 87), (255, 255, 255)),     # emerald
+                            ((255, 255, 255), (28, 42, 33)),     # white
+                            ((0, 0, 0), (255, 255, 255))]:       # black
+    assert _rc8.pill_text_rgb(_rgb_pol) == _want_pol, _rgb_pol
+    assert backend._pill_text_rgb(_rgb_pol) == _want_pol, _rgb_pol
+_ass_yellow_pol = _rc8.build_ass_captions(
+    _words8, 0, 6, cta_text="Follow for more",
+    cta_colour=_rc8.hex_to_ass_colour("#FFD400"))
+_cta_style_pol = next(l for l in _ass_yellow_pol.splitlines()
+                      if l.startswith("Style: CTA"))
+assert "&H00212A1C" in _cta_style_pol, _cta_style_pol  # ink text
+assert ",60,60,520,1" in _cta_style_pol  # above raised captions
+_ass_emerald_pol = _rc8.build_ass_captions(
+    _words8, 0, 6, cta_text="Follow for more")
+assert "&H00FFFFFF,&H00FFFFFF,&H00577804" in _ass_emerald_pol
+print("S8 polish contrast OK (yellow/white->ink, emerald/black->white)")
+
+# Yellow bold thumbnail: pill band carries dark (ink) text pixels.
+_pol_id = "smokeseries8polish"
+_pol_dir = backend.OUTPUTS_DIR / _pol_id
+_pol_dir.mkdir(parents=True, exist_ok=True)
+_shutil84.copy(_full83, _pol_dir / "clip1.mp4")
+assert backend._make_thumbnail(
+    _pol_id, dict(_clip84), style="bold",
+    brand_color="#FFD400") == "clip1_thumb.jpg"
+_im_pol = _Image.open(_pol_dir / "clip1_thumb.jpg").convert("RGB")
+_dark_pol = sum(1 for y in range(1400, 1680, 4) for x in range(100, 900, 4)
+                if sum(_im_pol.getpixel((x, y))) < 200)
+assert _dark_pol > 50, _dark_pol  # ink text on the yellow pill
+print("S8 polish thumbnail OK (ink text on yellow brand pill)")
+
+# 3) Caption safe zone: every template's MarginV clears the bottom
+# ~13% (250 px) of 1920; synthetic frame proves caption pixels sit
+# above the danger zone on a plain background.
+for _tpl_pol in ("classic", "bold", "minimal"):
+    assert _rc8.CAPTION_TEMPLATES[_tpl_pol]["margin_v"] >= 250, _tpl_pol
+    _hdr_pol = _rc8.build_ass_header(_tpl_pol)
+    _style_pol = next(l for l in _hdr_pol.splitlines()
+                      if l.startswith("Style: Default"))
+    assert ",15,15,260,1" in _style_pol, _style_pol
+_plain_pol = _tmp8 / "plain.mp4"
+_sp8.run([_ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+          "color=c=0x102030:s=1280x720:r=30:d=3", "-f", "lavfi", "-i",
+          "sine=frequency=440:d=3", "-c:v", "libx264",
+          "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+          str(_plain_pol)], check=True)
+_cap_ass_pol = _tmp8 / "cap_pol.ass"
+_cap_ass_pol.write_text(_rc8.build_ass_captions(_words8, 0, 6),
+                        encoding="utf-8")
+_cap_out_pol = _tmp8 / "cap_pol.mp4"
+assert _rc8.render_clip(str(_plain_pol), str(_cap_ass_pol),
+                        str(_cap_out_pol), 0, 3)
+_cap_frame_pol = _frame83(_cap_out_pol, 0.7, "cappol")
+_bright_ys_pol = [y for y in range(0, 1920, 2) for x in range(0, 1080, 2)
+                  if sum(_cap_frame_pol.getpixel((x, y))) > 600]
+assert _bright_ys_pol, "caption text not found in frame"
+assert max(_bright_ys_pol) <= 1920 - 250, max(_bright_ys_pol)
+print("S8 polish safe zone OK (MarginV 260, captions above bottom 13%)")
+
+# 4) Trailing trim: gap > 1.5 s caps at last word + 0.5 s; smaller
+# gaps and wordless clips are untouched; synthetic render duration.
+_words_pol = [{"word": "done.", "start": 2.5, "end": 3.0}]
+assert _rc8.effective_clip_end(_words_pol, 0, 11.0) == 3.5
+assert _rc8.effective_clip_end(_words_pol, 0, 4.5) == 4.5   # gap = 1.5
+assert _rc8.effective_clip_end(_words_pol, 0, 4.4) == 4.4
+assert _rc8.effective_clip_end([], 0, 11.0) == 11.0
+assert _rc8.effective_clip_end(_words8, 0, 6) == 6  # gap 0.3, untouched
+(_tmp8 / "clips_trail.json").write_text(_json8.dumps([{
+    "start": 0, "end": 6, "score": 0.9}]), encoding="utf-8")
+(_tmp8 / "transcript_trail.json").write_text(
+    _json8.dumps({"words": _words_pol}), encoding="utf-8")
+_trail_dir_pol = _tmp8 / "out_trail"
+_proc_pol = _sp8.run(
+    [_sys8.executable,
+     str(backend.REPO_ROOT / "pipeline" / "render_clips.py"),
+     "--video", str(_src8), "--clips", str(_tmp8 / "clips_trail.json"),
+     "--transcript", str(_tmp8 / "transcript_trail.json"),
+     "--output-dir", str(_trail_dir_pol)],
+    cwd=str(_tmp8), capture_output=True, text=True,
+    encoding="utf-8", errors="replace", timeout=300)
+assert _proc_pol.returncode == 0, (_proc_pol.stdout + _proc_pol.stderr)[-800:]
+assert "trailing trim" in _proc_pol.stdout, _proc_pol.stdout[-800:]
+_trail_out_pol = next(_trail_dir_pol.glob("*.mp4"))
+assert abs(float(_probe8(_trail_out_pol)["format"]["duration"]) - 3.5) < 0.2
+print("S8 polish trailing trim OK (gap>1.5 caps, else untouched, render)")
+
+# 5) Page-level emoji: number wins emphasis, concept word still gets
+# the emoji; max one per page; off = identical.
+_words_emoji_pol = [{"word": w, "start": a, "end": b} for w, a, b in [
+    ("Only", 0.0, 0.3), ("20", 0.3, 0.6), ("hours", 0.6, 1.0),
+    ("to", 1.0, 1.2), ("learn", 1.2, 1.6), ("it.", 1.6, 2.0)]]
+_ass_emoji_pol = _rc8.build_ass_captions(
+    _words_emoji_pol, 0, 3, emphasis=True, emoji=True)
+assert "hours ⏰" in _ass_emoji_pol, _ass_emoji_pol
+assert "📚" not in _ass_emoji_pol  # max one emoji per page
+assert _ass_emoji_pol.count("⏰") == 1
+_ass_noemoji_pol = _rc8.build_ass_captions(
+    _words_emoji_pol, 0, 3, emphasis=True, emoji=False)
+assert "⏰" not in _ass_noemoji_pol
+# Existing Step 1 words: page 2 (5000 emphasised, money concept) now
+# also earns its emoji — two money emojis across the three pages.
+assert _ass_emoji8.count("💰") == 2, _ass_emoji8
+print("S8 polish emoji OK (page-level, max 1/page, off identical)")
+print("SERIES 8 POLISH CHECKS PASSED")
 
 print("SMOKE TEST PASSED")

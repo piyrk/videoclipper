@@ -493,9 +493,20 @@ audio are byte-identical to before. Trim re-renders and review-mode
 selection renders honour the job's stored toggles. Finished clips show
 small badges for whichever toggles the job used.
 
+Two always-on render fixes from the Series 8 polish (the user's first
+real full-interactive test clip): **captions now sit above the bottom
+~13% of the frame** (MarginV 260 on every template, CTA pill raised to
+match) so Shorts/Reels title/channel UI can't cover them — this
+intentionally changes caption files versus earlier versions, toggles
+off included; and a **trailing trim** caps a clip's render end at
+last-spoken-word + 0.5 s when the scored end runs more than 1.5 s past
+the speech (applause/credits tails), never cutting into speech.
+
 **Punch-in zooms** (`punch_in`). The frame eases between 1.0× and
-1.2× on sentence starts and after pauses of ~0.6 s or more (word
-timestamps; minimum 1.2 s between changes, 0.25 s smoothstep ease).
+1.15× on sentence starts and after pauses of ~0.6 s or more (word
+timestamps; minimum 1.6 s between changes, 0.5 s smootherstep ease —
+a slow pro-editor push; softened in the Series 8 polish after the
+first real test clip).
 The zoom is anchored on the tracked face centre when face tracking is
 active, so the speaker stays put while the frame breathes; in
 blur-letterbox mode the foreground zooms around its centre and the
@@ -515,10 +526,13 @@ ALL-CAPS words, mid-sentence Capitalised words, then emoji-concept
 words. At most one word per caption page pops, so it stays special.
 Works with all three caption templates.
 
-**Emoji accents** (`caption_emoji`, only with keyword emphasis). A
-curated emoji is appended after concept words (*money* 💰, *fire* 🔥,
-*time* ⏰, *growth* 📈, *warning* ⚠️, *love* ❤️, *idea* 💡, *check* ✅,
-plus Hinglish equivalents). **Honest caveat:** whether the emoji
+**Emoji accents** (`caption_emoji`, only with keyword emphasis). One
+curated emoji per caption page is appended after the first concept
+word anywhere on the page (*money* 💰, *fire* 🔥, *time/hours* ⏰,
+*growth* 📈, *warning* ⚠️, *love* ❤️, *idea* 💡, *check* ✅,
+*learn/study* 📚, *speak/voice* 🎤, *brain* 🧠, *target/goal* 🎯,
+*rocket* 🚀, plus Hinglish equivalents) — even when a number wins the
+emphasis pop, so "20 hours" still earns its ⏰. **Honest caveat:** whether the emoji
 renders in colour depends on a colour-emoji font on the machine doing
 the rendering (Windows ships Segoe UI Emoji; libass may still draw it
 monochrome or as a box on systems without one) — which is exactly why
@@ -554,7 +568,9 @@ when set, otherwise emerald.
 (default text "Follow for more", max 40 characters) above the caption
 zone for the last ~1.5 s, in the brand colour when set, otherwise
 emerald — it never covers the captions, even when they run to the
-final frame.
+final frame. The pill's text colour is chosen by luminance (near-black
+on light brand colours like yellow, white on dark ones); the bold
+thumbnail pill follows the same rule.
 
 **Thumbnail style** (`thumbnail_style`, step 4). `classic` (default)
 is the original frame-at-40% + title thumbnail, unchanged. `bold`

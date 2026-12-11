@@ -920,6 +920,26 @@ def _brand_rgb(brand_color) -> tuple:
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
+def _pill_text_rgb(rgb) -> tuple:
+    """Readable text colour on a brand pill: near-black ink (#1c2a21)
+    or white, whichever has the higher WCAG contrast ratio. Mirrors
+    render_clips.pill_text_rgb (Series 8 polish — a yellow brand
+    colour made white pill text nearly invisible)."""
+    def _lin(c):
+        c = c / 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    def _lum(colour):
+        r, g, b = (_lin(c) for c in colour)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    lum = _lum(rgb)
+    ink = (0x1C, 0x2A, 0x21)
+    white_contrast = 1.05 / (lum + 0.05)
+    ink_contrast = (lum + 0.05) / (_lum(ink) + 0.05)
+    return ink if ink_contrast > white_contrast else (255, 255, 255)
+
+
 def _shorten_thumb_title(title: str, max_words: int = 5) -> str:
     """Hook title → thumbnail text: first <=5 words, upper-cased."""
     words = (title or "").split()
@@ -1112,9 +1132,13 @@ def _make_thumbnail_bold(job_id: str, clip: dict, brand_color=None,
                     except Exception:
                         pass  # emoji is decoration; never break the thumb
                     x += emoji_w
-                draw.text((x, y), line, font=font, fill=(255, 255, 255, 255),
+                pill_text = _pill_text_rgb(brand)
+                draw.text((x, y), line, font=font,
+                          fill=pill_text + (255,),
                           stroke_width=max(2, size // 22),
-                          stroke_fill=(0, 0, 0, 255))
+                          stroke_fill=((255, 255, 255, 255)
+                                       if pill_text != (255, 255, 255)
+                                       else (0, 0, 0, 255)))
                 y += line_h
         # Thin brand frame border.
         draw.rectangle([5, 5, w - 6, h - 6], outline=brand + (255,),

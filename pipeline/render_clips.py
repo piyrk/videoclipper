@@ -56,12 +56,18 @@ EMPHASIS_POWER_WORDS = {
 EMPHASIS_EMOJI = {
     "money": "💰", "paisa": "💰", "paise": "💰", "rupaye": "💰",
     "fire": "🔥", "aag": "🔥",
-    "time": "⏰", "waqt": "⏰",
-    "growth": "📈",
+    "time": "⏰", "waqt": "⏰", "hour": "⏰", "hours": "⏰",
+    "minute": "⏰", "minutes": "⏰",
+    "growth": "📈", "grow": "📈", "chart": "📈",
     "warning": "⚠️", "khatra": "⚠️",
     "love": "❤️", "pyaar": "❤️",
     "idea": "💡",
     "check": "✅", "done": "✅", "sahi": "✅",
+    "learn": "📚", "study": "📚", "book": "📚", "padhai": "📚",
+    "speak": "🎤", "voice": "🎤", "talk": "🎤", "bolo": "🎤",
+    "brain": "🧠", "mind": "🧠", "dimaag": "🧠",
+    "target": "🎯", "goal": "🎯",
+    "rocket": "🚀", "launch": "🚀",
 }
 
 
@@ -101,20 +107,25 @@ def _pick_emphasis_index(group: list):
 # ONLY the ASS style fields listed here (font size, bold, border/box,
 # outline, shadow, bottom margin) — plus, for "bold", upper-cased caption
 # text. The highlight colour is separately parameterised (brand colour).
+# margin_v 260 (Series 8 polish): the caption block's bottom sits 260 px
+# above the frame bottom — clear of the bottom ~13% of the 1920 height
+# where Shorts/Reels draw the title, channel row and buttons. (Before
+# this, margins of 30–60 put captions right at the edge, under that UI;
+# the user's first real test clip showed exactly that.)
 CAPTION_TEMPLATES = {
     "classic": {"fontsize": 54, "bold": -1, "border_style": 1, "outline": 4,
-                "shadow": 2, "margin_v": 45, "uppercase": False},
+                "shadow": 2, "margin_v": 260, "uppercase": False},
     "bold":    {"fontsize": 68, "bold": -1, "border_style": 3, "outline": 2,
-                "shadow": 0, "margin_v": 60, "uppercase": True},
+                "shadow": 0, "margin_v": 260, "uppercase": True},
     "minimal": {"fontsize": 40, "bold": 0, "border_style": 1, "outline": 2,
-                "shadow": 1, "margin_v": 30, "uppercase": False},
+                "shadow": 1, "margin_v": 260, "uppercase": False},
 }
 
 # The classic Style line, exactly as it appears in ASS_HEADER below. The
 # parameterised header is built by swapping this one line, so every other
 # byte of the header (and therefore the classic render) is unchanged.
 _CLASSIC_STYLE_LINE = ("Style: Default,Arial Black,54,&H00FFFFFF,&H0000FFFF,"
-                       "&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,15,15,45,1")
+                       "&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,15,15,260,1")
 
 
 def hex_to_ass_colour(value: str):
@@ -127,6 +138,43 @@ def hex_to_ass_colour(value: str):
         return None
     rr, gg, bb = (m.group(1)[i:i + 2].upper() for i in (0, 2, 4))
     return f"&H00{bb}{gg}{rr}&"
+
+
+def _relative_luminance(rgb) -> float:
+    """WCAG relative luminance of an (r, g, b) 0–255 triple."""
+    def _lin(c):
+        c = c / 255
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (_lin(c) for c in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def pill_text_rgb(rgb) -> tuple:
+    """Readable text colour on a pill of colour `rgb`: near-black ink
+    (#1c2a21) or white, whichever has the higher WCAG contrast ratio.
+    (Series 8 polish: a yellow brand colour made the CTA's white text
+    nearly invisible on the user's first real test clip.)"""
+    lum = _relative_luminance(rgb)
+    ink = (0x1C, 0x2A, 0x21)
+    ink_lum = _relative_luminance(ink)
+    white_contrast = 1.05 / (lum + 0.05)
+    ink_contrast = (lum + 0.05) / (ink_lum + 0.05)
+    return ink if ink_contrast > white_contrast else (255, 255, 255)
+
+
+def _ass_colour_rgb(value: str):
+    """ASS '&HAABBGGRR&' → (r, g, b), or None if unparseable."""
+    m = re.fullmatch(r"&H[0-9a-fA-F]{2}([0-9a-fA-F]{6})&?",
+                     str(value or "").strip())
+    if not m:
+        return None
+    bb, gg, rr = (int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4))
+    return (rr, gg, bb)
+
+
+def _rgb_to_ass_colour(rgb) -> str:
+    r, g, b = rgb
+    return f"&H00{b:02X}{g:02X}{r:02X}&"
 
 
 def build_ass_header(template: str = "classic",
@@ -145,8 +193,10 @@ def build_ass_header(template: str = "classic",
     (verified empirically) and whose padding is the Outline width:
     Hook = white text on a 60%-opaque black pill in the upper safe zone
     (alignment 8, MarginV 250 — below platform chrome, far above the
-    captions); CTA = white text on a brand-colour pill (alignment 2,
-    MarginV 420 — above the caption zone)."""
+    captions); CTA = text on a brand-colour pill (alignment 2,
+    MarginV 520 — above the raised caption zone), with the text colour
+    chosen by pill luminance (pill_text_rgb) so a light brand colour
+    gets near-black text instead of unreadable white."""
     t = CAPTION_TEMPLATES.get(template) or CAPTION_TEMPLATES["classic"]
     style = (
         f"Style: Default,Arial Black,{t['fontsize']},&H00FFFFFF,"
@@ -156,13 +206,15 @@ def build_ass_header(template: str = "classic",
     )
     header = ASS_HEADER.replace(_CLASSIC_STYLE_LINE, style)
     if overlay:
+        cta_text = _rgb_to_ass_colour(pill_text_rgb(
+            _ass_colour_rgb(cta_colour) or (4, 120, 87))).rstrip("&")
         header = header.replace(
             "\n\n[Events]",
             "\nStyle: Hook,Arial Black,64,&H00FFFFFF,&H00FFFFFF,"
             "&H66000000,&H66000000,-1,0,0,0,100,100,0,0,3,16,0,8,60,60,250,1"
-            f"\nStyle: CTA,Arial Black,56,&H00FFFFFF,&H00FFFFFF,"
+            f"\nStyle: CTA,Arial Black,56,{cta_text},{cta_text},"
             f"{cta_colour.rstrip('&')},{cta_colour.rstrip('&')},"
-            "-1,0,0,0,100,100,0,0,3,18,0,2,60,60,420,1"
+            "-1,0,0,0,100,100,0,0,3,18,0,2,60,60,520,1"
             "\n\n[Events]")
     return header
 
@@ -180,7 +232,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial Black,54,&H00FFFFFF,&H0000FFFF,&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,15,15,45,1
+Style: Default,Arial Black,54,&H00FFFFFF,&H0000FFFF,&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,15,15,260,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -294,7 +346,7 @@ def _overlay_events(hook_text, cta_text, duration: float) -> list:
         events.append(
             f"Dialogue: 1,{seconds_to_ass(cta_start)},"
             f"{seconds_to_ass(duration)},CTA,,0,0,0,,"
-            f"{{\\an2\\move(540,1560,540,1500,0,300)\\fad(250,0)}}{wrapped}")
+            f"{{\\an2\\move(540,1460,540,1400,0,300)\\fad(250,0)}}{wrapped}")
     return events
 
 
@@ -321,8 +373,11 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
 
     Series 8: `emphasis` (opt-in, default off) scale-pops + accent-colours
     the single strongest keyword per caption page (see _pick_emphasis_index);
-    `emoji` additionally appends a curated emoji after concept words and is
-    only meaningful with emphasis on. Both off = byte-identical output.
+    `emoji` additionally appends ONE curated emoji per caption page, after
+    the first concept word anywhere on the page — not only when that word
+    is the emphasised one (a number outranks concept words, so "20 hours"
+    emphasises 20 but still earns its clock emoji). Only meaningful with
+    emphasis on. Both off = byte-identical output.
 
     Series 8 Step 3: `hook_text` / `cta_text` (opt-in, default None) add
     layer-1 overlay events — hook title in the upper safe zone for the
@@ -346,6 +401,12 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
 
         accent = emphasis_colour or EMPHASIS_COLOUR
         emphasis_idx = _pick_emphasis_index(group) if emphasis else None
+        emoji_idx = None
+        if emphasis and emoji:
+            for i, w in enumerate(group):
+                if w["word"].lower().strip(".,!?;:'\"()") in EMPHASIS_EMOJI:
+                    emoji_idx = i
+                    break
         karaoke_parts = []
         for i, w in enumerate(group):
             dur_cs = max(1, int((w["end"] - w["start"]) * 100))
@@ -362,19 +423,19 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
                 pop = (f"\\fscx100\\fscy100"
                        f"\\t({offset_ms},{offset_ms + 80},\\fscx132\\fscy132)"
                        f"\\t({offset_ms + 80},{offset_ms + 230},\\fscx100\\fscy100)")
-                suffix = ""
-                if emoji and lookup in EMPHASIS_EMOJI:
-                    suffix = f" {EMPHASIS_EMOJI[lookup]}"
+                suffix = f" {EMPHASIS_EMOJI[lookup]}" if i == emoji_idx else ""
                 karaoke_parts.append(
                     f"{{\\k{dur_cs}\\c{accent}{pop}}}{token}{suffix}"
                     f"{{\\c{BASE_COLOUR}\\fscx100\\fscy100}}"
                 )
             elif lookup in _CAPTION_ENERGY_WORDS:
+                suffix = f" {EMPHASIS_EMOJI[lookup]}" if i == emoji_idx else ""
                 karaoke_parts.append(
-                    f"{{\\k{dur_cs}\\c{highlight_colour}}}{token}{{\\c{BASE_COLOUR}}}"
+                    f"{{\\k{dur_cs}\\c{highlight_colour}}}{token}{suffix}{{\\c{BASE_COLOUR}}}"
                 )
             else:
-                karaoke_parts.append(f"{{\\k{dur_cs}}}{token}")
+                suffix = f" {EMPHASIS_EMOJI[lookup]}" if i == emoji_idx else ""
+                karaoke_parts.append(f"{{\\k{dur_cs}}}{token}{suffix}")
 
         text = " ".join(karaoke_parts)
         lines.append(f"Dialogue: 0,{seconds_to_ass(max(0, line_start))},{seconds_to_ass(line_end)},Default,,0,0,0,,{text}")
@@ -483,21 +544,24 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
 # Face-anchored zoom keyframes alternating 1.0 ↔ PUNCH_ZOOM, triggered at
 # sentence starts and after pauses >= 0.6 s (from word timestamps — the
 # scorer's reaction signal is a per-clip boolean with no timestamp, so it
-# cannot place a zoom; sentence/pause triggers only). Minimum hold 1.2 s
-# between changes; each transition eases over 0.25 s.
+# cannot place a zoom; sentence/pause triggers only). Series 8 polish
+# (user asked for a smoother zoom after his first real test clip):
+# gentler depth (1.15), longer minimum hold (1.6 s) so it breathes
+# instead of pumping, and each transition eases over 0.5 s with a
+# smootherstep curve — a slow pro-editor push, not a punch.
 #
 # Filter approach (chosen over zoompan, which jitters, and over segment
 # renders + concat, which re-encodes joins and complicates audio): scale
 # with eval=frame driven by a generated zoom expression z(t) (a sum of
-# smoothstep ramps), then a fixed-size crop whose x/y expressions are
+# smootherstep ramps), then a fixed-size crop whose x/y expressions are
 # written in terms of z(t) so the anchor point stays put. Note crop's
 # in_w/in_h are config-time constants, NOT per-frame — the offsets must be
 # expressed via z(t) itself (verified on a synthetic grid render).
 # Captions are burned after this, in output space, so zooms never crop them.
-PUNCH_ZOOM = 1.2
-PUNCH_MIN_HOLD = 1.2
+PUNCH_ZOOM = 1.15
+PUNCH_MIN_HOLD = 1.6
 PUNCH_PAUSE = 0.6
-PUNCH_EASE = 0.25
+PUNCH_EASE = 0.5
 
 
 def punch_in_keyframes(words: list, clip_start: float, clip_end: float,
@@ -536,7 +600,9 @@ def _zoom_expr(keyframes: list):
     for (t, z), (_, prev_z) in zip(keyframes[1:], keyframes):
         delta = z - prev_z
         u = f"min(max((t-{t:.3f})/{PUNCH_EASE}\\,0)\\,1)"
-        expr += f"{delta:+.3f}*pow({u}\\,2)*(3-2*{u})"
+        # smootherstep: u^3 * (u * (6u - 15) + 10) — zero 1st AND 2nd
+        # derivative at both ends, so the push starts/stops imperceptibly.
+        expr += f"{delta:+.3f}*pow({u}\\,3)*({u}*(6*{u}-15)+10)"
     return expr
 
 
@@ -694,6 +760,30 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
         f"[blurred][scaled]overlay=(W-w)/2:(H-h)/2,"
         f"ass={ass_filter_path}[outv]"
     ), True
+
+# ─── Clip-end trailing trim (Series 8 polish) ───────────────────────────────
+# The user's first real test clip ran ~8 s into the TEDx credits with a
+# stuck misheard caption over applause. When the scored end extends well
+# beyond the last spoken word, that tail is silence/applause/credits —
+# cap the render at last-word-end + a short tail. Speech is never cut:
+# the cap only fires when the gap itself is > 1.5 s.
+TRAILING_GAP = 1.5
+TRAILING_TAIL = 0.5
+
+
+def effective_clip_end(words: list, clip_start: float, clip_end: float) -> float:
+    """Render end for a scored clip: clip_end unchanged unless it extends
+    > TRAILING_GAP beyond the last in-clip word's end, in which case
+    last-word-end + TRAILING_TAIL. No in-clip words → unchanged."""
+    ends = [w["end"] for w in words
+            if w["start"] >= clip_start - 0.1 and w["end"] <= clip_end + 0.1]
+    if not ends:
+        return clip_end
+    last_end = max(ends)
+    if clip_end - last_end > TRAILING_GAP:
+        return min(clip_end, last_end + TRAILING_TAIL)
+    return clip_end
+
 
 # ─── FFmpeg Rendering ─────────────────────────────────────────────────────────
 
@@ -867,7 +957,11 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
 
     for idx, clip in enumerate(clips, 1):
         start = clip["start"]
-        end = clip["end"]
+        end = effective_clip_end(words, start, clip["end"])
+        if end < clip["end"]:
+            print(f"[Render] Clip {idx}: trailing trim "
+                  f"{clip['end']:.1f}s → {end:.1f}s "
+                  f"(scored end ran past the last spoken word)")
         duration = end - start
         score = clip.get("score", 0)
         score_str = str(int(score * 100))
