@@ -44,6 +44,13 @@ export default function NewJob({ onCreated }: Props) {
   const [punchIn, setPunchIn] = useState(false)
   const [captionEmphasis, setCaptionEmphasis] = useState(false)
   const [captionEmoji, setCaptionEmoji] = useState(false)
+  // Series 8 Steps 2+3: same explicit opt-in rule, never preselected.
+  const [sfx, setSfx] = useState(false)
+  const [hookOverlay, setHookOverlay] = useState(false)
+  const [progressBar, setProgressBar] = useState(false)
+  const [ctaCard, setCtaCard] = useState(false)
+  const [ctaText, setCtaText] = useState('Follow for more')
+  const [thumbnailStyle, setThumbnailStyle] = useState<'classic' | 'bold'>('classic')
   const [insights, setInsights] = useState<Insights | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -83,6 +90,12 @@ export default function NewJob({ onCreated }: Props) {
         punch_in: punchIn,
         caption_emphasis: captionEmphasis,
         caption_emoji: captionEmphasis && captionEmoji,
+        sfx,
+        hook_overlay: hookOverlay,
+        progress_bar: progressBar,
+        cta_card: ctaCard,
+        cta_text: ctaText.trim() || 'Follow for more',
+        thumbnail_style: thumbnailStyle,
       }
       const job =
         mode === 'youtube'
@@ -391,6 +404,108 @@ export default function NewJob({ onCreated }: Props) {
                 </span>
               </span>
             </label>
+            <label htmlFor="sfx" className="flex cursor-pointer items-start gap-2.5">
+              <input
+                id="sfx"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={sfx}
+                onChange={(e) => setSfx(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Sound effects</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  A soft riser at the hook, whooshes on zooms, pops on
+                  keywords — quiet, under the speech.
+                </span>
+              </span>
+            </label>
+            <label htmlFor="hook_overlay" className="flex cursor-pointer items-start gap-2.5">
+              <input
+                id="hook_overlay"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={hookOverlay}
+                onChange={(e) => setHookOverlay(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Hook overlay</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  The clip's hook title as a pill near the top for the
+                  first couple of seconds.
+                </span>
+              </span>
+            </label>
+            <label htmlFor="progress_bar" className="flex cursor-pointer items-start gap-2.5">
+              <input
+                id="progress_bar"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={progressBar}
+                onChange={(e) => setProgressBar(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Progress bar</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  A thin bar along the top edge that fills as the clip
+                  plays, in your brand colour.
+                </span>
+              </span>
+            </label>
+            <label htmlFor="cta_card" className="flex cursor-pointer items-start gap-2.5">
+              <input
+                id="cta_card"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                checked={ctaCard}
+                onChange={(e) => setCtaCard(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">CTA card</span>
+                <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                  A call-to-action pill above the captions at the end
+                  of the clip.
+                </span>
+              </span>
+            </label>
+            {ctaCard && (
+              <div className="pl-6">
+                <label htmlFor="cta_text" className="text-sm font-medium">
+                  CTA text
+                </label>
+                <input
+                  id="cta_text"
+                  type="text"
+                  maxLength={40}
+                  value={ctaText}
+                  onChange={(e) => setCtaText(e.target.value)}
+                  placeholder="Follow for more"
+                  className="field mt-1 w-full"
+                />
+              </div>
+            )}
+            <div>
+              <label htmlFor="thumbnail_style" className="text-sm font-medium">
+                Thumbnail style
+              </label>
+              <select
+                id="thumbnail_style"
+                value={thumbnailStyle}
+                onChange={(e) =>
+                  setThumbnailStyle(e.target.value as 'classic' | 'bold')
+                }
+                className="field mt-1 w-full"
+              >
+                <option value="classic">Classic — frame + title</option>
+                <option value="bold">
+                  Bold — face-forward, big hook text, brand frame
+                </option>
+              </select>
+              <span className="mt-0.5 block text-sm font-normal text-ink-muted">
+                Bold picks the strongest face frame and puts a short,
+                huge hook on a brand-colour pill.
+              </span>
+            </div>
           </div>
         </div>
 

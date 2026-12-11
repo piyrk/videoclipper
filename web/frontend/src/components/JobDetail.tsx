@@ -41,6 +41,11 @@ function InteractiveBadges({ options }: { options: JobOptions }) {
   if (options.punch_in) badges.push('Punch-in zooms')
   if (options.caption_emphasis) badges.push('Keyword emphasis')
   if (options.caption_emphasis && options.caption_emoji) badges.push('Emoji accents')
+  if (options.sfx) badges.push('Sound effects')
+  if (options.hook_overlay) badges.push('Hook overlay')
+  if (options.progress_bar) badges.push('Progress bar')
+  if (options.cta_card) badges.push('CTA card')
+  if (options.thumbnail_style === 'bold') badges.push('Bold thumbnail')
   if (badges.length === 0) return null
   return (
     <p className="mt-2 flex flex-wrap items-center gap-1.5">

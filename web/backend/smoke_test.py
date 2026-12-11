@@ -1936,4 +1936,323 @@ assert client.delete(f"/api/jobs/{_trim8_id}").status_code == 204
 print("S8 trim OK (re-render carries the job's interactive flags)")
 print("SERIES 8 CHECKS PASSED")
 
+
+# ── Series 8 Steps 2+3: SFX layer + hook/progress/CTA cards ─────────────
+# Same rule: opt-in, default off, off = identical. Reuses the Step 1
+# synthetic source/words (6 s clip) defined above.
+import math as _math83
+import struct as _struct83
+import wave as _wave83
+
+# A) Options plumbing: defaults off, flag mapping, cta_text gating.
+_opts83 = backend.JobOptions()
+assert (_opts83.sfx, _opts83.hook_overlay, _opts83.progress_bar,
+        _opts83.cta_card, _opts83.cta_text) == (
+            False, False, False, False, "Follow for more")
+assert backend._interactive_args({"cta_text": "Subscribe!"}) == []
+assert backend._interactive_args({"sfx": True, "hook_overlay": True,
+                                  "progress_bar": True,
+                                  "cta_card": True}) == [
+    "--sfx", "--hook-overlay", "--progress-bar", "--cta-card"]
+assert backend._interactive_args(
+    {"cta_card": True, "cta_text": "Subscribe karo!"}) == [
+    "--cta-card", "--cta-text", "Subscribe karo!"]
+print("S8.23 options OK (default off, cta_text gated on cta_card)")
+
+# B) SFX pack: shipped WAVs exist, sane, non-silent; regeneration is
+# byte-identical (deterministic synth, no third-party audio).
+import make_sfx as _msfx83
+for _name83 in ("whoosh", "pop", "riser", "ding", "thud"):
+    _p83 = _rc8.SFX_DIR / f"{_name83}.wav"
+    assert _p83.exists(), _p83
+    with _wave83.open(str(_p83)) as _w83:
+        _frames83 = _w83.readframes(_w83.getnframes())
+        _dur83 = _w83.getnframes() / _w83.getframerate()
+        assert _w83.getframerate() == 48000 and _w83.getnchannels() == 1
+    _samples83 = _struct83.unpack(f"<{len(_frames83) // 2}h", _frames83)
+    _rms83 = _math83.sqrt(sum(x * x for x in _samples83)
+                          / len(_samples83)) / 32767
+    assert _dur83 <= 1.2 and _rms83 > 0.02, (_name83, _dur83, _rms83)
+_regen83 = _tmp8 / "sfx_regen"
+_msfx83.make_pack(_regen83)
+for _name83 in ("whoosh", "pop", "riser", "ding", "thud"):
+    assert (_regen83 / f"{_name83}.wav").read_bytes() == (
+        _rc8.SFX_DIR / f"{_name83}.wav").read_bytes(), _name83
+print("S8.23 SFX pack OK (48kHz mono, <=1.2s, non-silent, deterministic)")
+
+# C) SFX placement: riser always; whoosh/pop/ding only with their
+# visual toggles; spacing + priority caps.
+assert _rc8.plan_sfx_events(_words8, 0, 6) == [("riser", 0.0)]
+assert _rc8.plan_sfx_events(_words8, 0, 6, cta=True) == [
+    ("riser", 0.0), ("ding", 4.5)]
+_plan83 = _rc8.plan_sfx_events(_words8, 0, 6, punch_keyframes=_kf8,
+                               emphasis=True, cta=True)
+# pop@0.3 dropped (too close to riser), pop@4.5 loses to ding priority.
+assert _plan83 == [("riser", 0.0), ("whoosh", 2.1), ("pop", 2.8),
+                   ("whoosh", 4.1), ("ding", 4.5)], _plan83
+assert all(b[1] - a[1] >= 0.35 for a, b in zip(_plan83, _plan83[1:]))
+_many83 = [{"word": f"w{i}.", "start": i * 0.5, "end": i * 0.5 + 0.4}
+           for i in range(60)]
+assert len(_rc8.plan_sfx_events(
+    _many83, 0, 30,
+    punch_keyframes=_rc8.punch_in_keyframes(_many83, 0, 30),
+    emphasis=True, cta=True)) <= 12
+print("S8.23 SFX placement OK (gating, spacing, priority, cap)")
+
+# D) Overlay ASS: hook/CTA events, wrap/ellipsis, escaping, cta cap;
+# off stays byte-identical (Step 1 asserts above cover the baseline).
+_ass_hook83 = _rc8.build_ass_captions(
+    _words8, 0, 6, hook_text="This SECRET trick: 100% sach {hai}!")
+assert "Style: Hook" in _ass_hook83 and ",Hook,,0,0,0,," in _ass_hook83
+assert "(hai)!" in _ass_hook83 and "{hai}" not in _ass_hook83  # escaped
+assert ",CTA,,0,0,0,," not in _ass_hook83  # no CTA event without cta_text
+_ass_cta83 = _rc8.build_ass_captions(
+    _words8, 0, 6, cta_text="Follow karo bhai " * 4)
+assert ",CTA,,0,0,0,," in _ass_cta83
+_cta_line83 = next(l for l in _ass_cta83.splitlines() if ",CTA," in l)
+assert len(_cta_line83.split("}", 1)[1].replace("\\N", " ")) <= 41
+_long83 = _rc8.build_ass_captions(
+    _words8, 0, 6,
+    hook_text=" ".join(["bahut"] * 30) + " lambi hook line hai ye")
+_hook_line83 = next(l for l in _long83.splitlines() if ",Hook," in l)
+assert _hook_line83.count("\\N") <= 1 and "…" in _hook_line83
+assert _rc8.build_ass_captions(_words8, 0, 6, hook_text="  ",
+                               cta_text="") == _ass_off8
+print("S8.23 overlay ASS OK (events, wrap, escape, caps, empty=identical)")
+
+# E) Progress-bar filtergraph: bar stage appended, captions still
+# burned before it; off strings unchanged (asserted in Step 1).
+_vf_prog83, _cx83 = _rc8._video_filter(
+    "x.ass", {"x": 1, "y": 2, "w": 405, "h": 720},
+    progress=("047857", 6.0), bar_input=1)
+assert _cx83 and "[1:v]scale=w='max(2,trunc(1080*min(t/6.000" in _vf_prog83
+assert _vf_prog83.endswith("[base][pbar]overlay=0:0[outv]"), _vf_prog83
+_vf_prog_blur83, _ = _rc8._video_filter(
+    "x.ass", None, progress=("047857", 6.0), bar_input=1)
+assert "[base][pbar]overlay=0:0[outv]" in _vf_prog_blur83
+print("S8.23 progress filtergraph OK (eval=frame bar, overlay last)")
+
+
+# F) Synthetic renders: each toggle alone + full stack + off baseline,
+# via the real CLI on the Step 1 source (blur mode). Pixel sampling
+# proves hook pill / growing bar / CTA pill; audio diff proves SFX.
+(_tmp8 / "clips_hook.json").write_text(_json8.dumps([{
+    "start": 0, "end": 6, "score": 0.9,
+    "hook_text": "This SECRET trick saves 5000 rupees: 100% sach hai!"}]),
+    encoding="utf-8")
+
+
+def _render83(tag, extra_args, clips="clips_hook.json"):
+    out_dir = _tmp8 / f"out_{tag}"
+    proc = _sp8.run(
+        [_sys8.executable,
+         str(backend.REPO_ROOT / "pipeline" / "render_clips.py"),
+         "--video", str(_src8), "--clips", str(_tmp8 / clips),
+         "--transcript", str(_tmp8 / "transcript.json"),
+         "--output-dir", str(out_dir), *extra_args],
+        cwd=str(_tmp8), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=300)
+    assert proc.returncode == 0, (tag, (proc.stdout + proc.stderr)[-800:])
+    return next(out_dir.glob("*.mp4"))
+
+
+def _frame83(video, at, tag):
+    frame = _tmp8 / f"f83_{tag}_{at}.png"
+    _sp8.run([_ffmpeg, "-y", "-v", "error", "-ss", str(at), "-i",
+              str(video), "-frames:v", "1", str(frame)], check=True)
+    return _Image.open(frame).convert("RGB")
+
+
+def _bar_edge83(im):
+    xs = [x for x in range(1080)
+          if im.getpixel((x, 4))[1] > 90 and im.getpixel((x, 4))[0] < 60]
+    return max(xs) if xs else None
+
+
+_off83 = _render83("off", [])
+_hook83 = _render83("hook", ["--hook-overlay"])
+_prog83 = _render83("prog", ["--progress-bar"])
+_cta83 = _render83("cta", ["--cta-card"])
+_sfx83 = _render83("sfx", ["--sfx"])
+_full83 = _render83("full", ["--punch-in", "--caption-emphasis",
+                             "--caption-emoji", "--sfx", "--hook-overlay",
+                             "--progress-bar", "--cta-card",
+                             "--cta-text", "Follow karo {bhai} 100%"])
+
+# Hook pill present at t=1, absent in baseline; gone by t=4.
+assert _frame83(_hook83, 1, "hook").getpixel((540, 300))[0] < 40
+assert _frame83(_off83, 1, "off").getpixel((540, 300))[0] > 40
+# Progress bar actually grows: ~25% at 1.5s, ~50% at 3s, ~92% at 5.5s.
+for _at83, _exp83 in [(1.5, 270), (3, 540), (5.5, 990)]:
+    _edge83 = _bar_edge83(_frame83(_prog83, _at83, "prog"))
+    assert _edge83 is not None and abs(_edge83 - _exp83) < 40, (
+        _at83, _edge83)
+assert _bar_edge83(_frame83(_off83, 3, "off")) is None
+# CTA emerald pill at t=5.3, absent in baseline.
+_cta_px83 = _frame83(_cta83, 5.3, "cta").getpixel((540, 1450))
+assert _cta_px83[1] > 90 and _cta_px83[0] < 60, _cta_px83
+_off_px83 = _frame83(_off83, 5.3, "off").getpixel((540, 1450))
+assert sum(abs(a - b) for a, b in zip(_cta_px83, _off_px83)) > 60, (
+    _cta_px83, _off_px83)
+# Full stack: hook + bar + CTA together, duration/dims intact.
+assert _frame83(_full83, 1, "full").getpixel((540, 300))[0] < 40
+assert abs(_bar_edge83(_frame83(_full83, 3, "full")) - 540) < 40
+_full_cta83 = _frame83(_full83, 5.3, "full").getpixel((540, 1450))
+assert _full_cta83[1] > 90 and _full_cta83[0] < 60, _full_cta83
+_meta83 = _probe8(_full83)
+assert abs(float(_meta83["format"]["duration"]) - 6.0) < 0.2, _meta83
+print("S8.23 synthetic renders OK (each alone + full stack, pixel-proved)")
+
+# G) SFX audio: difference vs the off render is concentrated in the
+# riser window; no clipping; duration unchanged.
+def _audio83(video, tag):
+    wav = _tmp8 / f"a83_{tag}.wav"
+    _sp8.run([_ffmpeg, "-y", "-v", "error", "-i", str(video),
+              "-ac", "1", "-ar", "48000", str(wav)], check=True)
+    with _wave83.open(str(wav)) as w:
+        frames = w.readframes(w.getnframes())
+    return [x / 32767 for x in
+            _struct83.unpack(f"<{len(frames) // 2}h", frames)]
+
+
+_off_a83, _sfx_a83 = _audio83(_off83, "off"), _audio83(_sfx83, "sfx")
+assert abs(len(_off_a83) - len(_sfx_a83)) < 4800  # duration unchanged
+assert max(abs(x) for x in _sfx_a83) <= 0.944  # peak <= -0.5 dBFS
+
+
+def _goertzel83(samples, freq, t0, t1):
+    """Single-frequency DFT magnitude (amplitude estimate). The riser
+    sweeps 300→1200 Hz over 0.8 s, so at 0.55–0.75 s it sits near
+    1050 Hz — far from the 440 Hz test-tone speech. (A waveform diff
+    won't work: loudnorm latency differs between the two audio paths,
+    so the speech itself doesn't sample-align.)"""
+    seg = samples[int(t0 * 48000):int(t1 * 48000)]
+    w = 2 * _math83.pi * freq / 48000
+    coeff = 2 * _math83.cos(w)
+    s_prev = s_prev2 = 0.0
+    for x in seg:
+        s = x + coeff * s_prev - s_prev2
+        s_prev2, s_prev = s_prev, s
+    power = s_prev2 ** 2 + s_prev ** 2 - coeff * s_prev * s_prev2
+    return 2 * _math83.sqrt(max(power, 0.0)) / len(seg)
+
+
+_riser83 = _goertzel83(_sfx_a83, 1050, 0.55, 0.75)
+_off83_mag = _goertzel83(_off_a83, 1050, 0.55, 0.75)
+_late83 = _goertzel83(_sfx_a83, 1050, 1.6, 1.8)  # after the riser ends
+assert _riser83 > 0.005 and _riser83 > 4 * max(_off83_mag, _late83), (
+    _riser83, _off83_mag, _late83)
+print("S8.23 SFX audio OK (energy at trigger, no clipping, same length)")
+
+# H) Trim re-renders carry the Step 2+3 flags too.
+_trim83_id = "smokeseries823trim"
+_trim83_dir = backend.OUTPUTS_DIR / _trim83_id
+_trim83_dir.mkdir(parents=True, exist_ok=True)
+(_trim83_dir / "transcript.json").write_text('{"words": []}',
+                                             encoding="utf-8")
+_trim83_job = {
+    "id": _trim83_id, "source_type": "upload", "source": "src.mp4",
+    "source_path": str(_src8), "video_id": None, "thumbnail_url": None,
+    "embed_url": None, "status": "done", "step": "Complete",
+    "error": None, "created_at": 1700000000.0,
+    "started_at": 1700000000.0, "finished_at": 1700000060.0,
+    "options": {"num_clips": 1, "language": None, "model": "base",
+                "sfx": True, "hook_overlay": True, "progress_bar": True,
+                "cta_card": True, "cta_text": "Subscribe karo!"},
+    "clips": [{"clip_id": "1", "title": "S8.23 trim", "score": 0.5,
+               "duration": 6.0, "filename": "clip1.mp4", "size_mb": 0.1,
+               "tracking_mode": None, "start": 0.0, "end": 6.0}],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs[_trim83_id] = _trim83_job
+    backend._save_jobs(_jobs)
+_captured83 = {}
+_orig_run83 = backend.subprocess.run
+backend.subprocess.run = lambda cmd, **kw: (
+    _captured83.update(cmd=cmd), _FakeProc8())[1]
+try:
+    backend._run_trim(_trim83_id, "1", 0.0, 5.0)
+finally:
+    backend.subprocess.run = _orig_run83
+for _flag83 in ("--sfx", "--hook-overlay", "--progress-bar", "--cta-card",
+                "--cta-text", "Subscribe karo!"):
+    assert _flag83 in _captured83["cmd"], _captured83
+assert client.delete(f"/api/jobs/{_trim83_id}").status_code == 204
+print("S8.23 trim OK (re-render carries Step 2+3 flags + cta text)")
+print("SERIES 8 STEPS 2+3 CHECKS PASSED")
+
+
+# ── Series 8 Step 4: thumbnail v2 ("bold" style, classic default) ────────
+assert backend.JobOptions().thumbnail_style == "classic"
+assert backend._shorten_thumb_title(
+    "This secret money trick saves you thousands") == \
+    "THIS SECRET MONEY TRICK SAVES"
+assert backend._shorten_thumb_title("") == ""
+assert backend._brand_rgb(None) == (4, 120, 87)
+assert backend._brand_rgb("#FF5733") == (255, 87, 51)
+# Emoji: gated on the toggle; concept word required.
+assert backend._thumb_emoji("money trick", False) == (None, None)
+assert backend._thumb_emoji("plain words here", True) == (None, None)
+print("S8.4 thumbnail units OK (classic default, 5-word cap, emoji gating)")
+
+_thumb4_id = "smokeseries84thumb"
+_thumb4_dir = backend.OUTPUTS_DIR / _thumb4_id
+_thumb4_dir.mkdir(parents=True, exist_ok=True)
+import shutil as _shutil84
+_shutil84.copy(_full83, _thumb4_dir / "clip1.mp4")
+_clip84 = {"clip_id": "1", "filename": "clip1.mp4", "duration": 6.0,
+           "title": "This secret money trick saves you thousands easily",
+           "score": 0.9, "size_mb": 0.1, "tracking_mode": None,
+           "start": 0.0, "end": 6.0}
+# Classic: unchanged path, deterministic bytes for a fixed input.
+assert backend._make_thumbnail(_thumb4_id, _clip84) == "clip1_thumb.jpg"
+_classic84 = (_thumb4_dir / "clip1_thumb.jpg").read_bytes()
+assert backend._make_thumbnail(_thumb4_id, _clip84,
+                               style="classic") == "clip1_thumb.jpg"
+assert (_thumb4_dir / "clip1_thumb.jpg").read_bytes() == _classic84
+# Bold: 1080x1920, brand border, pill, scrim; differs from classic.
+# (Synthetic grid has no face → 40% fallback frame, same treatment.)
+assert backend._make_thumbnail(_thumb4_id, _clip84, style="bold",
+                               emoji=True) == "clip1_thumb.jpg"
+_bold84 = (_thumb4_dir / "clip1_thumb.jpg").read_bytes()
+assert _bold84 != _classic84
+_im84 = _Image.open(_thumb4_dir / "clip1_thumb.jpg").convert("RGB")
+assert _im84.size == (1080, 1920), _im84.size
+_border84 = _im84.getpixel((5, 960))
+assert _border84[1] > 90 and _border84[0] < 60, _border84  # emerald frame
+_pill84 = _im84.getpixel((494, 1600))
+assert _pill84[1] > 90 and _pill84[0] < 60, _pill84  # brand pill zone
+# Scrim: bottom corner much darker than the un-scrimmed top area.
+assert sum(_im84.getpixel((100, 1900))) < sum(_im84.getpixel((100, 200)))
+# Text region non-empty: white-ish pixels inside the pill band.
+_white84 = sum(1 for y in range(1400, 1680, 4) for x in range(100, 900, 4)
+               if sum(_im84.getpixel((x, y))) > 600)
+assert _white84 > 50, _white84
+print("S8.4 bold thumbnail OK (1080x1920, border/pill/scrim/text, fallback)")
+
+# Stored style honoured by _generate_thumbnails (trim uses same call).
+_job84 = {
+    "id": _thumb4_id, "source_type": "upload", "source": "src.mp4",
+    "source_path": str(_src8), "video_id": None, "thumbnail_url": None,
+    "embed_url": None, "status": "done", "step": "Complete",
+    "error": None, "created_at": 1700000000.0,
+    "started_at": 1700000000.0, "finished_at": 1700000060.0,
+    "options": {"num_clips": 1, "language": None, "model": "base",
+                "thumbnail_style": "bold"},
+    "clips": [dict(_clip84)],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs[_thumb4_id] = _job84
+    backend._save_jobs(_jobs)
+(_thumb4_dir / "clip1_thumb.jpg").unlink()
+backend._generate_thumbnails(_thumb4_id)
+assert (_thumb4_dir / "clip1_thumb.jpg").exists()
+_im84b = _Image.open(_thumb4_dir / "clip1_thumb.jpg").convert("RGB")
+assert _im84b.getpixel((5, 960))[1] > 90  # bold border → style honoured
+assert client.delete(f"/api/jobs/{_thumb4_id}").status_code == 204
+print("S8.4 stored style OK (_generate_thumbnails honours bold)")
+print("SERIES 8 STEP 4 CHECKS PASSED")
+
 print("SMOKE TEST PASSED")

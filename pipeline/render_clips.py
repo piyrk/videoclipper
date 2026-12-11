@@ -130,10 +130,23 @@ def hex_to_ass_colour(value: str):
 
 
 def build_ass_header(template: str = "classic",
-                     highlight_colour: str = HIGHLIGHT_COLOUR) -> str:
+                     highlight_colour: str = HIGHLIGHT_COLOUR,
+                     overlay: bool = False,
+                     cta_colour: str = "&H00577804&") -> str:
     """ASS_HEADER with the Style line parameterised by caption template and
     highlight (brand) colour. With the defaults it returns ASS_HEADER
-    unchanged, byte for byte."""
+    unchanged, byte for byte.
+
+    Series 8 Step 3: `overlay` adds Hook/CTA styles for the hook-title
+    and CTA-card events. ASS was chosen over drawtext because it composes
+    with the caption file we already burn (one filter, safe escaping,
+    fades/moves built in) and needs no font-file path. BorderStyle 3
+    paints an opaque box whose colour is the OutlineColour in libass
+    (verified empirically) and whose padding is the Outline width:
+    Hook = white text on a 60%-opaque black pill in the upper safe zone
+    (alignment 8, MarginV 250 — below platform chrome, far above the
+    captions); CTA = white text on a brand-colour pill (alignment 2,
+    MarginV 420 — above the caption zone)."""
     t = CAPTION_TEMPLATES.get(template) or CAPTION_TEMPLATES["classic"]
     style = (
         f"Style: Default,Arial Black,{t['fontsize']},&H00FFFFFF,"
@@ -141,7 +154,17 @@ def build_ass_header(template: str = "classic",
         f"0,0,0,100,100,0,0,{t['border_style']},{t['outline']},{t['shadow']},"
         f"2,15,15,{t['margin_v']},1"
     )
-    return ASS_HEADER.replace(_CLASSIC_STYLE_LINE, style)
+    header = ASS_HEADER.replace(_CLASSIC_STYLE_LINE, style)
+    if overlay:
+        header = header.replace(
+            "\n\n[Events]",
+            "\nStyle: Hook,Arial Black,64,&H00FFFFFF,&H00FFFFFF,"
+            "&H66000000,&H66000000,-1,0,0,0,100,100,0,0,3,16,0,8,60,60,250,1"
+            f"\nStyle: CTA,Arial Black,56,&H00FFFFFF,&H00FFFFFF,"
+            f"{cta_colour.rstrip('&')},{cta_colour.rstrip('&')},"
+            "-1,0,0,0,100,100,0,0,3,18,0,2,60,60,420,1"
+            "\n\n[Events]")
+    return header
 
 # Pack B12: normalise every clip's audio to the Shorts/Reels standard.
 LOUDNORM_FILTER = "loudnorm=I=-14:TP=-1:LRA=11"
@@ -176,11 +199,112 @@ def _clean_caption_word(text: str) -> str:
     return text.replace("{", "(").replace("}", ")").replace("\\", "/")
 
 
+def _caption_groups(words: list, clip_start: float, clip_end: float) -> list:
+    """Caption pages for a clip: phrase-aware grouping (min 3 / max 7
+    words per line; see build_ass_captions). Single source of truth —
+    the SFX planner reuses it so a pop lands on the same word the
+    emphasis pop highlights."""
+    clip_words = [w for w in words
+                  if w["start"] >= clip_start - 0.1 and w["end"] <= clip_end + 0.1]
+    groups, current = [], []
+    for w in clip_words:
+        current.append(w)
+        token = w["word"].strip()
+        ends_phrase = bool(token) and token[-1] in ".!?,;:"
+        if len(current) >= 7 or (ends_phrase and len(current) >= 3):
+            groups.append(current)
+            current = []
+    if current:
+        if groups and len(current) < 3:
+            groups[-1].extend(current)  # avoid a 1–2 word orphan line
+        else:
+            groups.append(current)
+    return groups
+
+
+def emphasis_word_times(words: list, clip_start: float, clip_end: float) -> list:
+    """Clip-relative start times of the emphasised keyword on each
+    caption page (Series 8 SFX pop placement)."""
+    times = []
+    for group in _caption_groups(words, clip_start, clip_end):
+        idx = _pick_emphasis_index(group)
+        if idx is not None:
+            times.append(round(group[idx]["start"] - clip_start, 3))
+    return times
+
+
+# ─── Hook overlay + CTA card (Series 8 Step 3, opt-in, default OFF) ─────────
+HOOK_SECONDS = 2.5
+CTA_SECONDS = 1.5
+CTA_MAX_CHARS = 40
+
+
+def _sanitise_overlay_text(text, max_chars: int) -> str:
+    """One-line, ASS-safe overlay text: whitespace collapsed, override
+    braces/backslashes neutralised, hard length cap."""
+    cleaned = _clean_caption_word(" ".join(str(text or "").split()))
+    return cleaned[:max_chars].strip()
+
+
+def _wrap_overlay_text(text: str, fontsize: int, max_lines: int = 2) -> str:
+    """Greedy word-wrap for the 1080-wide frame (60 px margins), joined
+    with ASS \\N. Overflow beyond max_lines is ellipsised, never spilled."""
+    max_chars = max(10, int(960 / (fontsize * 0.65)))
+    lines, current = [], ""
+    for word in text.split():
+        candidate = f"{current} {word}".strip()
+        if len(candidate) <= max_chars or not current:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+            if len(lines) == max_lines:
+                break
+    else:
+        if current:
+            lines.append(current)
+        return "\\N".join(lines[:max_lines])
+    # Ran out of lines with words left over: ellipsise the last line.
+    last = lines[-1]
+    if len(last) > max_chars - 1:
+        last = last[:max_chars - 1].rstrip()
+    lines[-1] = last + "…"
+    return "\\N".join(lines)
+
+
+def _overlay_events(hook_text, cta_text, duration: float) -> list:
+    """ASS Dialogue lines (layer 1, above captions) for the hook overlay
+    and CTA card. Empty list when neither is requested/usable."""
+    events = []
+    hook = _sanitise_overlay_text(hook_text, 120)
+    if hook:
+        fontsize = 64 if len(hook) <= 30 else (56 if len(hook) <= 44 else 50)
+        wrapped = _wrap_overlay_text(hook, fontsize)
+        hook_end = HOOK_SECONDS if duration >= 4.2 else max(0.8, duration * 0.6)
+        shrink = f"\\fs{fontsize}" if fontsize != 64 else ""
+        events.append(
+            f"Dialogue: 1,{seconds_to_ass(0)},{seconds_to_ass(hook_end)},"
+            f"Hook,,0,0,0,,{{\\an8\\move(540,190,540,250,0,300)"
+            f"\\fad(150,400){shrink}}}{wrapped}")
+    cta = _sanitise_overlay_text(cta_text, CTA_MAX_CHARS)
+    if cta:
+        cta_start = (max(0.0, duration - CTA_SECONDS) if duration >= 2.5
+                     else duration * 0.55)
+        wrapped = _wrap_overlay_text(cta, 56)
+        events.append(
+            f"Dialogue: 1,{seconds_to_ass(cta_start)},"
+            f"{seconds_to_ass(duration)},CTA,,0,0,0,,"
+            f"{{\\an2\\move(540,1560,540,1500,0,300)\\fad(250,0)}}{wrapped}")
+    return events
+
+
 def build_ass_captions(words: list, clip_start: float, clip_end: float,
                        template: str = "classic",
                        highlight_colour: str = HIGHLIGHT_COLOUR,
                        emphasis: bool = False, emoji: bool = False,
-                       emphasis_colour: str = None) -> str:
+                       emphasis_colour: str = None,
+                       hook_text: str = None, cta_text: str = None,
+                       cta_colour: str = "&H00577804&") -> str:
     """
     Build ASS subtitle content with karaoke word-level highlighting.
 
@@ -199,27 +323,19 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
     the single strongest keyword per caption page (see _pick_emphasis_index);
     `emoji` additionally appends a curated emoji after concept words and is
     only meaningful with emphasis on. Both off = byte-identical output.
-    """
-    header = build_ass_header(template, highlight_colour)
-    clip_words = [w for w in words if w["start"] >= clip_start - 0.1 and w["end"] <= clip_end + 0.1]
-    if not clip_words:
-        return header
 
-    # Phrase-aware grouping (min 3 / max 7 words per line)
-    groups = []
-    current = []
-    for w in clip_words:
-        current.append(w)
-        token = w["word"].strip()
-        ends_phrase = bool(token) and token[-1] in ".!?,;:"
-        if len(current) >= 7 or (ends_phrase and len(current) >= 3):
-            groups.append(current)
-            current = []
-    if current:
-        if groups and len(current) < 3:
-            groups[-1].extend(current)  # avoid a 1–2 word orphan line
-        else:
-            groups.append(current)
+    Series 8 Step 3: `hook_text` / `cta_text` (opt-in, default None) add
+    layer-1 overlay events — hook title in the upper safe zone for the
+    first ~2.5 s, CTA pill above the captions for the last ~1.5 s.
+    Neither set = byte-identical output.
+    """
+    duration = clip_end - clip_start
+    overlay = _overlay_events(hook_text, cta_text, duration)
+    header = build_ass_header(template, highlight_colour,
+                              overlay=bool(overlay), cta_colour=cta_colour)
+    groups = _caption_groups(words, clip_start, clip_end)
+    if not groups and not overlay:
+        return header
 
     uppercase = bool((CAPTION_TEMPLATES.get(template) or {}).get("uppercase"))
 
@@ -263,7 +379,7 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
         text = " ".join(karaoke_parts)
         lines.append(f"Dialogue: 0,{seconds_to_ass(max(0, line_start))},{seconds_to_ass(line_end)},Default,,0,0,0,,{text}")
 
-    return header + "\n".join(lines) + "\n"
+    return header + "\n".join(lines + overlay) + "\n"
 
 # ─── Face Detection (MediaPipe) ───────────────────────────────────────────────
 
@@ -445,15 +561,99 @@ def probe_video_size(video_path: str):
         return None
 
 
+# ─── SFX layer (Series 8 Step 2, opt-in, default OFF) ───────────────────────
+# Sounds are synthesized by make_sfx.py into pipeline/sfx/ (pure Python,
+# deterministic, no third-party audio). Placement is deterministic and
+# reuses the exact computations that drive the visuals, so sound and
+# picture always agree:
+#   riser   at clip start (the hook moment) — always, when sfx is on
+#   whoosh  at each punch-in zoom transition (only with punch_in on;
+#           starts 0.1 s early so the sweep peaks as the zoom lands)
+#   pop     at each emphasised keyword's spoken time (only with
+#           caption_emphasis on)
+#   ding    at the CTA card entrance (only with cta_card on)
+# With neither punch-in nor emphasis, sfx is just riser (+ ding with
+# CTA). Caps keep it seasoning, never spam: <= 12 events per clip,
+# >= 0.35 s apart; when candidates collide the priority order is
+# riser > ding > whoosh > pop.
+SFX_DIR = Path(__file__).resolve().parent / "sfx"
+SFX_GAIN = 0.126  # -18 dB under the loudness-normalised speech
+SFX_MAX_EVENTS = 12
+SFX_MIN_SPACING = 0.35
+
+
+def plan_sfx_events(words: list, clip_start: float, clip_end: float,
+                    punch_keyframes: list = None,
+                    emphasis: bool = False, cta: bool = False) -> list:
+    """[(sound_name, t_rel), ...] sorted by time. See the table above."""
+    duration = clip_end - clip_start
+    candidates = [(0, "riser", 0.0)]
+    if cta:
+        candidates.append((1, "ding",
+                           round(max(0.0, duration - CTA_SECONDS)
+                                 if duration >= 2.5 else duration * 0.55, 3)))
+    for t, _z in (punch_keyframes or [])[1:]:
+        candidates.append((2, "whoosh", round(max(0.0, t - 0.1), 3)))
+    if emphasis:
+        for t in emphasis_word_times(words, clip_start, clip_end):
+            candidates.append((3, "pop", t))
+    accepted = []
+    for _priority, name, t in sorted(candidates):
+        if len(accepted) >= SFX_MAX_EVENTS:
+            break
+        if all(abs(t - kept_t) >= SFX_MIN_SPACING
+               for _n, kept_t in accepted):
+            accepted.append((name, t))
+    return sorted(accepted, key=lambda e: e[1])
+
+
+def probe_has_audio(video_path: str) -> bool:
+    """True when the source has an audio stream (SFX mixing needs one
+    to mix under; without it the renderer skips SFX with a warning)."""
+    ffprobe = "ffprobe"
+    if FFMPEG_BIN != "ffmpeg":
+        candidate = Path(FFMPEG_BIN).with_name(
+            Path(FFMPEG_BIN).name.replace("ffmpeg", "ffprobe"))
+        if candidate.exists():
+            ffprobe = str(candidate)
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=index", "-of", "csv=p=0",
+             str(video_path)],
+            capture_output=True, text=True, timeout=30)
+        return bool(result.stdout.strip())
+    except Exception:
+        return False
+
+
 def _video_filter(ass_rel_path: str, crop: dict = None,
                   punch_keyframes: list = None, anchor=(0.5, 0.5),
-                  video_size=None):
+                  video_size=None, progress=None, bar_input: int = 1):
     """(filter_string, is_filter_complex) for one clip render.
 
-    With no punch keyframes this returns the exact pre-Series-8 filter
-    strings, byte for byte. With keyframes, a scale(eval=frame)+crop
-    stage zooms around `anchor` (fractions of the frame) before the ASS
-    captions are burned in output space."""
+    With no punch keyframes and no progress bar this returns the exact
+    pre-Series-8 filter strings, byte for byte. With keyframes, a
+    scale(eval=frame)+crop stage zooms around `anchor` (fractions of
+    the frame) before the ASS captions are burned in output space.
+
+    Series 8 Step 3 progress bar: `progress` is (colour_hex_rrggbb,
+    duration); the bar is a lavfi colour strip (input `bar_input`,
+    added by render_clip) scaled per-frame and overlaid at the top
+    edge. drawbox was rejected empirically: its `t` is NOT time, so
+    w='1080*t/DUR' renders full-width from frame one."""
+    if progress:
+        colour, duration = progress
+        bar = (f"[{bar_input}:v]scale=w='max(2,trunc(1080*"
+               f"min(t/{duration:.3f}\\,1)))':h=8:eval=frame[pbar]")
+        base, _ = _video_filter(ass_rel_path, crop, punch_keyframes,
+                                anchor, video_size)
+        if base.startswith("[0:v]"):
+            # Blur path: retarget its [outv] to [base], overlay the bar.
+            return (base.replace("[outv]", "[base]") + f";{bar};"
+                    f"[base][pbar]overlay=0:0[outv]"), True
+        return (f"[0:v]{base}[base];{bar};"
+                f"[base][pbar]overlay=0:0[outv]"), True
     ass_filter_path = ass_rel_path.replace("\\", "/")
     zoom = _zoom_expr(punch_keyframes)
     ax = min(0.8, max(0.2, anchor[0]))
@@ -500,17 +700,42 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
 def render_clip(video_path: str, ass_rel_path: str, output_path: str,
                 clip_start: float, clip_duration: float,
                 crop: dict = None, punch_keyframes: list = None,
-                anchor=(0.5, 0.5), video_size=None):
+                anchor=(0.5, 0.5), video_size=None,
+                sfx_events: list = None, progress=None):
     """Render a single clip to 1080x1920 MP4 with ASS captions.
     Series 8: `punch_keyframes` (from punch_in_keyframes) adds face-anchored
-    punch-in zooms; None/empty renders exactly as before."""
+    punch-in zooms; `progress` is (colour_hex, duration) for the top
+    progress bar; `sfx_events` is plan_sfx_events output. All None
+    renders exactly as before, byte for byte.
 
+    SFX mixing: speech is loudnorm'd FIRST (so normalisation measures
+    speech alone and its -14 LUFS target is untouched), then SFX are
+    delayed to their moments and mixed in at SFX_GAIN (-18 dB) with
+    amix normalize=0, and an alimiter ceiling (0.89) guarantees no
+    clipping. The speech branch is pinned to 48 kHz stereo only in
+    this path (loudnorm internally upsamples; amix needs matching
+    formats)."""
+
+    sfx_events = sfx_events or []
     cmd = [
         FFMPEG_BIN, "-y",
         "-ss", str(clip_start),
         "-i", video_path,
-        "-t", str(clip_duration),
     ]
+    next_input = 1
+    bar_input = None
+    if progress:
+        bar_input = next_input
+        next_input += 1
+        cmd += ["-f", "lavfi", "-i",
+                f"color=c=0x{progress[0]}:s=1080x8:r=30"
+                f":d={clip_duration:.3f}"]
+    sfx_inputs = []
+    for name, _t in sfx_events:
+        sfx_inputs.append(next_input)
+        next_input += 1
+        cmd += ["-i", str(SFX_DIR / f"{name}.wav")]
+    cmd += ["-t", str(clip_duration)]
 
     # Blur-background fill: the blurred source fills the whole 9:16
     # frame, and the foreground shows the ENTIRE source frame letterboxed
@@ -521,17 +746,42 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
     # cropped ~420 px off the left AND the right, so slide text and the
     # speaker at the frame edges were cut out of every fallback clip.
     vf, is_complex = _video_filter(ass_rel_path, crop, punch_keyframes,
-                                   anchor, video_size)
-    if is_complex:
+                                   anchor, video_size, progress=progress,
+                                   bar_input=bar_input or 1)
+    if sfx_events:
+        # Audio graph appended to the video graph (forcing
+        # filter_complex even on the crop path).
+        if not is_complex:
+            vf = f"[0:v]{vf}[outv]"
+        audio = (f"[0:a]{LOUDNORM_FILTER},aresample=48000,"
+                 f"aformat=sample_fmts=fltp:channel_layouts=stereo[speech]")
+        labels = ["[speech]"]
+        for i, ((_name, t), input_idx) in enumerate(
+                zip(sfx_events, sfx_inputs)):
+            delay_ms = int(round(t * 1000))
+            audio += (f";[{input_idx}:a]aresample=48000,"
+                      f"pan=stereo|c0=c0|c1=c0,"
+                      f"adelay={delay_ms}:all=1,volume={SFX_GAIN}[sfx{i}]")
+            labels.append(f"[sfx{i}]")
+        audio += (f";{''.join(labels)}amix=inputs={len(labels)}"
+                  f":duration=first:dropout_transition=0:normalize=0,"
+                  f"alimiter=limit=0.89[aout]")
+        cmd += ["-filter_complex", f"{vf};{audio}",
+                "-map", "[outv]", "-map", "[aout]"]
+    elif is_complex:
         cmd += ["-filter_complex", vf, "-map", "[outv]", "-map", "0:a?"]
     else:
         cmd += ["-vf", vf]
 
+    if not sfx_events:
+        cmd += [
+            # Pack B12: loudness-normalise the audio in BOTH render paths
+            # (this tail is shared by the -vf crop path and the filter_complex
+            # blur path; -af applies to whichever audio stream is mapped).
+            # With SFX the loudnorm lives inside the audio graph instead.
+            "-af", LOUDNORM_FILTER,
+        ]
     cmd += [
-        # Pack B12: loudness-normalise the audio in BOTH render paths
-        # (this tail is shared by the -vf crop path and the filter_complex
-        # blur path; -af applies to whichever audio stream is mapped).
-        "-af", LOUDNORM_FILTER,
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "22",
@@ -556,7 +806,9 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
 def render_all(video_path: str, clips_json: str, transcript_json: str, output_dir: str,
                caption_template: str = "classic", brand_color: str = None,
                punch_in: bool = False, caption_emphasis: bool = False,
-               caption_emoji: bool = False):
+               caption_emoji: bool = False, sfx: bool = False,
+               hook_overlay: bool = False, progress_bar: bool = False,
+               cta_card: bool = False, cta_text: str = "Follow for more"):
     # Series 2: resolve the brand colour once; an invalid value is warned
     # about and ignored so a typo can never break a render.
     highlight_colour = hex_to_ass_colour(brand_color) if brand_color else None
@@ -569,13 +821,34 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
     # emphasis accent is the brand colour when one was set, else the
     # built-in orange (distinct from the classic yellow karaoke fill).
     emphasis_colour = highlight_colour if brand_color else EMPHASIS_COLOUR
-    if punch_in or caption_emphasis:
+    if punch_in or caption_emphasis or sfx or hook_overlay \
+            or progress_bar or cta_card:
         print(f"[Render] Interactive: punch-in={punch_in} "
-              f"caption-emphasis={caption_emphasis} emoji={caption_emoji}")
+              f"caption-emphasis={caption_emphasis} emoji={caption_emoji} "
+              f"sfx={sfx} hook-overlay={hook_overlay} "
+              f"progress-bar={progress_bar} cta-card={cta_card}")
     video_size = probe_video_size(str(video_path)) if punch_in else None
     if punch_in and not video_size:
         print("[Render][WARN] Could not probe source size — punch-in will "
               "apply to face-tracked clips only")
+    # Series 8 Step 2/3 colours: progress bar + CTA pill use the brand
+    # colour when set, else emerald #047857.
+    brand_hex = None
+    if brand_color:
+        m = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(brand_color).strip())
+        brand_hex = m.group(1).lower() if m else None
+    progress_colour = brand_hex or "047857"
+    cta_colour = hex_to_ass_colour(brand_color) or "&H00577804&"
+    if sfx and not probe_has_audio(str(video_path)):
+        print("[Render][WARN] Source has no audio stream — SFX skipped")
+        sfx = False
+    if sfx:
+        missing = [n for n in ("whoosh", "pop", "riser", "ding")
+                   if not (SFX_DIR / f"{n}.wav").exists()]
+        if missing:
+            print(f"[Render][WARN] SFX pack incomplete {missing} — "
+                  f"run pipeline/make_sfx.py; SFX skipped")
+            sfx = False
 
     t_start = time.time()
     video_path = Path(video_path)
@@ -601,13 +874,23 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
 
         print(f"\n[Render] ── Clip {idx}/{len(clips)} | {start:.1f}s–{end:.1f}s | score={score:.3f}")
 
-        # Build ASS captions for this clip (time-shifted to 0)
-        ass_content = build_ass_captions(words, start, end,
-                                         template=caption_template,
-                                         highlight_colour=highlight_colour,
-                                         emphasis=caption_emphasis,
-                                         emoji=caption_emoji,
-                                         emphasis_colour=emphasis_colour)
+        # Build ASS captions for this clip (time-shifted to 0). The hook
+        # overlay shows the clip's hook title (scored clips carry
+        # hook_text; review/trim single-clip JSONs carry title).
+        hook_title = clip.get("hook_text") or clip.get("title") or ""
+        if hook_overlay and not hook_title.strip():
+            print(f"[Render][WARN] Clip {idx} has no hook title — "
+                  f"hook overlay skipped for it")
+        ass_content = build_ass_captions(
+            words, start, end,
+            template=caption_template,
+            highlight_colour=highlight_colour,
+            emphasis=caption_emphasis,
+            emoji=caption_emoji,
+            emphasis_colour=emphasis_colour,
+            hook_text=hook_title if hook_overlay else None,
+            cta_text=cta_text if cta_card else None,
+            cta_colour=cta_colour)
 
         # Write ASS to temp_work so path is clean and relative
         temp_dir = Path("./temp_work")
@@ -654,10 +937,18 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
             print(f"[Render] Punch-in zooms: {len(punch_keyframes) - 1} "
                   f"transition(s) at "
                   f"{[t for t, _ in punch_keyframes[1:]]}s")
+        sfx_events = (plan_sfx_events(
+            words, start, end,
+            punch_keyframes=punch_keyframes if punch_in else None,
+            emphasis=caption_emphasis, cta=cta_card) if sfx else None)
+        if sfx_events:
+            print(f"[Render] SFX: {sfx_events}")
         ok = render_clip(str(video_path), str(ass_file).replace("\\", "/"),
                          str(out_path), start, duration, crop,
                          punch_keyframes=punch_keyframes, anchor=anchor,
-                         video_size=video_size)
+                         video_size=video_size, sfx_events=sfx_events,
+                         progress=(progress_colour, duration)
+                         if progress_bar else None)
 
         # Clean up temp ASS
         try:
@@ -712,8 +1003,24 @@ if __name__ == "__main__":
     parser.add_argument("--caption-emoji", action="store_true",
                         help="Series 8: append a curated emoji after concept words "
                              "(only with --caption-emphasis; default: off)")
+    parser.add_argument("--sfx", action="store_true",
+                        help="Series 8: synthesized sound effects (riser/whoosh/"
+                             "pop/ding) mixed under speech (default: off)")
+    parser.add_argument("--hook-overlay", action="store_true",
+                        help="Series 8: hook title pill in the upper safe zone "
+                             "for the first ~2.5s (default: off)")
+    parser.add_argument("--progress-bar", action="store_true",
+                        help="Series 8: thin progress bar along the top edge "
+                             "(default: off)")
+    parser.add_argument("--cta-card", action="store_true",
+                        help="Series 8: call-to-action pill above the captions "
+                             "for the last ~1.5s (default: off)")
+    parser.add_argument("--cta-text", default="Follow for more",
+                        help="CTA card text (max 40 chars; only with --cta-card)")
     args = parser.parse_args()
     render_all(args.video, args.clips, args.transcript, args.output_dir,
                caption_template=args.caption_template, brand_color=args.brand_color,
                punch_in=args.punch_in, caption_emphasis=args.caption_emphasis,
-               caption_emoji=args.caption_emoji)
+               caption_emoji=args.caption_emoji, sfx=args.sfx,
+               hook_overlay=args.hook_overlay, progress_bar=args.progress_bar,
+               cta_card=args.cta_card, cta_text=args.cta_text)

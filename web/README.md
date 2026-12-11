@@ -86,7 +86,8 @@ Job options: `num_clips` (1–25, default 7), `language` (`en` / `hi` / auto),
 (`mixed` / `comedy` / `educational`, default `mixed`) and
 `selection_mode` (`review` / `auto`, default `review` — see
 [Smart scene detection](#smart-scene-detection-series-5) below),
-`punch_in`, `caption_emphasis` and `caption_emoji` (Series 8 interactive
+`punch_in`, `caption_emphasis`, `caption_emoji`, `sfx`, `hook_overlay`,
+`progress_bar`, `cta_card` and `cta_text` (Series 8 interactive
 styling — all opt-in, default off; see below). Jobs created by
 a monitor or a live session carry an `origin` object and are badged in
 the UI ("Auto · \<channel\>" / "Live · window N").
@@ -483,12 +484,12 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 Unset = completely silent no-op. A failed notification never affects the
 job — it is best-effort only.
 
-## Interactive clips (Series 8, step 1)
+## Interactive clips (Series 8)
 
-Three per-job styling toggles in the New Job form's **Interactive**
-group — all **opt-in, default off**, and automation (monitors, live
-windows) never enables them. With all three off, renders and caption
-files are byte-identical to before. Trim re-renders and review-mode
+Per-job styling toggles in the New Job form's **Interactive** group —
+all **opt-in, default off**, and automation (monitors, live windows)
+never enables them. With all of them off, renders, caption files and
+audio are byte-identical to before. Trim re-renders and review-mode
 selection renders honour the job's stored toggles. Finished clips show
 small badges for whichever toggles the job used.
 
@@ -523,6 +524,52 @@ the rendering (Windows ships Segoe UI Emoji; libass may still draw it
 monochrome or as a box on systems without one) — which is exactly why
 this is a separate default-off toggle. Try one clip before enabling it
 for a batch.
+
+**Sound effects** (`sfx`, step 2). A small pack of synthesized sounds
+(`pipeline/sfx/*.wav`, generated deterministically by
+`pipeline/make_sfx.py` — pure Python, no third-party audio) placed
+deterministically: a **riser** at clip start, a **whoosh** on each
+punch-in zoom (needs punch-in on), a **pop** on each emphasised
+keyword (needs keyword emphasis on), a **ding** when the CTA card
+appears (needs CTA on). With neither punch-in nor emphasis, it's just
+the riser (plus ding with CTA). Caps keep it seasoning: at most 12
+events per clip, at least 0.35 s apart. Speech is loudness-normalised
+first (so the -14 LUFS target measures speech alone), then effects are
+mixed in at -18 dB under it with a limiter ceiling — speech stays
+clearly intelligible and nothing clips. These are clean, simple synth
+sounds, not studio SFX; expect subtle, not cinematic. Sources without
+an audio stream skip SFX with a warning.
+
+**Hook overlay** (`hook_overlay`, step 3). The clip's hook title as a
+bold pill in the upper safe zone (below platform chrome, well above
+the captions) for the first ~2.5 s, sliding/fading in and fading out.
+Long titles wrap to at most two lines, shrink, and ellipsise rather
+than spill. Clips without a hook title skip it with a warning.
+
+**Progress bar** (`progress_bar`, step 3). A thin (8 px) bar along the
+very top edge filling left-to-right over the clip, in the brand colour
+when set, otherwise emerald.
+
+**CTA card** (`cta_card` + `cta_text`, step 3). A call-to-action pill
+(default text "Follow for more", max 40 characters) above the caption
+zone for the last ~1.5 s, in the brand colour when set, otherwise
+emerald — it never covers the captions, even when they run to the
+final frame.
+
+**Thumbnail style** (`thumbnail_style`, step 4). `classic` (default)
+is the original frame-at-40% + title thumbnail, unchanged. `bold`
+samples ~6 frames and picks the one with the largest detected face
+(MediaPipe when available, else OpenCV Haar, else the 40% frame),
+zooms slightly toward the face with it in the upper two-thirds, adds
+a dark gradient scrim, the hook shortened to at most 5 words in very
+large type on a brand-colour pill in the bottom third (clear of the
+right-edge buttons and bottom UI zones), and a thin brand border.
+Fonts are bundle-free — first bold font found wins (Arial Black on
+Windows, DejaVu/Liberation/Noto/Lato on Linux), else Pillow's default,
+so the exact typeface depends on the machine. An emoji appears only
+when emoji accents are on, a colour emoji font exists on the machine,
+and the title carries a concept word; otherwise it is skipped
+silently. Trim regeneration honours the job's stored style.
 
 ## MVP limits (known, deliberate)
 

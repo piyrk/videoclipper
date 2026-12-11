@@ -324,6 +324,18 @@ def caption_args(args) -> list:
         extra += ["--caption-emphasis"]
         if getattr(args, "caption_emoji", False):
             extra += ["--caption-emoji"]
+    # Series 8 Steps 2+3 — opt-in per job, default off.
+    if getattr(args, "sfx", False):
+        extra += ["--sfx"]
+    if getattr(args, "hook_overlay", False):
+        extra += ["--hook-overlay"]
+    if getattr(args, "progress_bar", False):
+        extra += ["--progress-bar"]
+    if getattr(args, "cta_card", False):
+        extra += ["--cta-card"]
+        cta_text = getattr(args, "cta_text", None)
+        if cta_text and cta_text != "Follow for more":
+            extra += ["--cta-text", cta_text]
     return extra
 
 
@@ -482,6 +494,20 @@ Examples:
     parser.add_argument("--caption-emoji", action="store_true",
                         help="Series 8, opt-in: emoji after concept words "
                              "(only with --caption-emphasis). Default off.")
+    parser.add_argument("--sfx", action="store_true",
+                        help="Series 8, opt-in: synthesized sound effects "
+                             "mixed under speech. Default off.")
+    parser.add_argument("--hook-overlay", action="store_true",
+                        help="Series 8, opt-in: hook title pill for the "
+                             "first ~2.5s. Default off.")
+    parser.add_argument("--progress-bar", action="store_true",
+                        help="Series 8, opt-in: top-edge progress bar. "
+                             "Default off.")
+    parser.add_argument("--cta-card", action="store_true",
+                        help="Series 8, opt-in: CTA pill for the last "
+                             "~1.5s. Default off.")
+    parser.add_argument("--cta-text", default="Follow for more",
+                        help="CTA card text (only with --cta-card).")
     parser.add_argument("--insight-boost", default=None,
                         choices=["question", "number", "statement"],
                         help="Series 3, opt-in: bias scoring toward candidates whose "

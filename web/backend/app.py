@@ -98,6 +98,18 @@ class JobOptions(BaseModel):
     punch_in: bool = False
     caption_emphasis: bool = False
     caption_emoji: bool = False
+    # Series 8 Steps 2+3 — same opt-in rule. cta_text only takes
+    # effect together with cta_card (renderer caps it at 40 chars).
+    sfx: bool = False
+    hook_overlay: bool = False
+    progress_bar: bool = False
+    cta_card: bool = False
+    cta_text: str = Field(default="Follow for more", max_length=40)
+    # Series 8 Step 4 thumbnail design. "classic" is the Series 2
+    # frame+title thumbnail, unchanged; "bold" is the face-forward
+    # design with scrim, brand pill and border.
+    thumbnail_style: str = Field(default="classic",
+                                 pattern="^(classic|bold)$")
 
 
 class JobCreate(BaseModel):
@@ -859,11 +871,275 @@ def _thumb_font(size: int):
         return ImageFont.load_default()
 
 
-def _make_thumbnail(job_id: str, clip: dict) -> Optional[str]:
+# ── Thumbnail v2 "bold" (Series 8 Step 4, opt-in) ──────────────────────────
+# Face-forward frame (largest detected face across ~6 sampled frames,
+# slight zoom toward it, face in the upper two-thirds), dark gradient
+# scrim, hook shortened to <=5 words in very large type on a brand-colour
+# pill in the bottom third (clear of the right-edge buttons zone and
+# the bottom UI zone), thin brand border. No face / no detector → the
+# classic 40% frame with the same bold treatment. Fonts are bundle-free:
+# first bold font found wins (Arial Black on Windows is the design
+# target; DejaVu/Liberation/Noto/Lato on Linux), else Pillow's default.
+_THUMB_BOLD_FONT_CANDIDATES = (
+    "C:/Windows/Fonts/ariblk.ttf",       # Arial Black (Windows)
+    "C:/Windows/Fonts/arialbd.ttf",      # Arial Bold (Windows)
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Black.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/lato/Lato-Black.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+)
+_EMOJI_FONT_CANDIDATES = (
+    "C:/Windows/Fonts/seguiemj.ttf",     # Segoe UI Emoji (Windows)
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/System/Library/Fonts/Apple Color Emoji.ttc",
+)
+
+
+def _thumb_bold_font(size: int):
+    from PIL import ImageFont
+
+    for path in _THUMB_BOLD_FONT_CANDIDATES:
+        if Path(path).exists():
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _brand_rgb(brand_color) -> tuple:
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", str(brand_color or "").strip())
+    if not m:
+        return (4, 120, 87)  # emerald #047857
+    h = m.group(1)
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _shorten_thumb_title(title: str, max_words: int = 5) -> str:
+    """Hook title → thumbnail text: first <=5 words, upper-cased."""
+    words = (title or "").split()
+    return " ".join(words[:max_words]).upper()
+
+
+def _detect_largest_face(img) -> Optional[tuple]:
+    """(cx, cy, area_fraction) of the largest face in a PIL image, as
+    frame fractions, or None. MediaPipe when available (it ships with
+    the pipeline requirements on the user's machine), else OpenCV Haar,
+    else None — detection is best-effort, never a hard dependency."""
+    try:
+        import mediapipe as mp
+        import numpy as np
+
+        rgb = np.asarray(img.convert("RGB"))
+        with mp.solutions.face_detection.FaceDetection(
+                model_selection=1, min_detection_confidence=0.5) as det:
+            results = det.process(rgb)
+        best = None
+        for d in (results.detections or []):
+            bb = d.location_data.relative_bounding_box
+            area = bb.width * bb.height
+            if best is None or area > best[2]:
+                best = (bb.xmin + bb.width / 2, bb.ymin + bb.height / 2,
+                        area)
+        return best
+    except Exception:
+        pass
+    try:
+        import cv2
+        import numpy as np
+
+        gray = cv2.cvtColor(np.asarray(img.convert("RGB")),
+                            cv2.COLOR_RGB2GRAY)
+        cascade = cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        faces = cascade.detectMultiScale(gray, 1.1, 5)
+        if len(faces) == 0:
+            return None
+        h, w = gray.shape
+        x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
+        return ((x + fw / 2) / w, (y + fh / 2) / h, (fw * fh) / (w * h))
+    except Exception:
+        return None
+
+
+def _thumb_emoji(title: str, enabled: bool):
+    """(emoji_char, font_path) when emoji accents are on AND a colour
+    emoji font actually exists AND the title carries a concept word
+    (reusing the renderer's curated dict); otherwise (None, None) —
+    skipped silently, never a tofu box."""
+    if not enabled:
+        return None, None
+    font_path = next((p for p in _EMOJI_FONT_CANDIDATES
+                      if Path(p).exists()), None)
+    if not font_path:
+        return None, None
+    try:
+        pipeline_dir = str(REPO_ROOT / "pipeline")
+        if pipeline_dir not in sys.path:
+            sys.path.insert(0, pipeline_dir)
+        from render_clips import EMPHASIS_EMOJI
+    except Exception:
+        return None, None
+    for word in (title or "").lower().split():
+        lookup = word.strip(".,!?;:'\"()")
+        if lookup in EMPHASIS_EMOJI:
+            return EMPHASIS_EMOJI[lookup], font_path
+    return None, None
+
+
+def _make_thumbnail_bold(job_id: str, clip: dict, brand_color=None,
+                         emoji: bool = False) -> Optional[str]:
+    """Series 8 Step 4 bold thumbnail. Same contract as the classic:
+    filename or None on any failure."""
+    clip_path = OUTPUTS_DIR / job_id / clip["filename"]
+    if not clip_path.exists():
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return None
+    out_dir = OUTPUTS_DIR / job_id
+    stem = Path(clip["filename"]).stem
+    thumb_name = f"{stem}_thumb.jpg"
+    thumb_path = out_dir / thumb_name
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    duration = float(clip.get("duration") or 0)
+    frame_paths = []
+    try:
+        # Sample ~6 frames; pick the largest face, else the 40% frame.
+        fractions = (0.1, 0.25, 0.4, 0.55, 0.7, 0.85)
+        best = None  # (area, img, face)
+        fallback = None
+        for i, frac in enumerate(fractions):
+            frame_path = out_dir / f"{stem}_frame{i}.jpg"
+            frame_paths.append(frame_path)
+            at = max(0.1, duration * frac)
+            proc = subprocess.run(
+                [ffmpeg, "-y", "-ss", f"{at:.2f}", "-i", str(clip_path),
+                 "-frames:v", "1", "-q:v", "2", str(frame_path)],
+                capture_output=True, timeout=120)
+            if proc.returncode != 0 or not frame_path.exists():
+                continue
+            img = Image.open(frame_path).convert("RGB")
+            if frac == 0.4:
+                fallback = img
+            face = _detect_largest_face(img)
+            if face and (best is None or face[2] > best[0]):
+                best = (face[2], img, face)
+        if best is not None:
+            img, face = best[1], best[2]
+        elif fallback is not None:
+            img, face = fallback, None
+        else:
+            return None
+
+        w, h = img.size
+        if face:
+            # Slight zoom toward the face: crop 88% of the frame,
+            # face centre-x centred, face at ~38% of crop height
+            # (upper two-thirds), clamped inside the frame.
+            crop_w, crop_h = int(w * 0.88), int(h * 0.88)
+            x0 = int(min(max(face[0] * w - crop_w / 2, 0), w - crop_w))
+            y0 = int(min(max(face[1] * h - crop_h * 0.38, 0), h - crop_h))
+            img = img.crop((x0, y0, x0 + crop_w, y0 + crop_h)).resize(
+                (w, h), Image.LANCZOS)
+
+        brand = _brand_rgb(brand_color)
+        img = img.convert("RGBA")
+        # Dark gradient scrim over the bottom ~45%.
+        scrim = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        sdraw = ImageDraw.Draw(scrim)
+        scrim_top = int(h * 0.55)
+        for y in range(scrim_top, h):
+            alpha = int(205 * (y - scrim_top) / max(1, h - scrim_top))
+            sdraw.line([(0, y), (w, y)], fill=(0, 0, 0, alpha))
+        img = Image.alpha_composite(img, scrim)
+        draw = ImageDraw.Draw(img)
+
+        title = (clip.get("title") or "").strip()
+        text = _shorten_thumb_title(title)
+        if text:
+            # Safe zone: 48px left, 140px right (platform buttons),
+            # pill bottom at 86.5% height (above bottom UI zone).
+            safe_x0, safe_w = 48, w - 48 - 140
+            emoji_char, emoji_font_path = _thumb_emoji(title, emoji)
+            size = 118
+            while size > 60:
+                font = _thumb_bold_font(size)
+                lines, current = [], ""
+                for word in text.split():
+                    trial = f"{current} {word}".strip()
+                    if draw.textlength(trial, font=font) <= safe_w - 72 \
+                            or not current:
+                        current = trial
+                    else:
+                        lines.append(current)
+                        current = word
+                if current:
+                    lines.append(current)
+                if len(lines) <= 2 and all(
+                        draw.textlength(l, font=font) <= safe_w - 72
+                        for l in lines):
+                    break
+                size -= 6
+            font = _thumb_bold_font(size)
+            lines = lines[:2]
+            line_h = size * 1.12
+            text_w = max(draw.textlength(l, font=font) for l in lines)
+            emoji_w = size * 1.15 if emoji_char else 0
+            pill_w = min(safe_w, text_w + emoji_w + 72)
+            pill_h = line_h * len(lines) + 52
+            pill_x0 = safe_x0 + (safe_w - pill_w) / 2
+            pill_y1 = h * 0.865
+            pill_y0 = pill_y1 - pill_h
+            draw.rounded_rectangle(
+                [pill_x0, pill_y0, pill_x0 + pill_w, pill_y1],
+                radius=28, fill=brand + (255,))
+            y = pill_y0 + 26
+            for i, line in enumerate(lines):
+                tw = draw.textlength(line, font=font)
+                x = pill_x0 + (pill_w - tw - (emoji_w if i == 0 else 0)) / 2
+                if i == 0 and emoji_char:
+                    try:
+                        efont = ImageFont.truetype(emoji_font_path, size)
+                        draw.text((x, y), emoji_char, font=efont,
+                                  embedded_color=True)
+                    except Exception:
+                        pass  # emoji is decoration; never break the thumb
+                    x += emoji_w
+                draw.text((x, y), line, font=font, fill=(255, 255, 255, 255),
+                          stroke_width=max(2, size // 22),
+                          stroke_fill=(0, 0, 0, 255))
+                y += line_h
+        # Thin brand frame border.
+        draw.rectangle([5, 5, w - 6, h - 6], outline=brand + (255,),
+                       width=10)
+        img.convert("RGB").save(thumb_path, "JPEG", quality=90)
+        return thumb_name
+    except Exception:
+        return None
+    finally:
+        for p in frame_paths:
+            p.unlink(missing_ok=True)
+
+
+def _make_thumbnail(job_id: str, clip: dict, style: str = "classic",
+                    brand_color=None, emoji: bool = False) -> Optional[str]:
     """Frame at ~40% of the clip + its hook title as bold overlay text →
     <clip stem>_thumb.jpg beside the clip. Returns the thumbnail filename,
     or None on ANY failure — a missing thumbnail must never affect the
-    job or the clip (the UI simply shows none)."""
+    job or the clip (the UI simply shows none).
+
+    Series 8 Step 4: style="bold" routes to the face-forward design;
+    "classic" (the default) is the original Series 2 code below,
+    unchanged."""
+    if style == "bold":
+        return _make_thumbnail_bold(job_id, clip, brand_color, emoji)
     clip_path = OUTPUTS_DIR / job_id / clip["filename"]
     if not clip_path.exists():
         return None
@@ -939,9 +1215,15 @@ def _generate_thumbnails(job_id: str) -> None:
     if job is None:
         return
     clips = job.get("clips") or []
+    opts = job.get("options") or {}
     changed = False
     for clip in clips:
-        name = _make_thumbnail(job_id, clip)
+        name = _make_thumbnail(
+            job_id, clip,
+            style=opts.get("thumbnail_style", "classic"),
+            brand_color=opts.get("brand_color"),
+            emoji=bool(opts.get("caption_emphasis")
+                       and opts.get("caption_emoji")))
         if name and clip.get("thumbnail_file") != name:
             clip["thumbnail_file"] = name
             changed = True
@@ -963,6 +1245,19 @@ def _interactive_args(opts: dict) -> list:
         extra += ["--caption-emphasis"]
         if opts.get("caption_emoji"):
             extra += ["--caption-emoji"]
+    # Series 8 Steps 2+3 — opt-in flags only. cta_text rides along
+    # only with cta_card and only when non-default.
+    if opts.get("sfx"):
+        extra += ["--sfx"]
+    if opts.get("hook_overlay"):
+        extra += ["--hook-overlay"]
+    if opts.get("progress_bar"):
+        extra += ["--progress-bar"]
+    if opts.get("cta_card"):
+        extra += ["--cta-card"]
+        cta_text = str(opts.get("cta_text") or "").strip()
+        if cta_text and cta_text != "Follow for more":
+            extra += ["--cta-text", cta_text[:40]]
     return extra
 
 
@@ -1426,6 +1721,8 @@ def _run_selection_render(job_id: str, selected: list) -> None:
             clips_file = work / "clips.json"
             clips_file.write_text(json.dumps([{
                 "start": cand["start"], "end": cand["end"],
+                # title feeds the Series 8 hook overlay in the renderer
+                "title": cand.get("hook_title") or "",
                 "score": cand["base_score"] / 100.0}]), encoding="utf-8")
             cmd = [sys.executable, str(RENDER_SCRIPT),
                    "--video", str(source_path),
@@ -1978,6 +2275,17 @@ async def create_job(request: Request) -> JobOut:
             in ("1", "true", "yes", "on"),
             caption_emoji=str(form.get("caption_emoji", "")).lower()
             in ("1", "true", "yes", "on"),
+            sfx=str(form.get("sfx", "")).lower()
+            in ("1", "true", "yes", "on"),
+            hook_overlay=str(form.get("hook_overlay", "")).lower()
+            in ("1", "true", "yes", "on"),
+            progress_bar=str(form.get("progress_bar", "")).lower()
+            in ("1", "true", "yes", "on"),
+            cta_card=str(form.get("cta_card", "")).lower()
+            in ("1", "true", "yes", "on"),
+            cta_text=(str(form["cta_text"])[:40]
+                      if form.get("cta_text") else "Follow for more"),
+            thumbnail_style=str(form.get("thumbnail_style", "classic")),
         )
         job_id = uuid.uuid4().hex[:12]
         dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
@@ -2417,6 +2725,8 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
         clips_file = work / "clips.json"
         clips_file.write_text(json.dumps([{
             "start": new_start, "end": new_end,
+            # title feeds the Series 8 hook overlay in the renderer
+            "title": clip.get("title") or "",
             "score": clip.get("score", 0)}]), encoding="utf-8")
         cmd = [sys.executable, str(RENDER_SCRIPT),
                "--video", str(source_path),
@@ -2494,7 +2804,13 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
         fclip = next((c for c in (fresh or {}).get("clips", [])
                       if c["clip_id"] == clip_id), None)
         if fclip is not None:
-            name = _make_thumbnail(job_id, fclip)
+            topts = (fresh or {}).get("options") or {}
+            name = _make_thumbnail(
+                job_id, fclip,
+                style=topts.get("thumbnail_style", "classic"),
+                brand_color=topts.get("brand_color"),
+                emoji=bool(topts.get("caption_emphasis")
+                           and topts.get("caption_emoji")))
             if name:
                 _update_clip(job_id, clip_id, thumbnail_file=name)
     finally:

@@ -24,6 +24,15 @@ export interface JobOptions {
   punch_in: boolean
   caption_emphasis: boolean
   caption_emoji: boolean
+  /** Series 8 Steps 2+3 — opt-in per job, default off.
+   * cta_text only takes effect with cta_card. */
+  sfx: boolean
+  hook_overlay: boolean
+  progress_bar: boolean
+  cta_card: boolean
+  cta_text: string
+  /** Series 8 Step 4 thumbnail design. Classic = Series 2 look. */
+  thumbnail_style: 'classic' | 'bold'
 }
 
 /** Series 6: the LLM's standalone-short rubric for a candidate —
@@ -282,6 +291,12 @@ export function createUploadJob(
     punch_in?: boolean
     caption_emphasis?: boolean
     caption_emoji?: boolean
+    sfx?: boolean
+    hook_overlay?: boolean
+    progress_bar?: boolean
+    cta_card?: boolean
+    cta_text?: string
+    thumbnail_style?: string
   },
 ): Promise<Job> {
   const form = new FormData()
@@ -297,6 +312,16 @@ export function createUploadJob(
   if (options.punch_in) form.append('punch_in', 'true')
   if (options.caption_emphasis) form.append('caption_emphasis', 'true')
   if (options.caption_emoji) form.append('caption_emoji', 'true')
+  if (options.sfx) form.append('sfx', 'true')
+  if (options.hook_overlay) form.append('hook_overlay', 'true')
+  if (options.progress_bar) form.append('progress_bar', 'true')
+  if (options.cta_card) {
+    form.append('cta_card', 'true')
+    if (options.cta_text) form.append('cta_text', options.cta_text)
+  }
+  if (options.thumbnail_style && options.thumbnail_style !== 'classic') {
+    form.append('thumbnail_style', options.thumbnail_style)
+  }
   return request<Job>('/api/jobs', { method: 'POST', body: form })
 }
 
