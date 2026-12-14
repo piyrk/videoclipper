@@ -35,7 +35,7 @@ export default function Login({ onLoggedIn }: Props) {
   }
 
   return (
-    <section className="card mx-auto mt-10 max-w-md p-6 shadow-lift sm:p-8">
+    <section className="card workspace-head mx-auto mt-10 max-w-md p-6 shadow-lift sm:p-8">
       <span
         className="flex h-11 w-11 items-center justify-center rounded-xl bg-[linear-gradient(135deg,#10b981_0%,#047857_60%,#065f46_100%)] shadow-glow"
         aria-hidden
@@ -46,11 +46,10 @@ export default function Login({ onLoggedIn }: Props) {
       </span>
       <p className="eyebrow mt-5">Admin access</p>
       <h1 className="mt-2 text-3xl font-bold tracking-tight">
-        This Clipper is password-protected
+        Welcome back
       </h1>
       <p className="mt-2 text-ink-muted">
-        The owner enabled the optional admin password on this instance.
-        Enter it to continue.
+        Enter the admin password to open this workspace.
       </p>
       <form onSubmit={submit} className="mt-6 space-y-4">
         <div>

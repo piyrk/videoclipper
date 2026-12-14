@@ -86,12 +86,18 @@ def fetch_video_id(url: str) -> str:
     info_cmd = [
         *YT_DLP,
         *yt_dlp_extra_args(),
-        "--print", "%(id)s",
+        "--no-playlist", "--print", "%(id,title,channel,uploader,duration)j",
         "--no-download",
         url
     ]
-    result = subprocess.run(info_cmd, capture_output=True, text=True)
-    return result.stdout.strip().splitlines()[-1] if result.stdout.strip() else "video"
+    result = subprocess.run(info_cmd, capture_output=True, encoding="utf-8", errors="replace")
+    try:
+        info = json.loads(result.stdout.strip().splitlines()[-1])
+        write_state(video_title=info.get("title"), source_channel=info.get("channel") or info.get("uploader"),
+                    source_duration=info.get("duration"))
+        return info.get("id") or "video"
+    except (ValueError, IndexError, AttributeError):
+        return "video"
 
 
 def download_video(url: str, temp_dir: Path, video_id: str = None,
@@ -353,8 +359,8 @@ def caption_args(args) -> list:
     # after scoring, once clip ranges are known).
     if getattr(args, "broll", False):
         extra += ["--broll"]
-    if getattr(args, "layout", "standard") == "split":
-        extra += ["--layout", "split"]
+    if getattr(args, "layout", "standard") != "standard":
+        extra += ["--layout", args.layout]
     return extra
 
 
@@ -586,7 +592,7 @@ Examples:
                              "COVERR_API_KEY / PEXELS_API_KEY env var; "
                              "default off).")
     parser.add_argument("--layout", default="standard",
-                        choices=["standard", "split"],
+                        choices=["standard", "face", "full", "split"],
                         help="Series 8: standard 9:16 or split-screen.")
     parser.add_argument("--broll-cache-dir", default=None,
                         help="B-roll download cache + credits manifest "
@@ -662,7 +668,7 @@ Examples:
                 sys.exit(1)
         media_path = audio_path
         stem = video_id
-        write_state(video_id=stem, video_title=f"{video_id} (two-pass audio)")
+        write_state(video_id=stem)
     elif args.url:
         print("[Pipeline] Step 1/4 — Downloading video...")
         # Pack C16: reuse a previous download of the same video if present.
@@ -684,7 +690,7 @@ Examples:
                 sys.exit(1)
         media_path = video_path
         stem = video_path.stem
-        write_state(video_id=stem, video_title=video_path.name)
+        write_state(video_id=stem)
     else:
         video_path = Path(args.file)
         if not video_path.exists():

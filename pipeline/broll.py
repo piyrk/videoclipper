@@ -386,13 +386,24 @@ def _record_credit(cache_dir: Path, entry: dict) -> None:
 def _cached_for_query(cache_dir: Path, query: str):
     """(path, entry) for a previously fetched query, or None. A cache
     hit needs no network and no API key."""
+    available = []
     for entry in _load_manifest(cache_dir):
         if entry.get("query") != query:
             continue
         path = Path(cache_dir) / str(entry.get("file") or "")
         if entry.get("file") and path.exists() and path.stat().st_size > 0:
-            return path, entry
-    return None
+            available.append((path, entry))
+    if len(available) < 2:
+        return available[0] if available else None
+    # Persist the cursor across separate pipeline subprocesses.
+    cursor = Path(cache_dir) / (".rotation-" + _slug(query))
+    with _ManifestLock(cache_dir):
+        try:
+            index = int(cursor.read_text()) % len(available) if cursor.exists() else 0
+            cursor.write_text(str(index + 1))
+        except (ValueError, OSError):
+            index = time.time_ns() % len(available)
+    return available[index]
 
 
 # ── Provider fetch (injectable for tests; no real key/network in smoke) ──
@@ -542,6 +553,8 @@ def _fetch_query_coverr(query: str, cache_dir: Path, api_key: str,
         "Authorization": f"Bearer {api_key}",
         "User-Agent": "UniversalClipper/1.0",
     })
+    # Warm up to two variants on the first opt-in Coverr search.
+    first = None
     for item in _coverr_items(payload):
         chosen = choose_coverr_video_file(item)
         if not chosen:
@@ -555,7 +568,12 @@ def _fetch_query_coverr(query: str, cache_dir: Path, api_key: str,
                     f"{ext.lower()}")
         dest = cache_dir / filename
         if not (dest.exists() and dest.stat().st_size > 0):
-            download(chosen["link"], dest)
+            try:
+                download(chosen["link"], dest)
+            except Exception:
+                if first:
+                    return first
+                raise
         author = item.get("user") or item.get("author") \
             or item.get("creator")
         if isinstance(author, dict):
@@ -582,7 +600,11 @@ def _fetch_query_coverr(query: str, cache_dir: Path, api_key: str,
             "licence": COVERR_LICENCE_NOTE,
             "fetched_at": time.time(),
         })
-        return dest
+        if first is not None and first != dest:
+            return _cached_for_query(cache_dir, query)[0]
+        first = dest
+    if first:
+        return first
     raise ValueError(f"Coverr returned no usable video for {query!r}")
 
 

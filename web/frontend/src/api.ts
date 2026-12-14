@@ -38,7 +38,7 @@ export interface JobOptions {
    * COVERR_API_KEY / PEXELS_API_KEY on the backend) and
    * split-screen layout. */
   broll: boolean
-  layout: 'standard' | 'split'
+  layout: 'standard' | 'face' | 'full' | 'split'
 }
 
 /** Series 6: the LLM's standalone-short rubric for a candidate —
@@ -182,6 +182,9 @@ export interface Job {
   id: string
   source_type: SourceType
   source: string
+  source_title?: string | null
+  source_channel?: string | null
+  source_duration?: number | null
   status: JobStatus
   step: string | null
   error: string | null
@@ -252,7 +255,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const body: unknown = await res.json()
       if (body && typeof body === 'object' && 'detail' in body) {
-        detail = String((body as { detail: unknown }).detail)
+        const reason = (body as { detail: unknown }).detail
+        detail = Array.isArray(reason) ? reason.map(issue =>
+          [issue.loc?.join('.'), issue.msg].filter(Boolean).join(' — ')).join(' · ') : String(reason)
       }
     } catch {
       /* keep the status-line message */
@@ -291,6 +296,7 @@ export function createUploadJob(
   file: File,
   options: {
     num_clips: number
+    model?: string
     language: string | null
     caption_template?: string
     brand_color?: string | null
@@ -314,6 +320,7 @@ export function createUploadJob(
   const form = new FormData()
   form.append('file', file)
   form.append('num_clips', String(options.num_clips))
+  if (options.model) form.append('model', options.model)
   if (options.language) form.append('language', options.language)
   if (options.caption_template) form.append('caption_template', options.caption_template)
   if (options.brand_color) form.append('brand_color', options.brand_color)
@@ -663,3 +670,6 @@ export async function deleteClient(id: string): Promise<void> {
   if (res.status === 401) unauthorizedHandler?.()
   if (!res.ok && res.status !== 204) throw new Error(`Delete failed: ${res.status}`)
 }
+
+export type Diagnostic = { name: string; ready: boolean; detail: string; fix: string }
+export const diagnostics = () => request<Diagnostic[]>('/api/diagnostics')

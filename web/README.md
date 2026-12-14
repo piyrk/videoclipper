@@ -672,7 +672,7 @@ before.
   active; no websockets/SSE yet.
 - **Local disk storage.** Uploads, outputs and the JSON stores live under
   `web/backend/data/` — no database, no object storage, no cleanup schedule.
-- **Upload cap** of 4 GiB per file.
+- **Upload cap** of 8 GiB per file.
 - Deleting a job removes its rendered clips **and its private workspace**
   (including its copy of the download). The uploaded original in
   `data/uploads/` is never deleted, matching Pack A cleanup rules.

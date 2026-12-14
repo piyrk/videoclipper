@@ -162,6 +162,7 @@ export default function Monitors({ onOpen }: Props) {
 
   return (
     <section className="mx-auto max-w-4xl">
+      <div className="workspace-head">
       <p className="eyebrow">Automation</p>
       <h1 className="mt-2 text-4xl font-bold tracking-tight">Monitors &amp; live</h1>
       <p className="mt-2 text-ink-muted">
@@ -170,6 +171,8 @@ export default function Monitors({ onOpen }: Props) {
         videos until you say otherwise.
       </p>
 
+      <p className="mt-4 font-mono text-sm font-semibold">{monitors.filter(m => m.enabled).length} enabled monitors · {activeSession ? 'Live session active' : 'No active stream'}</p>
+      </div>
       {error && (
         <p role="alert" className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-red-800">
           {error}

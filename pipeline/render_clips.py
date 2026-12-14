@@ -267,7 +267,7 @@ def _caption_groups(words: list, clip_start: float, clip_end: float) -> list:
     clip_words = [w for w in words
                   if w["start"] >= clip_start - 0.1 and w["end"] <= clip_end + 0.1]
     groups, current = [], []
-    for w in clip_words:
+    for w in sorted(clip_words, key=lambda word: word["start"]):
         current.append(w)
         token = w["word"].strip()
         ends_phrase = bool(token) and token[-1] in ".!?,;:"
@@ -411,9 +411,13 @@ def build_ass_captions(words: list, clip_start: float, clip_end: float,
     uppercase = bool((CAPTION_TEMPLATES.get(template) or {}).get("uppercase"))
 
     lines = []
-    for group in groups:
+    for page, group in enumerate(groups):
         line_start = group[0]["start"] - clip_start
-        line_end = group[-1]["end"] - clip_start
+        line_end = min(duration, group[-1]["end"] - clip_start)
+        if page + 1 < len(groups):
+            line_end = min(line_end, groups[page+1][0]["start"] - clip_start)
+        if int(line_end*100) <= int(max(0, line_start)*100):
+            continue
 
         accent = emphasis_colour or EMPHASIS_COLOUR
         emphasis_idx = _pick_emphasis_index(group) if emphasis else None
@@ -474,7 +478,7 @@ def _warn_mediapipe_solutions_once():
           'pip install "mediapipe==0.10.21"')
 
 
-def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080, out_h=1920) -> dict:
+def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080, out_h=1920, auto=True, safety=None) -> dict:
     """
     Sample frames across the whole clip segment and find the dominant face
     region (median face centre; Pack B11). Returns crop dict {x, y, w, h} in
@@ -520,7 +524,24 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
     sample_times = [start + i for i in range(0, int(duration), step)]
     if not sample_times:
         sample_times = [start]
-    face_xs, face_ys = [], []
+    face_xs, face_ys, boxes = [], [], []
+
+    def record(x, y, w, h, frame):
+        # Preserve headroom and check the whole sampled movement envelope.
+        if safety is not None:
+            safety["faces"] = True
+        boxes.append((max(0, x-.75*w), max(0, y-.9*h),
+                      min(vid_w, x+.75*w), min(vid_h, y+.7*h)))
+        if auto and vid_w > vid_h:
+            if w < .14*vid_w or abs(x/vid_w-.5) > .31:
+                return True
+            # Repeated small glyph components outside the speaker region.
+            gray = cv2.cvtColor(cv2.resize(frame, (640, 360)), cv2.COLOR_BGR2GRAY)
+            edges = cv2.Canny(gray, 80, 180)
+            edges[:, max(0,int((x-w)*640/vid_w)):int((x+w)*640/vid_w)] = 0
+            stats = cv2.connectedComponentsWithStats(edges)[2]
+            return sum(2 <= a <= 28 and 5 <= b <= 32 for _,_,a,b,_ in stats) >= 18
+        return False
     frames_read = 0
     frames_with_face = 0
 
@@ -546,6 +567,8 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
                             bbox = det.location_data.relative_bounding_box
                             cx = (bbox.xmin + bbox.width / 2) * vid_w
                             cy = (bbox.ymin + bbox.height / 2) * vid_h
+                            if record(cx, cy, bbox.width*vid_w, bbox.height*vid_h, frame):
+                                return None
                             face_xs.append(cx)
                             face_ys.append(cy)
         else:
@@ -569,6 +592,8 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
                     if len(faces):
                         frames_with_face += 1
                         for x, y, fw, fh in faces:
+                            if record(x+fw/2, y+fh/2, fw, fh, frame):
+                                return None
                             face_xs.append(x + fw / 2)
                             face_ys.append(y + fh / 2)
     except Exception as e:
@@ -605,6 +630,11 @@ def detect_face_crop(video_path: str, start: float, duration: float, out_w=1080,
 
     crop_x = max(0, min(crop_x, vid_w - crop_w))
     crop_y = max(0, min(crop_y, vid_h - crop_h))
+
+    for left, top, right, bottom in boxes:
+        if (left < crop_x or top < crop_y or right > crop_x+crop_w
+                or bottom > crop_y+crop_h):
+            return None
 
     # cx/cy: the median face centre (Series 8 punch-in anchor). Internal
     # only — nothing serialises this dict.
@@ -832,6 +862,13 @@ def zoom_crop_rect(w: int, h: int, z: float, ax: float, ay: float):
     return scaled_w, scaled_h, min(max(x, 0), max_x), min(max(y, 0), max_y)
 
 
+def _windows_zoom(w, h, zoom, ax, ay):
+    expr = re.sub(r"\bt\b", "(on/30)", zoom)
+    return (f"fps=30,scale={w}:{h},zoompan=z='{expr}':"
+            f"x='(iw-iw/zoom)*{ax}':y='(ih-ih/zoom)*{ay}':"
+            f"d=1:s={w}x{h}:fps=30,setsar=1")
+
+
 def _zoom_stage(w: int, h: int, zoom: str, ax: float, ay: float) -> str:
     """scale(eval=frame)+crop zoom stage for a w×h box (see punch-in
     notes above _video_filter). Crop offsets are even and clamped
@@ -856,7 +893,9 @@ def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
     Always ends in [outv]; captions are burned into the base before
     b-roll windows / progress bar are overlaid (their zones never
     overlap the caption zone)."""
-    ass_filter_path = ass_rel_path.replace("\\", "/")
+    ass_filter_path = ass_rel_path.replace(chr(92), "/")
+    if len(ass_filter_path) > 1 and ass_filter_path[1] == ":":
+        ass_filter_path = "'" + ass_filter_path.replace(":", chr(92) + ":") + "'"
     zoom = _zoom_expr(punch_keyframes)
     ax = min(0.8, max(0.2, anchor[0]))
     ay = min(0.8, max(0.2, anchor[1]))
@@ -868,8 +907,8 @@ def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
             speaker = (f"crop={crop['w']}:{crop['h']}:"
                        f"{crop['x']}:{crop['y']},scale=1080:960")
         else:
-            speaker = ("scale=1080:960:force_original_aspect_ratio=increase,"
-                       "crop=1080:960")
+            speaker = ("scale=1080:960:force_original_aspect_ratio=decrease,"
+                       "pad=1080:960:(ow-iw)/2:(oh-ih)/2")
         if zoom:
             speaker += "," + _zoom_stage(1080, 960, zoom, ax, ay)
         speaker += ",setpts=PTS-STARTPTS,fps=30,setsar=1,format=yuv420p"
@@ -927,6 +966,8 @@ def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
                     f"\\,trunc(1080*({zoom})/2)*2-1080)'"
                     f":y='min(max(trunc(({fg_h}*({zoom})-{crop_h})*0.5/2)*2\\,0)"
                     f"\\,trunc({fg_h}*({zoom})/2)*2-{crop_h})'")
+                if os.name == "nt":
+                    fg_stage = _windows_zoom(1080, fg_h, zoom, 0.5, 0.5) + f",crop=1080:{crop_h}"
             parts.append("[0:v]split=2[bg][fg]")
             parts.append(
                 "[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -1014,7 +1055,9 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
                     f"[base][pbar]overlay=0:0[outv]"), True
         return (f"[0:v]{base}[base];{bar};"
                 f"[base][pbar]overlay=0:0[outv]"), True
-    ass_filter_path = ass_rel_path.replace("\\", "/")
+    ass_filter_path = ass_rel_path.replace(chr(92), "/")
+    if len(ass_filter_path) > 1 and ass_filter_path[1] == ":":
+        ass_filter_path = "'" + ass_filter_path.replace(":", chr(92) + ":") + "'"
     zoom = _zoom_expr(punch_keyframes)
     ax = min(0.8, max(0.2, anchor[0]))
     ay = min(0.8, max(0.2, anchor[1]))
@@ -1024,6 +1067,11 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
             return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
                     f"scale=1080:1920,"
                     f"ass={ass_filter_path}"), False
+        if os.name == "nt":
+            # Fixed-size zoom avoids reconfiguring the Windows scale filter
+            # at every transition. One output per 30 fps input frame.
+            return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
+                    f"{_windows_zoom(1080, 1920, zoom, ax, ay)},ass={ass_filter_path}"), False
         # Single scale straight from the face crop to the zoomed size
         # (guarded offsets as in _zoom_stage).
         return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
@@ -1034,7 +1082,7 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
                 f"\\,trunc(1080*({zoom})/2)*2-1080)'"
                 f":y='min(max(trunc((1920*({zoom})-1920)*{ay:.3f}/2)*2\\,0)"
                 f"\\,trunc(1920*({zoom})/2)*2-1920)',"
-                f"ass={ass_filter_path}"), False
+                f"setsar=1,ass={ass_filter_path}"), False
 
     # Blur-background fill (see render_clip history): blurred source fills
     # the 9:16 frame, the whole source frame letterboxed inside it.
@@ -1054,6 +1102,8 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
             f":y='min(max(trunc(({fg_h}*({zoom})-{crop_h})*0.5/2)*2\\,0)"
             f"\\,trunc({fg_h}*({zoom})/2)*2-{crop_h})'"
         )
+        if os.name == "nt":
+            fg_stage = _windows_zoom(1080, fg_h, zoom, 0.5, 0.5) + f",crop=1080:{crop_h}"
     return (
         f"[0:v]split=2[bg][fg];"
         f"[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -1571,6 +1621,8 @@ def render_clip(video_path: str, ass_rel_path: str, output_path: str,
     elif is_complex:
         cmd += ["-filter_complex", vf, "-map", "[outv]", "-map", "0:a?"]
     else:
+        if punch_keyframes and len(punch_keyframes) > 1:
+            cmd += ["-filter_threads", "1"]
         cmd += ["-vf", vf]
 
     if not sfx_events:
@@ -1757,19 +1809,21 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         # Detect face crop (split layout crops for the 1080x960
         # speaker half; no face there means a centre crop, not blur)
         print(f"[Render] Checking for face tracking...")
+        safety = {}
         if layout == "split":
             crop = detect_face_crop(render_source, render_start, duration,
-                                    out_w=1080, out_h=960)
+                                    out_w=1080, out_h=960, safety=safety)
             tracking_mode = ("Split Screen (Face Tracked)" if crop
-                             else "Split Screen (Centre Crop)")
+                             else "Split Screen (Full Frame)")
         else:
-            crop = detect_face_crop(render_source, render_start, duration)
+            crop = None if layout == "full" else detect_face_crop(
+                render_source, render_start, duration, auto=layout != "face", safety=safety)
             tracking_mode = "MediaPipe Face Tracked" if crop else "Blurred Background Fill (1080x1920)"
         tracking_mode += tracking_mode_note
         if crop:
             print(f"[Render] Face found at x={crop['x']}, y={crop['y']} — smart crop enabled")
         elif layout == "split":
-            print(f"[Render] No face detected — split speaker half uses a centre crop")
+            print(f"[Render] No face detected — Split Screen (Full Frame)")
         else:
             print(f"[Render] No face detected — using blurred-background fill (full frame letterboxed)")
 
@@ -1795,7 +1849,7 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
         # anchored on the tracked face centre when face tracking is on
         # (frame centre in blur mode — handled inside _video_filter).
         punch_keyframes = (punch_in_keyframes(words, start, end)
-                           if punch_in else None)
+                           if punch_in and layout != "full" and (crop or not safety) else None)
         anchor = (0.5, 0.5)
         if crop and crop.get("cx") is not None:
             anchor = ((crop["cx"] - crop["x"]) / crop["w"],
@@ -1983,7 +2037,7 @@ if __name__ == "__main__":
                         help="Series 8: b-roll stock overlays from a "
                              "pre-fetched plan (default: off)")
     parser.add_argument("--layout", default="standard",
-                        choices=["standard", "split"],
+                        choices=["standard", "face", "full", "split"],
                         help="Series 8: standard 9:16 or split-screen "
                              "(speaker top, b-roll/blur bottom)")
     parser.add_argument("--broll-plan", default=None,

@@ -6,6 +6,21 @@ import time
 
 from fastapi.testclient import TestClient
 
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+_sandbox = tempfile.TemporaryDirectory(prefix="clipper_smoke_repo_")
+_source = Path(__file__).resolve().parent
+_root = Path(_sandbox.name)
+_backend = _root / "web" / "backend"
+_backend.mkdir(parents=True)
+for _module in ("app.py", "feedback.py", "llm.py"):
+    shutil.copy2(_source / _module, _backend)
+shutil.copytree(_source.parents[1] / "pipeline", _root / "pipeline",
+                ignore=shutil.ignore_patterns("__pycache__"))
+sys.path.insert(0, str(_backend))
 from app import app
 
 client = TestClient(app)
@@ -32,6 +47,8 @@ r = client.post("/api/jobs", json={
 print("POST /api/jobs ->", r.status_code, r.json())
 assert r.status_code == 202
 job_id = r.json()["id"]
+_checks = client.get("/api/diagnostics").json()
+assert len(_checks) == 10 and all(c["ready"] or c["fix"] for c in _checks)
 assert r.json()["status"] in ("queued", "running")
 
 # v2 fields: YouTube presentation + step progress model
@@ -177,6 +194,11 @@ assert not secrets.exists() and not token.exists()
 
 r = client.delete(f"/api/jobs/{fab_id}")
 assert r.status_code == 204
+for _reason, _action in [("403 insufficient scopes", "grant upload"),
+                         ("invalid_grant", "sign in again"),
+                         ("No module named moviepy.editor", "pip install")]:
+    _hint = backend._publish_error_tail("Traceback (most recent call last):\n" + _reason)
+    assert _action in _hint and "Traceback" not in _hint
 print("SERIES 1 CHECKS PASSED")
 
 # ── Series 2: AI text (stubbed Gemini) + thumbnails + trim ───────────────
@@ -196,6 +218,7 @@ assert _ffmpeg, "ffmpeg is required for the Series 2 smoke checks"
 s2_id = "smokeseries2"
 s2_dir = backend.OUTPUTS_DIR / s2_id
 s2_dir.mkdir(parents=True, exist_ok=True)
+backend.TEMP_WORK_DIR.mkdir(exist_ok=True)
 src_path = backend.TEMP_WORK_DIR / "smokesrc.mp4"
 _sp.run([_ffmpeg, "-y",
          "-f", "lavfi", "-i", "color=c=teal:size=360x640:duration=6:rate=10",
@@ -472,6 +495,9 @@ def _fake_listing(channel_input, limit=8):
             "entries": [dict(e) for e in _listings.get(channel_input, [])]}
 
 
+from unittest.mock import patch as _patch_monitor
+_monitor_queue = _patch_monitor.object(backend._job_queue, "put")
+_monitor_queue.start()
 backend._list_channel_uploads = _fake_listing
 _s3_job_ids: list = []
 try:
@@ -576,6 +602,7 @@ try:
     r = client.delete(f"/api/monitors/{_auto_id}")
     assert r.status_code == 204
 finally:
+    _monitor_queue.stop()
     backend._list_channel_uploads = _orig_listing
     for _jid in _s3_job_ids:
         client.delete(f"/api/jobs/{_jid}")
@@ -677,6 +704,11 @@ def _producer():
             fh.write(_part)
 
 
+# Exercise recording, cutting and child creation without downloading Whisper
+# or occupying the worker pool used by the parallelism checks below.
+from unittest.mock import patch as _patch_live
+_live_queue = _patch_live.object(backend._job_queue, "put")
+_queued_windows = _live_queue.start()
 _prod = threading.Thread(target=_producer, daemon=True)
 _prod.start()
 r = client.post("/api/live-sessions", json={
@@ -719,6 +751,8 @@ while _session["status"] not in ("stopped", "done", "failed") \
 print("live final status ->", _session["status"],
       "| child jobs ->", len(_session["child_job_ids"]))
 assert _session["status"] == "stopped", _session
+_live_queue.stop()
+assert _queued_windows.call_count == 3
 assert len(_session["child_job_ids"]) == 3
 for _idx, _jid in enumerate(_session["child_job_ids"]):
     _child = client.get(f"/api/jobs/{_jid}").json()
@@ -835,7 +869,7 @@ temp.mkdir(parents=True, exist_ok=True)
 stem = "fake" + job_id
 state = {"status": "running", "current_step": 2,
          "step_name": "FakeStep-" + job_id,
-         "video_id": stem, "video_title": "Fake " + job_id, "clips": []}
+         "video_id": stem, "video_title": "Fake " + job_id, "source_channel": "Channel", "source_duration": 70, "clips": []}
 state_file.write_text(json.dumps(state), encoding="utf-8")
 time.sleep(3)
 clip_name = stem + "_clip01_score50.mp4"
@@ -897,7 +931,7 @@ try:
             if all(_steps[i] == f"FakeStep-{i}" for i in _pair):
                 break
         time.sleep(0.2)
-    assert _both_running, "two jobs never ran at the same time"
+    assert _both_running, [(s["status"], s["error"]) for s in _states.values()]
     for _i in _pair:
         assert _steps[_i] == f"FakeStep-{_i}", _steps
     print("parallel steps OK ->", _steps)
@@ -905,6 +939,8 @@ try:
     for _i in _pair:
         assert _states[_i]["status"] == "done", _states[_i]
         assert _states[_i]["clips"][0]["title"] == f"Fake hook {_i}"
+        assert _states[_i]["source_title"] == "Fake " + _i
+        assert _states[_i]["source_channel"] == "Channel" and _states[_i]["source_duration"] == 70
         # The job's private workspace exists and held its own state file.
         assert (backend._job_state_file(_i)).exists()
     print("parallel OK (2 jobs concurrent, own steps, own clips, no cross-talk)")
@@ -1594,6 +1630,19 @@ try:
     assert _job["status"] == "done", _job.get("error")
     assert _fb_rows_for(_k1, "auto_outcome") == []  # reviewed, not auto
     print("S6 reviewed job OK (no auto_outcome rows for a human pick)")
+    _trim_id = _job["clips"][0]["clip_id"]
+    backend._run_trim(_k1, _trim_id, 4.25, 8.75)
+    _log = client.get(f"/api/jobs/{_k1}/clips/{_trim_id}/render.log")
+    assert _log.status_code == 200 and _log.content and 'attachment' in _log.headers['content-disposition']
+    assert backend._safe_log("Authorization: test\nError: invalid codec") == "Error: invalid codec"
+    _changed = backend._get_job(_k1)["clips"][0]
+    assert (_changed["start"], _changed["end"]) == (4.25, 8.75), _changed
+    # Record synthetic outcomes only, with no uploader or external API.
+    backend._record_publish(_k1, _trim_id, "youtube", "https://example.invalid/fixture")
+    backend._record_performance(_k1, _changed, {"views": 7})
+    for _kind in ("publish", "performance"):
+        assert _fb_rows_for(_k1, _kind)[0]["clip_key"] == _sel["2"]["clip_key"]
+    print("Review -> trim -> publish -> performance join OK")
 
     # Auto mode: the machine's picks are recorded as auto_outcome.
     _k2 = _post_s5_job({"num_clips": 1, "selection_mode": "auto"})
@@ -1824,7 +1873,7 @@ _vf_blur8, _cx8 = _rc8._video_filter("x.ass", None)
 assert _cx8 and "[fg]scale=1080:-2[scaled]" in _vf_blur8
 _vf_on8, _ = _rc8._video_filter(
     "x.ass", {"x": 1, "y": 2, "w": 405, "h": 720}, _kf8b, (0.5, 0.4), (1280, 720))
-assert "eval=frame" in _vf_on8 and _vf_on8.endswith("ass=x.ass"), _vf_on8
+assert ("zoompan=" if os.name == "nt" else "eval=frame") in _vf_on8 and _vf_on8.endswith("ass=x.ass"), _vf_on8
 print("S8 filtergraph OK (off identical, on = zoom then captions)")
 
 # E) Synthetic renders: grid + red marker + sine audio. Blur mode via the

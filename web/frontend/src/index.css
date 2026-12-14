@@ -141,3 +141,38 @@
     @apply font-mono tabular-nums;
   }
 }
+
+.workspace-head {
+  border: 1px solid #b8d8c9;
+  border-radius: 1.25rem;
+  padding: clamp(1.25rem, 4vw, 2rem);
+  background: linear-gradient(115deg, #fff 25%, #def7ea);
+  box-shadow: 0 12px 30px -24px #134334;
+}
+.btn-primary, .btn-primary:hover { background: linear-gradient(120deg,#047354,#06543d); }
+.score-high { background: #056546; }
+.text-ink-faint, .field::placeholder { color: #58645e; }
+.dark { color-scheme: dark; }
+.dark body { color: #eef8f4; background: #101916; }
+.dark :is(header,footer,.card,.workspace-head,.field,.btn-secondary,.surface-tint,.empty-state,.bg-white,.bg-paper,[class*="bg-white/"],[class*="bg-paper/"],.source-option[aria-pressed=true]) {
+  color: #eef8f4; background: #1a2a25; border-color: #506a60;
+}
+.dark :is(.text-ink,.text-ink-soft,.text-ink-muted,.text-ink-faint,.field::placeholder,.source-option) { color: #c8d9d2; }
+.dark .field::placeholder { color: #bccdc5; }
+.dark :is(.eyebrow,.text-brand-700,.text-brand-800,.text-brand-900,.text-transparent) { color: #91efc7; }
+.dark :is(.bg-brand-50,.bg-brand-100,[class*="bg-[linear-gradient(160deg,#ecfdf5"]) { background: #194437; color: #d4fff0; }
+.dark :is(.text-amber-900,.text-amber-800) { color: #ffdc95; }
+.dark :is(.bg-amber-50,.bg-amber-100) { background: #473414; color: #ffdc95; }
+.dark :is(.text-red-700,.text-red-800,.text-red-900) { color: #ffc5c5; }
+.dark :is(.bg-red-50,.bg-red-100) { background: #4b2228; color: #ffcece; }
+.dark :focus-visible { outline-color: #86efc3; }
+.dark .source-option:hover { background: #26463b; }
+@media (max-width: 480px) {
+  main :is(section,form,li,.card,.flex > *, .grid > *) { min-width: 0; overflow-wrap: anywhere; }
+  main :is(input,textarea,select,video) { max-width: 100%; }
+  header nav { display: grid !important; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  header > div { gap: .5rem !important; }
+  header > div > p { font-size: 1rem !important; }
+  main .card { padding: 1rem; }
+  main h1 { font-size: 1.85rem !important; }
+}

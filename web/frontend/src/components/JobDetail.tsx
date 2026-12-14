@@ -455,6 +455,21 @@ function CandidatesPanel({
     })
   }
 
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (busy || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
+          (event.target instanceof Element && event.target.closest('input, textarea, select, button, [contenteditable], video'))) return
+      const index = Number(event.key) - 1
+      if (candidates[index]) toggle(candidates[index].candidate_id)
+      else if (event.key.toLowerCase() === 't') setPicked(new Set(candidates.slice(0, wanted).map(c => c.candidate_id)))
+      else if (event.key === 'Escape') setPicked(new Set())
+      else return
+      event.preventDefault()
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [busy, candidates, wanted])
+
   function selectTopN() {
     // Candidates arrive sorted by final score, best first.
     setPicked(new Set(candidates.slice(0, wanted).map((c) => c.candidate_id)))
@@ -471,7 +486,7 @@ function CandidatesPanel({
       <p className="mt-2 text-sm text-ink-muted">
         Scoring is done. These are the strongest moments found, ranked for
         your focus — tick the ones worth rendering ({wanted} requested).
-        Nothing is rendered until you say so.
+        Use 1–9 to toggle picks, T for top picks, or Escape to clear. Rendering requires confirmation.
       </p>
       {job.ai_status === 'not_configured' && (
         <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
@@ -1102,10 +1117,10 @@ export default function JobDetail({ jobId, onBack }: Props) {
             </div>
           )}
 
-          {job.status === 'failed' && job.error && (
+          {(job.status === 'failed' || job.error) && (
             <div role="alert" className="card mt-5 border-red-200 bg-red-50 p-5">
-              <p className="font-medium text-red-900">This job failed</p>
-              <p className="mt-1 break-words text-sm text-red-800">{job.error}</p>
+              <p className="font-medium text-red-900">{job.status === 'failed' ? 'This job failed' : 'Some clips failed'}</p>
+              <p className="mt-1 break-words text-sm text-red-800">{job.error || 'No error was recorded. Check the backend console.'}</p>
             </div>
           )}
 
@@ -1311,6 +1326,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
                       )}
                     </p>
                   )}
+                  <a className="btn-secondary mt-3 w-full" href={apiUrl('/api/jobs/' + job.id + '/clips/' + clip.clip_id + '/render.log')} download="render.log">Download render.log</a>
                   <a className="btn-primary mt-3 w-full" href={clipFileUrl(job.id, clip.clip_id)} download={clip.filename}>
                     Download clip
                   </a>

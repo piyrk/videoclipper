@@ -24,6 +24,7 @@ export default function NewJob({ onCreated }: Props) {
   const [url, setUrl] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [numClips, setNumClips] = useState(7)
+  const [model, setModel] = useState('base')
   const [language, setLanguage] = useState('')
   const [captionTemplate, setCaptionTemplate] = useState('classic')
   const [brandColor, setBrandColor] = useState('#ffff00')
@@ -53,7 +54,7 @@ export default function NewJob({ onCreated }: Props) {
   const [thumbnailStyle, setThumbnailStyle] = useState<'classic' | 'bold'>('classic')
   // Series 8 Step 5: b-roll overlays + split-screen layout, opt-in.
   const [broll, setBroll] = useState(false)
-  const [layout, setLayout] = useState<'standard' | 'split'>('standard')
+  const [layout, setLayout] = useState<'standard' | 'face' | 'full' | 'split'>('standard')
   const [insights, setInsights] = useState<Insights | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -86,6 +87,7 @@ export default function NewJob({ onCreated }: Props) {
       const options = {
         num_clips: numClips,
         language: language || null,
+        model,
         caption_template: captionTemplate,
         brand_color: brandColor || null,
         use_insights: useInsights && boostPattern !== null,
@@ -119,7 +121,7 @@ export default function NewJob({ onCreated }: Props) {
   }
 
   const fileError = !file ? null : file.size === 0 ? 'This file is empty. Choose another video.'
-    : file.size > 4 * 1024 ** 3 ? 'Choose a video up to 4 GiB.' : null
+    : file.size > 8 * 1024 ** 3 ? 'Choose a video up to 8 GiB.' : null
   const canSubmit = !busy && (mode === 'youtube' ? url.trim().length > 0 : !!file && !fileError)
   const previewId = mode === 'youtube' ? parseYouTubeId(url.trim()) : null
 
@@ -188,7 +190,7 @@ export default function NewJob({ onCreated }: Props) {
               onChange={(e) => { setFile(e.target.files?.[0] ?? null); setError(null) }}
             />
             <p id="file-info" role="status" aria-live="polite" className={fileError ? 'mt-2 text-sm font-medium text-red-950' : 'mt-2 text-sm text-ink-muted'}>
-              {fileError || (file ? (file.size / 1024 ** 2).toFixed(1) + ' MiB selected' : 'Maximum file size 4 GiB')}
+              {fileError || (file ? (file.size / 1024 ** 2).toFixed(1) + ' MiB selected' : 'Maximum file size 8 GiB')}
             </p>
           </div>
 
@@ -209,7 +211,7 @@ export default function NewJob({ onCreated }: Props) {
           </div>
           <div>
             <label htmlFor="language" className="mb-1.5 block font-medium">
-              Language
+              Language hint
             </label>
             <select
               id="language"
@@ -223,6 +225,13 @@ export default function NewJob({ onCreated }: Props) {
             </select>
           </div>
         </div>
+
+        <label className="block font-medium">Whisper model
+          <select className="field mt-1.5" value={model} onChange={e => setModel(e.target.value)}>
+            {['tiny','base','small','medium','large-v3'].map(size => <option key={size} value={size}>{size}</option>)}
+          </select>
+          <span className="text-sm text-ink-muted">Large-v3 uses CUDA when available. CPU fallback can be slow.</span>
+        </label>
 
         {clients.length > 0 && (
           <div>
@@ -545,11 +554,13 @@ export default function NewJob({ onCreated }: Props) {
                 id="layout"
                 value={layout}
                 onChange={(e) =>
-                  setLayout(e.target.value as 'standard' | 'split')
+                  setLayout(e.target.value as 'standard' | 'face' | 'full' | 'split')
                 }
                 className="field mt-1 w-full"
               >
-                <option value="standard">Standard — full-frame 9:16</option>
+                <option value="standard">Auto</option>
+                <option value="face">Face</option>
+                <option value="full">Full-frame (slides)</option>
                 <option value="split">
                   Split-screen — speaker top, b-roll bottom
                 </option>

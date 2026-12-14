@@ -116,6 +116,7 @@ export default function Clients() {
 
   return (
     <section className="mx-auto max-w-4xl">
+      <div className="workspace-head">
       <p className="eyebrow">Workspaces</p>
       <h1 className="mt-2 text-4xl font-bold tracking-tight">Clients</h1>
       <p className="mt-2 text-ink-muted">
@@ -125,6 +126,8 @@ export default function Clients() {
         their work — it just becomes unassigned.
       </p>
 
+      <p className="mt-4 font-mono text-sm font-semibold">{clients.length} clients · {clients.reduce((sum, client) => sum + client.job_count, 0)} assigned jobs</p>
+      </div>
       {error && (
         <p role="alert" className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-red-800">
           {error}

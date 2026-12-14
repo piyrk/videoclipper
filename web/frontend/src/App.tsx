@@ -17,6 +17,13 @@ type View =
   | { name: 'clients' }
 
 export default function App() {
+  const [dark, setDark] = useState(() => {
+    try { return localStorage.getItem('clipper-theme') === 'dark' } catch { return false }
+  })
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark)
+    try { localStorage.setItem('clipper-theme', dark ? 'dark' : 'light') } catch { /* session only */ }
+  }, [dark])
   const [view, setView] = useState<View>({ name: 'new' })
   // Series 4 optional admin gate. `auth` stays null until /api/auth/me
   // answers; the login screen is shown ONLY when the backend reports
@@ -75,6 +82,7 @@ export default function App() {
             </span>
             Universal <span className="-ml-1.5 bg-[linear-gradient(120deg,#059669,#047857)] bg-clip-text text-transparent">Clipper</span>
           </p>
+          <button type="button" aria-pressed={dark} className="btn-secondary ml-auto px-3 text-sm" onClick={() => setDark(!dark)}>Dark mode</button>
           {!gated && (
             <nav className="ml-auto flex w-full flex-wrap gap-1.5 [&>button]:grow [&>button]:px-2 sm:w-auto sm:[&>button]:px-4" aria-label="Main">
               <button

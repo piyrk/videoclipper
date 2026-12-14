@@ -78,7 +78,7 @@ for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR, WORK_DIR, BROLL_CACHE_DIR,
            BROLL_LOCAL_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB sanity cap for MVP
+MAX_UPLOAD_BYTES = 8 * 1024 ** 3
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
 class JobOptions(BaseModel):
@@ -125,7 +125,7 @@ class JobOptions(BaseModel):
     # and split-screen layout. Same
     # opt-in rule: default off / standard, automation never enables.
     broll: bool = False
-    layout: str = Field(default="standard", pattern="^(standard|split)$")
+    layout: str = Field(default="standard", pattern="^(standard|full|face|split)$")
 
 
 class JobCreate(BaseModel):
@@ -275,6 +275,9 @@ class ClipOut(BaseModel):
 
 
 class JobOut(BaseModel):
+    source_title: Optional[str] = None
+    source_channel: Optional[str] = None
+    source_duration: Optional[float] = None
     id: str
     source_type: str
     source: str
@@ -597,6 +600,19 @@ def _client_out(client: dict, clients_jobs: Optional[list] = None) -> ClientOut:
 PUBLISH_PLATFORMS = ("youtube", "instagram")
 
 
+def _safe_log(value: str) -> str:
+    # Drop whole sensitive lines, including signed URLs and request headers.
+    return chr(10).join(
+        line for line in value.splitlines()
+        if not re.search(r"(?i)authorization|cookie|bearer|password|secret|token|api[_ -]?key|https?://", line))
+
+
+def _failure_message(value: str) -> str:
+    clean = [line.strip() for line in _safe_log(value).splitlines()
+             if line.strip() and not line.lstrip().startswith(('Traceback ', 'File "', '^'))]
+    return (clean[-1][:700] if clean else "No safe diagnostic text was recorded. Check the backend console.")
+
+
 def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
     data = {k: job[k] for k in JobOut.model_fields if k in job}
     # Series 4: resolve the workspace name (the id is what's stored).
@@ -635,6 +651,12 @@ def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
         clip["thumbnail_url"] = (
             f"/api/jobs/{job['id']}/clips/{clip['clip_id']}/thumbnail"
             if thumb else None)
+    if data.get("error"):
+        data["error"] = _failure_message(data["error"])
+    for clip in data.get("clips", []):
+        for state in [clip["trim"], clip["ai_text"], *clip["publish"].values()]:
+            if state.get("error"):
+                state["error"] = _failure_message(state["error"])
     return JobOut(**data)
 
 
@@ -854,7 +876,12 @@ def _snapshot_run_data(job_id: str, stem: str) -> None:
         try:
             state = json.loads(_job_state_file(job_id).read_text(encoding="utf-8"))
             if state.get("video_title"):
-                updates["source_title"] = state["video_title"]
+                updates["source_title"] = (job.get("source") if job.get("source_type") == "upload"
+                                           else state["video_title"])
+            updates["source_channel"] = state.get("source_channel")
+            updates["source_duration"] = state.get("source_duration")
+            if not updates["source_duration"] and job.get("source_path"):
+                updates["source_duration"] = _probe_duration(Path(job["source_path"]))
         except (OSError, json.JSONDecodeError):
             pass
     if updates:
@@ -1314,8 +1341,8 @@ def _interactive_args(opts: dict) -> list:
     # main run, backend for review/trim single-clip renders).
     if opts.get("broll"):
         extra += ["--broll"]
-    if opts.get("layout") == "split":
-        extra += ["--layout", "split"]
+    if opts.get("layout") in ("face", "full", "split"):
+        extra += ["--layout", opts["layout"]]
     return extra
 
 
@@ -1592,12 +1619,12 @@ def _run_job(job_id: str) -> None:
         # all before the job flips to done, so a done job is complete.
         _persist_job_data(job_id)
         _generate_thumbnails(job_id)
-        _update_job(job_id, status="done", finished_at=time.time(),
-                    step="Complete", error=None)
         # Series 6: this path only completes jobs nobody reviewed
         # (auto mode / monitor / live / two-pass fallback) — record the
         # machine's picks in the feedback dataset.
         _record_auto_outcomes(job_id)
+        _update_job(job_id, status="done", finished_at=time.time(),
+                    step="Complete", error=None)
         _notify_job_finished(_get_job(job_id) or {})
         # Series 5: scene-tag the finished clips in the background
         # (auto mode's counterpart of the review-mode tagging).
@@ -1606,7 +1633,9 @@ def _run_job(job_id: str) -> None:
         tail = ""
         try:
             lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            tail = " | ".join(lines[-3:])[:500]
+            details = [line for line in _safe_log(chr(10).join(lines)).splitlines()
+                       if re.search("error|invalid|denied|missing|unavailable|exception", line, re.I)]
+            tail = _failure_message(chr(10).join(details or lines[-3:]))
         except OSError:
             pass
         # Keep the last live step so the stepper can mark where it failed.
@@ -2078,6 +2107,8 @@ def _run_selection_render(job_id: str, selected: list) -> None:
                                    or (cand["end"] - cand["start"])), 2)
             clips.append({
                 "clip_id": str(pos),
+                "clip_key": feedback.clip_key(job_id, cand["start"], cand["end"]),
+                "candidate_id": cand["candidate_id"],
                 "title": cand["hook_title"],
                 "score": cand["base_score"] / 100.0,
                 "duration": duration,
@@ -2116,7 +2147,7 @@ def _run_selection_render(job_id: str, selected: list) -> None:
         _update_job(job_id, clips=clips)
         _generate_thumbnails(job_id)
         _update_job(job_id, status="done", finished_at=time.time(),
-                    step="Complete", error=None, candidates=[],
+                    step="Complete", error=" | ".join(failures)[:1200] or None, candidates=[],
                     selection_rendering=False)
         _notify_job_finished(_get_job(job_id) or {})
     finally:
@@ -2297,7 +2328,7 @@ def _record_publish(job_id: str, clip_id: str, platform: str, url) -> None:
             return
         feedback.append_row({
             "type": "publish",
-            "clip_key": feedback.clip_key(
+            "clip_key": clip.get("clip_key") or feedback.clip_key(
                 job_id, clip.get("start"), clip.get("end")),
             "job_id": job_id,
             "clip_id": clip_id,
@@ -2315,7 +2346,7 @@ def _record_performance(job_id: str, clip: dict, stats: dict) -> None:
     try:
         feedback.append_row({
             "type": "performance",
-            "clip_key": feedback.clip_key(
+            "clip_key": clip.get("clip_key") or feedback.clip_key(
                 job_id, clip.get("start"), clip.get("end")),
             "job_id": job_id,
             "clip_id": clip.get("clip_id"),
@@ -2475,6 +2506,47 @@ def health() -> dict:
             "pipeline_present": PIPELINE_SCRIPT.exists()}
 
 
+@app.get("/api/diagnostics")
+def diagnostics() -> list[dict]:
+    checks = []
+
+    def check(name, ready, detail, fix):
+        checks.append(dict(name=name, ready=bool(ready), detail=detail,
+                           fix="" if ready else fix))
+
+    face = False
+    try:
+        import cv2
+        face = not cv2.CascadeClassifier(
+            cv2.data.haarcascades + "haarcascade_frontalface_default.xml").empty()
+    except Exception:
+        pass
+    check("Face tracking", face, "OpenCV Haar fallback" if face else "Unavailable",
+          "Run python -m pip install opencv-python-headless and restart the backend.")
+    try:
+        import ctranslate2
+        devices = ctranslate2.get_cuda_device_count()
+    except Exception:
+        devices = 0
+    check("GPU / CUDA", devices, f"{devices} CUDA devices",
+          "Use CPU or install the NVIDIA driver, CUDA runtime and faster-whisper. Check nvidia-smi and restart.")
+    for name, var in [("Gemini", "GEMINI_API_KEY"), ("Coverr", "COVERR_API_KEY"),
+                      ("Pexels", "PEXELS_API_KEY"), ("Pixabay", "PIXABAY_API_KEY")]:
+        present = bool(os.getenv(var, "").strip())
+        check(name, present, "Key set (untested)" if present else "Key not set (optional)",
+              f"Set {var} in the backend environment and restart.")
+    for name in ("YouTube", "Instagram"):
+        configured, hint = _publish_setup(name.lower())
+        check(name, configured, "Setup present (untested)" if configured else "Optional", hint)
+    free = shutil.disk_usage(OUTPUTS_DIR).free / 2**30
+    check("Storage", free >= 5 and os.access(OUTPUTS_DIR, os.W_OK), f"{free:.1f} GiB free",
+          "Allow write access to the output directory and free at least 5 GiB.")
+    count = feedback.summary()["total_rows"]
+    check("Training data", count, f"{count} feedback rows",
+          "Create a Review job and select candidates to record feedback.")
+    return checks
+
+
 @app.get("/api/auth/me", response_model=AuthState)
 def auth_me(request: Request) -> AuthState:
     required = _auth_required()
@@ -2620,7 +2692,7 @@ async def create_job(request: Request) -> JobOut:
             if not file.size:
                 raise HTTPException(422, "The uploaded file is empty")
             if file.size > MAX_UPLOAD_BYTES:
-                raise HTTPException(413, "Uploaded file exceeds the 4 GiB limit")
+                raise HTTPException(413, "Uploaded file exceeds the 8 GiB limit")
             try:
                 options = JobOptions(
                     num_clips=form.get("num_clips", 7),
@@ -2910,7 +2982,23 @@ def _publish_error_tail(output: str) -> str:
     """Short human reason from uploader output: prefer an ERROR line,
     else the last non-empty line (a traceback's final line is the
     exception message, which is the useful part)."""
-    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    reason = output.casefold()
+    if "invalid_grant" in reason:
+        return ("YouTube authorization expired or was revoked (invalid_grant). "
+                "Check the system clock. Run python pipeline/youtube_auth.py "
+                "from the repo and sign in again with the channel owner account.")
+    if any(code in reason for code in ("insufficientpermissions", "insufficient authentication scopes",
+                                       "access_token_scope_insufficient", "insufficient_scope")) or (
+            "403" in reason and "scope" in reason):
+        return ("YouTube refused permission (403). Revoke this app in Google Account > "
+                "Third-party connections. Run python pipeline/youtube_auth.py from the repo "
+                "and grant upload and read access for the correct channel.")
+    if "moviepy" in reason:
+        return ("Instagram video processing needs MoviePy. In the backend environment run "
+                'python -m pip install "moviepy<2" imageio-ffmpeg for moviepy.editor, '
+                "then restart the backend and retry.")
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()
+             and not ln.lstrip().startswith(('File "', 'Traceback ', '^'))]
     for ln in reversed(lines):
         if "ERROR" in ln or "Error" in ln:
             return ln[:300]
@@ -3187,6 +3275,8 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
         target = out_dir / clip["filename"]
         os.replace(produced, target)
         _update_clip(job_id, clip_id,
+                     clip_key=clip.get("clip_key") or feedback.clip_key(
+                         job_id, clip.get("start"), clip.get("end")),
                      start=new_start, end=new_end,
                      duration=round(new_end - new_start, 1),
                      size_mb=round(target.stat().st_size / (1024 * 1024), 2),
@@ -3262,6 +3352,29 @@ def trim_clip(job_id: str, clip_id: str, payload: TrimRequest) -> JobOut:
     threading.Thread(target=_run_trim, args=(job_id, clip_id, new_start, new_end),
                      daemon=True, name=f"trim-{job_id}-{clip_id}").start()
     return _job_out(_get_job(job_id) or job)
+
+
+@app.get("/api/jobs/{job_id}/clips/{clip_id}/render.log")
+def clip_render_log(job_id: str, clip_id: str) -> Response:
+    job = _get_job(job_id)
+    clip = next((c for c in (job or {}).get("clips", []) if c["clip_id"] == clip_id), None)
+    if not clip or not clip_id.isdecimal():
+        raise HTTPException(404, "Unknown clip")
+    base = OUTPUTS_DIR / job_id
+    paths = [base / f"_trim_{clip_id}" / "render.log"]
+    candidate = str(clip.get("candidate_id", ""))
+    if candidate.isdecimal():
+        paths.append(base / "_select" / ("cand" + candidate) / "render.log")
+    paths.append(LOG_DIR / (job_id + ".log"))
+    for path in paths:
+        if path.is_file() and path.resolve().is_relative_to(DATA_DIR.resolve()):
+            with path.open("rb") as handle:
+                handle.seek(max(0, path.stat().st_size - 1024*1024))
+                content = _safe_log(handle.read().decode("utf-8", errors="replace"))
+            return Response(content, media_type="text/plain", headers={
+                "Content-Disposition": 'attachment; filename="render.log"',
+                "Cache-Control": "no-store"})
+    raise HTTPException(404, "No render log was retained for this clip.")
 
 
 @app.get("/api/jobs/{job_id}/clips/{clip_id}/file")
@@ -3345,7 +3458,20 @@ def delete_job(job_id: str) -> None:
     shutil.rmtree(_job_workdir(job_id), ignore_errors=True)
     with _render_locks_guard:
         _render_locks.pop(job_id, None)
-    (LOG_DIR / f"{job_id}.log").unlink(missing_ok=True)
+    path = LOG_DIR / f"{job_id}.log"
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        # Windows keeps a running worker's log open until its process exits.
+        def retry_cleanup():
+            for _ in range(120):
+                time.sleep(1)
+                try:
+                    path.unlink(missing_ok=True)
+                    return
+                except PermissionError:
+                    continue
+        threading.Thread(target=retry_cleanup, daemon=True).start()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -3512,7 +3638,9 @@ def _youtube_stats_via_fetch_stats(video_ids: list[str]) -> Optional[dict]:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         creds = module._stored_credentials()
-    except Exception:
+    except Exception as exc:
+        if "invalid_grant" in str(exc).lower():
+            raise
         return None
     if creds is None:
         return None
@@ -3571,7 +3699,7 @@ def refresh_stats(job_id: str) -> JobOut:
         fetched = _youtube_stats_via_fetch_stats(list(targets))
     except Exception as exc:
         _update_job(job_id, stats_status="failed",
-                    stats_message=f"YouTube stats fetch failed: {exc}"[:300])
+                    stats_message=_publish_error_tail(str(exc)))
         return _job_out(_get_job(job_id) or job)
     if fetched is None:
         _update_job(job_id, stats_status="not_configured",
@@ -4096,7 +4224,29 @@ def _live_register_window(session: dict, chunk: Path, start: float,
     ) or session
 
 
+def _stop_recorder(session_id: str) -> None:
+    proc = _live_recorders.get(session_id)
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def _live_session_loop(session_id: str) -> None:
+    try:
+        _chunk_live_session(session_id)
+    except Exception as exc:
+        _update_live_session(session_id, status="failed", error=str(exc)[:300],
+                             finished_at=time.time())
+    finally:
+        _stop_recorder(session_id)
+        _live_recorders.pop(session_id, None)
+
+
+def _chunk_live_session(session_id: str) -> None:
     """Chunker thread for one live session.
 
     Every tick: snapshot-copy the recorded (still growing) media, probe
@@ -4140,6 +4290,7 @@ def _live_session_loop(session_id: str) -> None:
                     session, chunk, session["processed_until"], window)
 
         if stop or recorder_done:
+            stop = stop or bool((_get_live_session(session_id) or {}).get("stop_requested"))
             if duration is not None:
                 remaining = duration - session["processed_until"]
                 if remaining >= 60:
@@ -4158,7 +4309,6 @@ def _live_session_loop(session_id: str) -> None:
                 final, error = "done", None
             _update_live_session(session_id, status=final, error=error,
                                  finished_at=time.time())
-            _live_recorders.pop(session_id, None)
             return
 
         try:
@@ -4179,8 +4329,7 @@ def _start_live_recorder(session: dict) -> None:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    try:
-        log = open(log_path, "w", encoding="utf-8")
+    with open(log_path, "w", encoding="utf-8") as log:
         proc = subprocess.Popen(
             [sys.executable, "-m", "yt_dlp", "--live-from-start",
              "--hls-use-mpegts", "--no-part", "-o", str(stream_path),
@@ -4188,8 +4337,7 @@ def _start_live_recorder(session: dict) -> None:
             cwd=str(REPO_ROOT), env=env,
             stdout=log, stderr=subprocess.STDOUT)
         _live_recorders[session["id"]] = proc
-    except Exception:
-        pass  # the chunker's recorder_done path handles the fallout
+
 
 
 @app.get("/api/live-sessions", response_model=list[LiveSessionOut])
@@ -4247,7 +4395,12 @@ def create_live_session(payload: LiveSessionCreate) -> LiveSessionOut:
         sessions[session_id] = session
         _save_live_sessions(sessions)
     if payload.url:
-        _start_live_recorder(session)
+        try:
+            _start_live_recorder(session)
+        except OSError as exc:
+            _update_live_session(session_id, status="failed", finished_at=time.time(),
+                                 error=f"Cannot start recorder: {exc}")
+            raise HTTPException(503, f"Cannot start recorder: {exc}") from exc
     threading.Thread(target=_live_session_loop, args=(session_id,),
                      daemon=True, name=f"live-{session_id}").start()
     return _live_session_out(session)
@@ -4263,14 +4416,9 @@ def stop_live_session(session_id: str) -> LiveSessionOut:
     if session is None:
         raise HTTPException(404, "Live session not found")
     if session["status"] == "recording":
-        recorder = _live_recorders.get(session_id)
-        if recorder is not None and recorder.poll() is None:
-            try:
-                recorder.terminate()
-            except Exception:
-                pass
         session = _update_live_session(
             session_id, stop_requested=True, status="processing") or session
+        _stop_recorder(session_id)
     return _live_session_out(session)
 
 

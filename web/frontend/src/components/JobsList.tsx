@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiUrl, deleteJob, getFeedbackSummary, getInsights, listClients, listJobs } from '../api'
+import { diagnostics, type Diagnostic, apiUrl, deleteJob, getFeedbackSummary, getInsights, listClients, listJobs } from '../api'
 import type { Client, FeedbackSummary, Insights, Job, JobStatus } from '../api'
 import { ProgressBar } from './Progress'
 import { celebrateJob } from './Celebration'
@@ -112,6 +112,24 @@ const PATTERN_LABELS: Record<string, string> = {
 
 /** Series 3 performance loop: published-clip views bucketed by opening
  * pattern, with sample sizes — the data behind the opt-in scoring bias. */
+function HealthPanel() {
+  const [checks, setChecks] = useState<Diagnostic[]>([])
+  const [error, setError] = useState('')
+  async function refresh() {
+    setError('')
+    try { setChecks(await diagnostics()) } catch (err) { setError(String(err)) }
+  }
+  return <details className="rounded-2xl border border-ink/10 bg-white p-4" onToggle={e => { if (e.currentTarget.open) void refresh() }}>
+    <summary className="cursor-pointer font-semibold">System health</summary>
+    <button type="button" className="btn-secondary my-3" onClick={refresh}>Check again</button>
+    {error && <p role="alert">{error}</p>}
+    <ul className="grid gap-3 sm:grid-cols-2">{checks.map(c => <li key={c.name} className="rounded-xl bg-paper p-3 text-sm">
+      <strong>{c.name}</strong> · {c.detail}
+      {!c.ready && <p className="mt-1 break-words text-amber-900">{c.fix}</p>}
+    </li>)}</ul>
+  </details>
+}
+
 function InsightsCard() {
   const [insights, setInsights] = useState<Insights | null>(null)
   // Series 6: feedback-dataset size, shown as one line in this card.
@@ -256,7 +274,7 @@ export default function JobsList({ onOpen }: Props) {
   const search = query.trim().toLowerCase()
   const visibleJobs = jobs.filter((job) => {
     if (status !== 'all' && job.status !== status) return false
-    if (search && ![job.source, job.id, job.client_name, ...job.clips.map(clip => clip.title)]
+    if (search && ![job.source_title, job.source_channel, job.source, job.id, job.client_name, ...job.clips.map(clip => clip.title)]
       .some(value => value?.toLowerCase().includes(search))) return false
     if (clientFilter === 'all') return true
     if (clientFilter === 'none') return !job.client_id
@@ -322,6 +340,7 @@ export default function JobsList({ onOpen }: Props) {
         </p>
       )}
 
+      <HealthPanel />
       <InsightsCard />
 
       {clients.length > 0 && jobs.length > 0 && (
@@ -396,11 +415,11 @@ export default function JobsList({ onOpen }: Props) {
                 </span>
               )}
               <div className="min-w-0 flex-1">
-                <p className="truncate font-medium" title={job.source}>
-                  {job.source}
+                <p className="truncate font-medium" title={job.source_title ?? undefined}>
+                  {job.source_title || (job.source_type === 'youtube' ? 'YouTube video' : job.source)}
                 </p>
                 <p className="mt-0.5 font-mono text-xs text-ink-muted">
-                  {job.source_type} · {new Date(job.created_at * 1000).toLocaleString()} ·{' '}
+                  {job.source_channel || job.source_type} · {job.source_duration ? Math.floor(job.source_duration / 60) + ':' + String(Math.floor(job.source_duration % 60)).padStart(2, '0') + ' · ' : ''}{new Date(job.created_at * 1000).toLocaleString()} ·{' '}
                   {job.clips.length} clip{job.clips.length === 1 ? '' : 's'}
                 </p>
                 {(job.origin || job.client_name) && (
