@@ -124,21 +124,22 @@ export default function NewJob({ onCreated }: Props) {
   const previewId = mode === 'youtube' ? parseYouTubeId(url.trim()) : null
 
   return (
-    <section className="card mx-auto max-w-3xl overflow-hidden p-4 sm:p-8">
-      <p className="eyebrow">New job · 9:16 vertical video</p>
+    <section className="mx-auto grid max-w-5xl items-start gap-5 lg:grid-cols-[minmax(0,1fr)_19rem] lg:gap-8">
+      <div className="card min-w-0 overflow-hidden p-4 sm:p-8">
+      <p className="eyebrow">Create · Clip · Share</p>
       <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">
-        Create Shorts
+        Turn long videos into Shorts
       </h1>
-      <p className="mt-2 text-ink-muted">
-        Choose a video. We’ll find the highlights and add captions.
+      <p className="mt-2 max-w-2xl text-sm leading-6 text-ink-muted sm:text-base">
+        Pick a source, review highlights, and create vertical clips with captions.
       </p>
 
-      <div className="mt-6 grid grid-cols-2 gap-2 rounded-2xl bg-brand-50 p-1.5" role="group" aria-label="Source type">
+      <div className="mt-7 grid grid-cols-2 gap-1.5 rounded-2xl bg-brand-50 p-1.5" role="group" aria-label="Video source">
         <button
           type="button"
           disabled={busy}
           aria-pressed={mode === 'youtube'}
-          className={mode === 'youtube' ? 'btn-primary' : 'btn-secondary'}
+          className="source-option"
           onClick={() => { setMode('youtube'); setError(null) }}
         >
           YouTube URL
@@ -147,7 +148,7 @@ export default function NewJob({ onCreated }: Props) {
           type="button"
           disabled={busy}
           aria-pressed={mode === 'upload'}
-          className={mode === 'upload' ? 'btn-primary' : 'btn-secondary'}
+          className="source-option"
           onClick={() => { setMode('upload'); setError(null) }}
         >
           Upload a file
@@ -157,22 +158,23 @@ export default function NewJob({ onCreated }: Props) {
       <form onSubmit={submit} className="mt-6 space-y-5">
         <fieldset disabled={busy} className="min-w-0 space-y-5">
           <div hidden={mode !== 'youtube'}>
-            <label htmlFor="url" className="mb-1.5 block font-medium">
+            <label htmlFor="url" className="mb-2 block text-sm font-semibold">
               YouTube URL
             </label>
             <input
               id="url"
               type="url"
+              autoComplete="url"
               disabled={mode !== 'youtube'}
               required
-              placeholder="https://www.youtube.com/watch?v=…"
+              placeholder="https://youtube.com/watch?v=…"
               className="field"
               value={url}
               onChange={(e) => { setUrl(e.target.value); setError(null) }}
             />
           </div>
           <div hidden={mode !== 'upload'}>
-            <label htmlFor="file" className="mb-1.5 block font-medium">
+            <label htmlFor="file" className="mb-2 block text-sm font-semibold">
               Video file
             </label>
             <input
@@ -185,7 +187,7 @@ export default function NewJob({ onCreated }: Props) {
               className="field cursor-pointer border-dashed bg-brand-50 py-5 file:mr-3 file:rounded-lg file:border-0 file:bg-brand-800 file:px-3 file:py-2 file:text-white"
               onChange={(e) => { setFile(e.target.files?.[0] ?? null); setError(null) }}
             />
-            <p id="file-info" role="status" className={fileError ? 'mt-2 text-red-800' : 'mt-2 text-sm text-ink-muted'}>
+            <p id="file-info" role="status" aria-live="polite" className={fileError ? 'mt-2 text-sm font-medium text-red-950' : 'mt-2 text-sm text-ink-muted'}>
               {fileError || (file ? (file.size / 1024 ** 2).toFixed(1) + ' MiB selected' : 'Maximum file size 4 GiB')}
             </p>
           </div>
@@ -289,7 +291,7 @@ export default function NewJob({ onCreated }: Props) {
         </div>
 
         <div className="surface-tint">
-          <div className="grid gap-5 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-2">
           <div>
             <label htmlFor="focus" className="mb-1.5 block font-medium">
               Focus
@@ -352,8 +354,8 @@ export default function NewJob({ onCreated }: Props) {
         </div>
         </div>
 
-        <details className="rounded-2xl border border-ink/10 bg-paper p-4">
-          <summary className="cursor-pointer font-semibold text-brand-800">Effects, thumbnails and layout</summary>
+        <details className="group rounded-2xl border border-ink/15 bg-paper p-4 sm:p-5">
+          <summary className="cursor-pointer rounded-lg py-1 font-semibold text-brand-800 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand-700">Effects, thumbnails and layout <span className="ml-1 text-sm font-normal text-ink-muted">Optional</span></summary>
           <p className="mt-1 text-sm text-ink-muted">
             Optional styling that makes clips feel alive. All off unless
             you tick them.
@@ -575,16 +577,28 @@ export default function NewJob({ onCreated }: Props) {
           </figure>
         )}
 
+        <div className="sticky bottom-2 z-10 -mx-1 mt-6 rounded-2xl border border-ink/10 bg-white/95 p-2.5 shadow-lift backdrop-blur-md sm:bottom-4 sm:mx-0 sm:p-3">
         {error && (
-          <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-red-800">
+          <p role="alert" className="mb-2 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm font-medium text-red-950">
             {error}
           </p>
         )}
 
-        <button type="submit" className="btn-primary w-full" disabled={!canSubmit}>
+        <button type="submit" className="btn-primary w-full sm:w-auto sm:min-w-64" disabled={!canSubmit} aria-describedby={fileError && mode === 'upload' ? 'file-info' : undefined}>
           {busy ? (mode === 'upload' ? 'Uploading video…' : 'Starting…') : selectionMode === 'review' ? 'Find highlights for review' : 'Start automatic clipping'}
         </button>
+        </div>
       </form>
+      </div>
+      <aside aria-label="How clipping works" className="surface-tint order-first p-5 lg:sticky lg:top-24 lg:order-none">
+        <p className="eyebrow">Three simple steps</p>
+        <ol className="mt-4 space-y-4 text-sm">
+          <li className="flex gap-3"><span aria-hidden className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 font-mono font-semibold text-brand-800">1</span><span><strong className="text-ink">Choose a source</strong><span className="mt-0.5 block text-ink-muted">Paste a YouTube link or select a video file.</span></span></li>
+          <li className="flex gap-3"><span aria-hidden className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 font-mono font-semibold text-brand-800">2</span><span><strong className="text-ink">Find the highlights</strong><span className="mt-0.5 block text-ink-muted">Review clips or choose automatic selection.</span></span></li>
+          <li className="flex gap-3"><span aria-hidden className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 font-mono font-semibold text-brand-800">3</span><span><strong className="text-ink">Create and share</strong><span className="mt-0.5 block text-ink-muted">Get vertical videos with captions, ready to publish.</span></span></li>
+        </ol>
+        <p className="mt-5 border-t border-brand-900/10 pt-3 text-xs leading-5 text-ink-muted">Your selected clip count, language, and video settings are submitted with the job.</p>
+      </aside>
     </section>
   )
 }

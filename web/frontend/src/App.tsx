@@ -119,7 +119,7 @@ export default function App() {
         </div>
       </header>
 
-      <main className="px-4 py-8 sm:px-6 sm:py-10">
+      <main id="main-content" tabIndex={-1} className="scroll-mt-24 px-4 py-8 focus:outline-none sm:px-6 sm:py-10">
         {auth === null ? (
           <div className="mx-auto max-w-2xl" role="status" aria-label="Loading">
             <div className="skeleton h-8 w-48" />

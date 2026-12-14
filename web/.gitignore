@@ -4,6 +4,8 @@ backend/data/uploads/
 backend/data/outputs/
 backend/data/logs/
 backend/data/jobs.json
+backend/data/feedback.jsonl
+backend/data/work/
 backend/__pycache__/
 frontend/node_modules/
 frontend/dist/
