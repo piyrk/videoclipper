@@ -212,6 +212,10 @@ export default function JobsList({ onOpen }: Props) {
   // client id.
   const [clients, setClients] = useState<Client[]>([])
   const [clientFilter, setClientFilter] = useState('all')
+  const [query, setQuery] = useState('')
+  const [status, setStatus] = useState('all')
+  const [loading, setLoading] = useState(true)
+  const requestId = useRef(0)
 
   // Extras pack: remember the last-seen status per job so a poll that
   // observes an active → done/failed crossing can fire the celebration
@@ -220,8 +224,10 @@ export default function JobsList({ onOpen }: Props) {
   const prevStatusById = useRef(new Map<string, JobStatus>())
 
   const refresh = useCallback(async () => {
+    const current = ++requestId.current
     try {
       const data = await listJobs()
+      if (current !== requestId.current) return
       for (const job of data) {
         const prev = prevStatusById.current.get(job.id)
         prevStatusById.current.set(job.id, job.status)
@@ -235,7 +241,9 @@ export default function JobsList({ onOpen }: Props) {
       setJobs(data)
       setError(null)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not reach the backend')
+      if (current === requestId.current) setError(err instanceof Error ? err.message : 'Could not reach the backend')
+    } finally {
+      if (current === requestId.current) setLoading(false)
     }
   }, [onOpen])
 
@@ -245,24 +253,30 @@ export default function JobsList({ onOpen }: Props) {
       .catch(() => setClients([]))
   }, [])
 
+  const search = query.trim().toLowerCase()
   const visibleJobs = jobs.filter((job) => {
+    if (status !== 'all' && job.status !== status) return false
+    if (search && ![job.source, job.id, job.client_name, ...job.clips.map(clip => clip.title)]
+      .some(value => value?.toLowerCase().includes(search))) return false
     if (clientFilter === 'all') return true
     if (clientFilter === 'none') return !job.client_id
     return job.client_id === clientFilter
   })
 
-  useEffect(() => {
-    void refresh()
-    const t = setInterval(() => void refresh(), 5000)
-    return () => clearInterval(t)
-  }, [refresh])
-
-  // Poll faster while anything is active.
   const anyActive = jobs.some((j) => j.status === 'running' || j.status === 'queued')
   useEffect(() => {
-    if (!anyActive) return
-    const t = setInterval(() => void refresh(), 3000)
-    return () => clearInterval(t)
+    let stopped = false
+    let timer: number | undefined
+    async function poll() {
+      if (!document.hidden) await refresh()
+      if (!stopped) timer = window.setTimeout(poll, anyActive ? 3000 : 5000)
+    }
+    void poll()
+    return () => {
+      stopped = true
+      requestId.current++
+      window.clearTimeout(timer)
+    }
   }, [anyActive, refresh])
 
   async function remove(id: string) {
@@ -332,13 +346,28 @@ export default function JobsList({ onOpen }: Props) {
         </div>
       )}
 
-      {jobs.length === 0 && !error ? (
+      {jobs.length > 0 && (
+        <div className="mt-5 grid items-center gap-3 sm:grid-cols-[1fr_12rem_auto]">
+          <input type="search" className="field" aria-label="Search jobs" placeholder="Search videos, clips or clients" value={query} onChange={event => setQuery(event.target.value)} />
+          <select className="field" aria-label="Job status" value={status} onChange={event => setStatus(event.target.value)}>
+            <option value="all">All statuses</option>
+            <option value="awaiting_selection">Needs review</option>
+            <option value="running">Running</option>
+            <option value="queued">Queued</option>
+            <option value="done">Completed</option>
+            <option value="failed">Failed</option>
+          </select>
+          <span role="status" className="num text-sm text-ink-muted">{visibleJobs.length} of {jobs.length}</span>
+        </div>
+      )}
+      {loading ? <p role="status" className="mt-6">Loading jobs…</p> : error && !jobs.length ? null : jobs.length === 0 ? (
         <div className="empty-state mt-6">
           No jobs yet. Start one from the “New Job” tab.
         </div>
       ) : visibleJobs.length === 0 ? (
         <div className="empty-state mt-6">
-          No jobs for this client yet.
+          No matching jobs.{' '}
+          <button className="font-semibold text-brand-800 underline" onClick={() => { setQuery(''); setStatus('all'); setClientFilter('all') }}>Clear filters</button>
         </div>
       ) : (
         <ul className="mt-6 space-y-3">

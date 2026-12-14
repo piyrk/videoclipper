@@ -79,6 +79,7 @@ export default function NewJob({ onCreated }: Props) {
 
   async function submit(e: FormEvent) {
     e.preventDefault()
+    if (!canSubmit) return
     setError(null)
     setBusy(true)
     try {
@@ -117,60 +118,60 @@ export default function NewJob({ onCreated }: Props) {
     }
   }
 
-  const canSubmit = !busy && (mode === 'youtube' ? url.trim().length > 0 : file !== null)
+  const fileError = !file ? null : file.size === 0 ? 'This file is empty. Choose another video.'
+    : file.size > 4 * 1024 ** 3 ? 'Choose a video up to 4 GiB.' : null
+  const canSubmit = !busy && (mode === 'youtube' ? url.trim().length > 0 : !!file && !fileError)
   const previewId = mode === 'youtube' ? parseYouTubeId(url.trim()) : null
 
   return (
-    <section className="card mx-auto max-w-2xl overflow-hidden p-6 sm:p-8">
-      <p className="eyebrow">New job</p>
-      <h1 className="mt-2 text-4xl font-bold tracking-tight">
-        Turn a long video into Shorts
+    <section className="card mx-auto max-w-3xl overflow-hidden p-4 sm:p-8">
+      <p className="eyebrow">New job · 9:16 vertical video</p>
+      <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">
+        Create Shorts
       </h1>
       <p className="mt-2 text-ink-muted">
-        Paste a YouTube link or upload a video. The pipeline downloads it,
-        transcribes it, scores the strongest hooks and renders vertical
-        9:16 clips with captions.
+        Choose a video. We’ll find the highlights and add captions.
       </p>
 
-      <div className="mt-6 flex gap-2" role="tablist" aria-label="Source type">
+      <div className="mt-6 grid grid-cols-2 gap-2 rounded-2xl bg-brand-50 p-1.5" role="group" aria-label="Source type">
         <button
           type="button"
-          role="tab"
-          aria-selected={mode === 'youtube'}
+          disabled={busy}
+          aria-pressed={mode === 'youtube'}
           className={mode === 'youtube' ? 'btn-primary' : 'btn-secondary'}
-          onClick={() => setMode('youtube')}
+          onClick={() => { setMode('youtube'); setError(null) }}
         >
           YouTube URL
         </button>
         <button
           type="button"
-          role="tab"
-          aria-selected={mode === 'upload'}
+          disabled={busy}
+          aria-pressed={mode === 'upload'}
           className={mode === 'upload' ? 'btn-primary' : 'btn-secondary'}
-          onClick={() => setMode('upload')}
+          onClick={() => { setMode('upload'); setError(null) }}
         >
           Upload a file
         </button>
       </div>
 
       <form onSubmit={submit} className="mt-6 space-y-5">
-        {mode === 'youtube' ? (
-          <div>
+        <fieldset disabled={busy} className="min-w-0 space-y-5">
+          <div hidden={mode !== 'youtube'}>
             <label htmlFor="url" className="mb-1.5 block font-medium">
               YouTube URL
             </label>
             <input
               id="url"
               type="url"
+              disabled={mode !== 'youtube'}
               required
               placeholder="https://www.youtube.com/watch?v=…"
               className="field"
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => { setUrl(e.target.value); setError(null) }}
             />
           </div>
-        ) : (
-          <div>
+          <div hidden={mode !== 'upload'}>
             <label htmlFor="file" className="mb-1.5 block font-medium">
               Video file
             </label>
@@ -178,12 +179,16 @@ export default function NewJob({ onCreated }: Props) {
               id="file"
               type="file"
               accept="video/*"
+              disabled={mode !== 'upload'}
+              aria-describedby="file-info"
               required
-              className="field"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+              className="field cursor-pointer border-dashed bg-brand-50 py-5 file:mr-3 file:rounded-lg file:border-0 file:bg-brand-800 file:px-3 file:py-2 file:text-white"
+              onChange={(e) => { setFile(e.target.files?.[0] ?? null); setError(null) }}
             />
+            <p id="file-info" role="status" className={fileError ? 'mt-2 text-red-800' : 'mt-2 text-sm text-ink-muted'}>
+              {fileError || (file ? (file.size / 1024 ** 2).toFixed(1) + ' MiB selected' : 'Maximum file size 4 GiB')}
+            </p>
           </div>
-        )}
 
         <div className="grid gap-5 sm:grid-cols-2">
           <div>
@@ -347,8 +352,8 @@ export default function NewJob({ onCreated }: Props) {
         </div>
         </div>
 
-        <div className="surface-tint">
-          <p className="eyebrow">Interactive</p>
+        <details className="rounded-2xl border border-ink/10 bg-paper p-4">
+          <summary className="cursor-pointer font-semibold text-brand-800">Effects, thumbnails and layout</summary>
           <p className="mt-1 text-sm text-ink-muted">
             Optional styling that makes clips feel alive. All off unless
             you tick them.
@@ -554,8 +559,8 @@ export default function NewJob({ onCreated }: Props) {
               </span>
             </div>
           </div>
-        </div>
-
+        </details>
+        </fieldset>
         {previewId && (
           <figure className="stage overflow-hidden p-2.5">
             <img
@@ -577,7 +582,7 @@ export default function NewJob({ onCreated }: Props) {
         )}
 
         <button type="submit" className="btn-primary w-full" disabled={!canSubmit}>
-          {busy ? 'Starting…' : 'Start clipping'}
+          {busy ? (mode === 'upload' ? 'Uploading video…' : 'Starting…') : selectionMode === 'review' ? 'Find highlights for review' : 'Start automatic clipping'}
         </button>
       </form>
     </section>

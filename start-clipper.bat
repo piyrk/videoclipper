@@ -1,6 +1,7 @@
 @echo off
 title Universal Clipper Launcher
-cd /d "C:\Users\Piyush Kumar\Desktop\aads"
+setlocal
+cd /d "%~dp0"
 
 echo ============================================
 echo   Universal Clipper starting...
@@ -15,13 +16,13 @@ rem That file is gitignored - it never goes to GitHub.
 if exist "%~dp0clipper-keys.bat" call "%~dp0clipper-keys.bat"
 rem GPU libraries for Whisper (installed via pip into the backend venv).
 rem Harmless if absent - transcription then falls back to CPU automatically.
-set "PATH=C:\Users\Piyush Kumar\Desktop\aads\web\backend\.venv\Lib\site-packages\nvidia\cublas\bin;C:\Users\Piyush Kumar\Desktop\aads\web\backend\.venv\Lib\site-packages\nvidia\cudnn\bin;%PATH%"
+set "PATH=%~dp0web\backend\.venv\Lib\site-packages\nvidia\cublas\bin;%~dp0web\backend\.venv\Lib\site-packages\nvidia\cudnn\bin;%PATH%"
 
 echo Starting backend...
-start "Clipper Backend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\backend"" && set "PYTHONUTF8=1" && .venv\Scripts\python -m uvicorn app:app --port 8000"
+start "Clipper Backend" /D "%~dp0web\backend" cmd /k ".venv\Scripts\python -m uvicorn app:app --port 8000"
 
 echo Starting frontend...
-start "Clipper Frontend" cmd /k "cd /d ""C:\Users\Piyush Kumar\Desktop\aads\web\frontend"" && npm run dev"
+start "Clipper Frontend" /D "%~dp0web\frontend" cmd /k "npm run dev -- --strictPort"
 
 echo Waiting for servers to wake up...
 timeout /t 6 /nobreak >nul

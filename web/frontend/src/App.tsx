@@ -76,7 +76,7 @@ export default function App() {
             Universal <span className="-ml-1.5 bg-[linear-gradient(120deg,#059669,#047857)] bg-clip-text text-transparent">Clipper</span>
           </p>
           {!gated && (
-            <nav className="ml-auto flex gap-2" aria-label="Main">
+            <nav className="ml-auto flex w-full flex-wrap gap-1.5 [&>button]:grow [&>button]:px-2 sm:w-auto sm:[&>button]:px-4" aria-label="Main">
               <button
                 type="button"
                 className={view.name === 'new' ? 'btn-primary' : 'btn-secondary'}

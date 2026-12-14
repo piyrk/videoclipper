@@ -45,7 +45,9 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 
 import feedback  # Series 6: append-only feedback dataset (ranker training data)
 import llm  # Series 2: Gemini-backed AI text (stdlib-only provider layer)
@@ -2608,55 +2610,65 @@ async def create_job(request: Request) -> JobOut:
     client_id: Optional[str] = None
     if content_type.startswith("multipart/form-data"):
         form = await request.form()
-        file = form.get("file")
-        if file is None or not hasattr(file, "read"):
-            raise HTTPException(422, "multipart body must include a 'file' field")
-        client_id = str(form["client_id"]) if form.get("client_id") else None
-        options = JobOptions(
-            num_clips=int(form.get("num_clips", 7)),
-            language=form.get("language") or None,
-            model=str(form.get("model", "base")),
-            caption_template=str(form.get("caption_template", "classic")),
-            brand_color=(str(form["brand_color"]) if form.get("brand_color") else None),
-            use_insights=str(form.get("use_insights", "")).lower()
-            in ("1", "true", "yes", "on"),
-            focus=str(form.get("focus", "mixed")),
-            selection_mode=str(form.get("selection_mode", "review")),
-            punch_in=str(form.get("punch_in", "")).lower()
-            in ("1", "true", "yes", "on"),
-            caption_emphasis=str(form.get("caption_emphasis", "")).lower()
-            in ("1", "true", "yes", "on"),
-            caption_emoji=str(form.get("caption_emoji", "")).lower()
-            in ("1", "true", "yes", "on"),
-            sfx=str(form.get("sfx", "")).lower()
-            in ("1", "true", "yes", "on"),
-            hook_overlay=str(form.get("hook_overlay", "")).lower()
-            in ("1", "true", "yes", "on"),
-            progress_bar=str(form.get("progress_bar", "")).lower()
-            in ("1", "true", "yes", "on"),
-            cta_card=str(form.get("cta_card", "")).lower()
-            in ("1", "true", "yes", "on"),
-            cta_text=(str(form["cta_text"])[:40]
-                      if form.get("cta_text") else "Follow for more"),
-            thumbnail_style=str(form.get("thumbnail_style", "classic")),
-            broll=str(form.get("broll", "")).lower()
-            in ("1", "true", "yes", "on"),
-            layout=str(form.get("layout", "standard")),
-        )
-        job_id = uuid.uuid4().hex[:12]
-        dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
-        size = 0
-        with open(dest, "wb") as f:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    f.close()
-                    dest.unlink(missing_ok=True)
-                    raise HTTPException(413, "Uploaded file exceeds the 4 GiB MVP limit")
-                f.write(chunk)
-        source = file.filename or dest.name
-        source_path = str(dest)
-        source_type = "upload"
+        try:
+            file = form.get("file")
+            if not isinstance(file, UploadFile):
+                raise HTTPException(422, "Choose a video to upload")
+            client_id = str(form["client_id"]) if form.get("client_id") else None
+            if client_id and _get_client(client_id) is None:
+                raise HTTPException(422, "Unknown client_id — create the client first")
+            if not file.size:
+                raise HTTPException(422, "The uploaded file is empty")
+            if file.size > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "Uploaded file exceeds the 4 GiB limit")
+            try:
+                options = JobOptions(
+                    num_clips=form.get("num_clips", 7),
+                    language=form.get("language") or None,
+                    model=str(form.get("model", "base")),
+                    caption_template=str(form.get("caption_template", "classic")),
+                    brand_color=(str(form["brand_color"]) if form.get("brand_color") else None),
+                    use_insights=str(form.get("use_insights", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    focus=str(form.get("focus", "mixed")),
+                    selection_mode=str(form.get("selection_mode", "review")),
+                    punch_in=str(form.get("punch_in", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    caption_emphasis=str(form.get("caption_emphasis", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    caption_emoji=str(form.get("caption_emoji", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    sfx=str(form.get("sfx", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    hook_overlay=str(form.get("hook_overlay", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    progress_bar=str(form.get("progress_bar", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    cta_card=str(form.get("cta_card", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    cta_text=(str(form["cta_text"])[:40]
+                              if form.get("cta_text") else "Follow for more"),
+                    thumbnail_style=str(form.get("thumbnail_style", "classic")),
+                    broll=str(form.get("broll", "")).lower()
+                    in ("1", "true", "yes", "on"),
+                    layout=str(form.get("layout", "standard")),
+                )
+            except ValidationError as exc:
+                issue = exc.errors()[0]
+                raise HTTPException(422, f"{issue['loc'][0]}: {issue['msg']}") from exc
+            job_id = uuid.uuid4().hex[:12]
+            dest = UPLOADS_DIR / f"{job_id}_{Path(file.filename or 'upload.mp4').name}"
+            try:
+                with dest.open("wb") as output:
+                    await run_in_threadpool(shutil.copyfileobj, file.file, output, 1024 * 1024)
+            except BaseException:
+                dest.unlink(missing_ok=True)
+                raise
+            source = file.filename or dest.name
+            source_path = str(dest)
+            source_type = "upload"
+        finally:
+            await form.close()
     else:
         try:
             payload = JobCreate(**(await request.json()))
@@ -2671,7 +2683,7 @@ async def create_job(request: Request) -> JobOut:
         yt_fields = _youtube_fields(source)
         client_id = payload.client_id
 
-    if client_id and _get_client(client_id) is None:
+    if source_type == "youtube" and client_id and _get_client(client_id) is None:
         raise HTTPException(422, "Unknown client_id — create the client first")
     job = {
         "id": job_id,
