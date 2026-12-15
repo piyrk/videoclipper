@@ -101,3 +101,69 @@ with no warning.
   then `RENDER HARDENING CHECKS PASSED`, `SMOKE TEST PASSED`).
 - Not verified: real 4 GB detection + warning on the laptop, stuck
   hint timing on a real long job. Awaiting approval before push.
+
+## Cancel-kill + single-instance guard — December 15, 2026
+
+- Bug: `DELETE /api/jobs/{id}` removed the record/files but never
+  stopped the running pipeline — a cancelled 132-min job kept eating
+  GPU in the background. There was no process registry at all.
+- Fix (`web/backend/app.py`): thread-safe registry
+  `_job_processes` (job_id -> set of Popen). The pipeline, review
+  selection renders, trim re-renders and publish uploads register
+  there, spawned in their own process group
+  (`CREATE_NEW_PROCESS_GROUP` on Windows, `start_new_session` on
+  POSIX), unregistered on exit. Delete kills the whole tree first
+  (Windows `taskkill /PID <pid> /T /F`; POSIX SIGTERM to the group,
+  5 s grace, then SIGKILL), waits for exit so file locks release,
+  then removes record/files as before. Finished/queued jobs are
+  unchanged. Nothing auto-cancels — only the user's Delete/Cancel
+  click kills. A job deleted between queue pickup and spawn is
+  stopped at spawn; the worker never recreates a deleted job's
+  outputs. Selection render stops between candidates if deleted.
+  Live-session recorders are separate (own stop path, unchanged).
+- Fix (`start-clipper.bat`): single-instance guard — if port 8000
+  or 5173 is already LISTENING, it prints "Clipper is already
+  running!", tells the user to close the "Clipper Backend" and
+  "Clipper Frontend" windows first, pauses, and exits without
+  starting duplicates and without closing anything automatically.
+- Verified in sandbox: `py_compile` OK for app.py + smoke_test.py;
+  new smoke section B2 (fake pipeline + child sleeper, both sleeping
+  120 s): `cancel-kill OK (delete in 0.0s killed pipeline pid +
+  child)`, `CANCEL-KILL CHECKS PASSED` — delete killed BOTH
+  processes, registry empty, record 404, workspace gone. Full smoke
+  suite PASSED exit 0 (`RENDER HARDENING CHECKS PASSED`,
+  `SMOKE TEST PASSED`). Four smoke stubs moved from
+  `subprocess.run` to the `_run_registered` seam.
+- Not verified: Windows `taskkill /T /F` path and the .bat guard
+  (cannot run on Linux) — laptop eyeball needed: start Clipper,
+  run start-clipper.bat again (must warn + exit), then cancel a
+  running job and confirm GPU use drops in Task Manager.
+  Awaiting approval before push; nothing pushed.
+
+## GPU-only transcription + live progress — December 15, 2026
+
+- Incident: medium Whisper loaded on GPU (2999 MiB) but GPU util 0%
+  and CPU spinning; no % in UI; log stale. Causes found in code:
+  (1) silent CUDA->CPU fallback in transcribe.py could hide GPU
+  library failures for hours; (2) segments were materialised with
+  list(segs) BEFORE the progress loop, so every "[Transcribe]
+  Progress" line printed only after transcription finished;
+  (3) prints were block-buffered through the pipe (no flush, no
+  PYTHONUNBUFFERED), so the job log/UI stayed stale; (4) download
+  stage had no % signal at all; (5) New Job text wrongly implied
+  only large-v3 uses CUDA.
+- Fix (`pipeline/transcribe.py`): GPU-only rule — CUDA device
+  present means CUDA float16, no CPU fallback; CUDA failure exits
+  loud naming `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12`
+  (CUDA_VISIBLE_DEVICES=-1 remains the explicit CPU opt-out; CPU
+  only when no CUDA device exists). Segments now stream, progress
+  prints live (first segment immediately, then every 10 s), all
+  prints flush=True.
+- Fix (`web/backend/app.py`): PYTHONUNBUFFERED=1 in every pipeline
+  child env; `_step_progress` parses yt-dlp "[download] N% of"
+  during Ingesting so download shows % too.
+- Fix (`NewJob.tsx`): "All models use the GPU (CUDA) when
+  available. CPU fallback can be slow."
+- Awaiting approval before push; nothing pushed. Laptop eyeball:
+  pull + restart, run a job — download % then transcribe % should
+  move live; GPU util should rise during Transcribing.

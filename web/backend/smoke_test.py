@@ -117,9 +117,13 @@ probe_log.write_text(
     "[Render] ── Clip 3/4 | 30.0s–60.0s | score=0.600\n",
     encoding="utf-8")
 assert backend._step_progress(probe, 3) == 50.0  # 2 of 4 clips finished
-assert backend._step_progress(probe, 0) is None  # Ingesting: no signal
+probe_log.write_text(
+    "[download]  12.4% of    2.47GiB at   11.83MiB/s ETA 03:07\n"
+    "[download]  30.1% of    2.47GiB at   13.10MiB/s ETA 02:14\n",
+    encoding="utf-8")
+assert backend._step_progress(probe, 0) == 30.1  # Ingesting: yt-dlp %
 probe_log.unlink(missing_ok=True)
-print("step_progress parser OK (transcribe 45.2%, render 2/4 = 50%, ingest null)")
+print("step_progress parser OK (download 30.1%, transcribe 45.2%, render 2/4 = 50%)")
 
 # Telegram notify must be a silent no-op without the env vars — and the
 # job lifecycle above already completed normally with them unset.
@@ -983,6 +987,77 @@ finally:
         assert not backend._job_workdir(_jid).exists()
 print("PARALLEL CHECKS PASSED")
 
+# B2) Cancel/delete kills the running process TREE (2026-12-15 incident:
+# a deleted 132-min job kept eating GPU because delete never stopped
+# the pipeline). Fake pipeline spawns a child sleeper (like ffmpeg /
+# Whisper under the real pipeline), records both PIDs, then sleeps
+# 120 s. Deleting the job must kill BOTH, fast, and clean up.
+_FAKE_SLEEPER = '''
+import json, os, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(120)"])
+Path(os.environ["CLIPPER_JOB_WORKDIR"], "pids.json").write_text(
+    json.dumps({"pid": os.getpid(), "child_pid": child.pid}),
+    encoding="utf-8")
+print("sleeper pipeline running", flush=True)
+time.sleep(120)
+'''
+_sleeper_path = os.path.join(_fake_dir, "fake_sleeper_pipeline.py")
+with open(_sleeper_path, "w", encoding="utf-8") as _fh:
+    _fh.write(_FAKE_SLEEPER)
+
+
+def _pid_alive(pid):
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = _sleeper_path
+try:
+    _sleep_id = _post_fake_job()
+    _pids = None
+    _deadline = time.time() + 30
+    while time.time() < _deadline:
+        _pid_file = backend._job_workdir(_sleep_id) / "pids.json"
+        if _pid_file.exists() and backend._job_processes.get(_sleep_id):
+            _pids = _json.loads(_pid_file.read_text(encoding="utf-8"))
+            break
+        time.sleep(0.2)
+    assert _pids, "sleeper pipeline never registered / wrote pids"
+    assert _pid_alive(_pids["pid"]) and _pid_alive(_pids["child_pid"])
+    _t0 = time.time()
+    r = client.delete(f"/api/jobs/{_sleep_id}")
+    _delete_seconds = time.time() - _t0
+    assert r.status_code == 204, r.text
+    assert _delete_seconds < 30, _delete_seconds  # not the 120 s sleep
+    _deadline = time.time() + 10
+    while time.time() < _deadline and (
+            _pid_alive(_pids["pid"]) or _pid_alive(_pids["child_pid"])):
+        time.sleep(0.2)
+    assert not _pid_alive(_pids["pid"]), "pipeline survived delete"
+    assert not _pid_alive(_pids["child_pid"]), "child survived delete"
+    assert not backend._job_processes.get(_sleep_id)
+    assert client.get(f"/api/jobs/{_sleep_id}").status_code == 404
+    assert not backend._job_workdir(_sleep_id).exists()
+    print(f"cancel-kill OK (delete in {_delete_seconds:.1f}s killed "
+          f"pipeline pid {_pids['pid']} + child {_pids['child_pid']})")
+finally:
+    os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
+print("CANCEL-KILL CHECKS PASSED")
+
 # C) Optional admin login — BOTH modes. The ONLY switch is the
 # CLIPPER_ADMIN_PASSWORD env var: unset (the default, and the state for
 # every check above) means no gate anywhere.
@@ -1764,12 +1839,14 @@ class _FakeProc6:
     returncode = 0
 
 
-_orig_run6 = backend.subprocess.run
-backend.subprocess.run = lambda *a, **kw: _FakeProc6()
+# Publish/trim renders go through _run_registered (cancel-kill
+# registry), so the stub patches that seam, not subprocess.run.
+_orig_run6 = backend._run_registered
+backend._run_registered = lambda *a, **kw: _FakeProc6()
 try:
     backend._run_publish(_pub6_id, "1", "youtube")
 finally:
-    backend.subprocess.run = _orig_run6
+    backend._run_registered = _orig_run6
 _pub_rows = _fb_rows_for(_pub6_id, "publish")
 assert len(_pub_rows) == 1, _pub_rows
 assert _pub_rows[0]["platform"] == "youtube"
@@ -1987,13 +2064,13 @@ class _FakeProc8:
     returncode = 1
 
 
-_orig_run8 = backend.subprocess.run
-backend.subprocess.run = lambda cmd, **kw: (
+_orig_run8 = backend._run_registered
+backend._run_registered = lambda job_id, cmd, **kw: (
     _captured8.update(cmd=cmd), _FakeProc8())[1]
 try:
     backend._run_trim(_trim8_id, "1", 0.0, 5.0)
 finally:
-    backend.subprocess.run = _orig_run8
+    backend._run_registered = _orig_run8
 for _flag8 in ("--punch-in", "--caption-emphasis", "--caption-emoji"):
     assert _flag8 in _captured8["cmd"], _captured8
 assert client.delete(f"/api/jobs/{_trim8_id}").status_code == 204
@@ -2236,13 +2313,13 @@ with backend._store_lock:
     _jobs[_trim83_id] = _trim83_job
     backend._save_jobs(_jobs)
 _captured83 = {}
-_orig_run83 = backend.subprocess.run
-backend.subprocess.run = lambda cmd, **kw: (
+_orig_run83 = backend._run_registered
+backend._run_registered = lambda job_id, cmd, **kw: (
     _captured83.update(cmd=cmd), _FakeProc8())[1]
 try:
     backend._run_trim(_trim83_id, "1", 0.0, 5.0)
 finally:
-    backend.subprocess.run = _orig_run83
+    backend._run_registered = _orig_run83
 for _flag83 in ("--sfx", "--hook-overlay", "--progress-bar", "--cta-card",
                 "--cta-text", "Subscribe karo!"):
     assert _flag83 in _captured83["cmd"], _captured83
@@ -2848,15 +2925,15 @@ with backend._store_lock:
     _jobs[_trim85_id] = _trim85_job
     backend._save_jobs(_jobs)
 _captured85 = {}
-_orig_run85 = backend.subprocess.run
+_orig_run85 = backend._run_registered
 _orig_cache85 = backend.BROLL_CACHE_DIR
 backend.BROLL_CACHE_DIR = _tmp8 / "broll_cache_trim"
-backend.subprocess.run = lambda cmd, **kw: (
+backend._run_registered = lambda job_id, cmd, **kw: (
     _captured85.update(cmd=cmd), _FakeProc8())[1]
 try:
     backend._run_trim(_trim85_id, "1", 0.0, 5.0)
 finally:
-    backend.subprocess.run = _orig_run85
+    backend._run_registered = _orig_run85
     backend.BROLL_CACHE_DIR = _orig_cache85
 for _flag85 in ("--broll", "--layout", "split", "--broll-plan"):
     assert _flag85 in _captured85["cmd"], _captured85

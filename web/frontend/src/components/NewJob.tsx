@@ -241,7 +241,7 @@ export default function NewJob({ onCreated }: Props) {
           <select className="field mt-1.5" value={model} onChange={e => setModel(e.target.value)}>
             {['tiny','base','small','medium','large-v3'].map(size => <option key={size} value={size}>{size}</option>)}
           </select>
-          <span className="text-sm text-ink-muted">Large-v3 uses CUDA when available. CPU fallback can be slow.</span>
+          <span className="text-sm text-ink-muted">All models use the GPU (CUDA) when available. CPU fallback can be slow.</span>
           {model === 'large-v3' && vramGb != null && vramGb <= 4.5 && (
             <span role="alert" className="mt-2 block rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
               Warning: large-v3 needs more than {vramGb.toFixed(1)} GB VRAM. On this GPU it

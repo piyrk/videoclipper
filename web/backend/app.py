@@ -31,6 +31,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -410,6 +411,7 @@ def _elapsed_seconds(job: dict) -> float:
 # ── In-step progress (parsed from the per-job pipeline log) ──────────────────
 _LOG_TAIL_BYTES = 512 * 1024
 _TRANSCRIBE_PCT_RE = re.compile(r"\[Transcribe\] Progress: ([\d.]+)%")
+_DOWNLOAD_PCT_RE = re.compile(r"\[download\]\s+([\d.]+)% of")
 _RENDER_CLIP_RE = re.compile(r"Clip (\d+)/(\d+) \|")
 
 
@@ -428,7 +430,8 @@ def _read_log_tail(job_id: str) -> str:
 def _step_progress(job: dict, step_index: int) -> Optional[float]:
     """Real % inside the current step, from the job's own pipeline log.
 
-    Only two steps expose a trustworthy signal:
+    Steps with a trustworthy signal:
+      · Ingesting — yt-dlp prints "[download] N% of <size>" lines.
       · Transcribing — transcribe.py prints "[Transcribe] Progress: N%".
       · Rendering — render_clips.py prints a "Clip k/N" header as each clip
         starts and a "✓ Saved" line as each finishes, so finished/N is exact.
@@ -440,7 +443,11 @@ def _step_progress(job: dict, step_index: int) -> Optional[float]:
     tail = _read_log_tail(job["id"])
     if not tail:
         return None
-    if step_index == 1:  # Transcribing
+    if step_index == 0:  # Ingesting (yt-dlp download)
+        matches = _DOWNLOAD_PCT_RE.findall(tail)
+        if matches:
+            return max(0.0, min(100.0, float(matches[-1])))
+    elif step_index == 1:  # Transcribing
         matches = _TRANSCRIBE_PCT_RE.findall(tail)
         if matches:
             return max(0.0, min(100.0, float(matches[-1])))
@@ -772,6 +779,125 @@ _render_locks_guard = threading.Lock()
 def _render_lock_for(job_id: str) -> threading.Lock:
     with _render_locks_guard:
         return _render_locks.setdefault(job_id, threading.Lock())
+
+# ── Running-process registry: Delete/Cancel must stop the work ─────────────
+# Incident (2026-12-15): deleting a running job removed its record and
+# files but left the pipeline process alive in the background, still
+# eating GPU for over two hours — there was no registry of running
+# processes at all. Every long-running subprocess tied to a job (the
+# pipeline itself, review-selection renders, trim re-renders, publish
+# uploads) now registers here, spawned in its OWN process group, so the
+# user's explicit Delete click can kill the whole tree (pipeline +
+# ffmpeg/yt-dlp/Whisper children). Nothing else ever kills from this
+# registry: no auto-cancel, no watchdog — only the user's own click.
+_job_processes: dict[str, set[subprocess.Popen]] = {}
+_job_processes_lock = threading.Lock()
+
+
+def _process_group_kwargs() -> dict:
+    """Spawn kwargs putting a child in its own process group, so the
+    whole tree can be signalled at once on cancel."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _register_job_process(job_id: str, proc: subprocess.Popen) -> None:
+    with _job_processes_lock:
+        _job_processes.setdefault(job_id, set()).add(proc)
+
+
+def _unregister_job_process(job_id: str, proc: subprocess.Popen) -> None:
+    with _job_processes_lock:
+        procs = _job_processes.get(job_id)
+        if procs is not None:
+            procs.discard(proc)
+            if not procs:
+                _job_processes.pop(job_id, None)
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill proc AND its children, waiting briefly for exit so file
+    locks (Windows) release before the caller deletes the job's files.
+    Best-effort: never raises."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        # taskkill /T walks the tree; /F because a busy Whisper/ffmpeg
+        # child will not honour a polite close.
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True, timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def _kill_job_processes(job_id: str) -> int:
+    """Kill every live process registered for a job. Returns how many
+    were actually running. Called ONLY from delete_job (the user's
+    explicit Delete/Cancel click)."""
+    with _job_processes_lock:
+        procs = list(_job_processes.pop(job_id, ()))
+    live = [proc for proc in procs if proc.poll() is None]
+    for proc in live:
+        _kill_process_tree(proc)
+    return len(live)
+
+
+def _run_registered(job_id: str, cmd: list, timeout=None,
+                    **kwargs) -> subprocess.CompletedProcess:
+    """subprocess.run equivalent for job-tied renders/uploads: the
+    process is registered (own process group) so deleting the job
+    kills it mid-flight, and a timeout kills the whole tree instead
+    of only the direct child (which is all subprocess.run does)."""
+    if kwargs.pop("capture_output", False):
+        kwargs.setdefault("stdout", subprocess.PIPE)
+        kwargs.setdefault("stderr", subprocess.PIPE)
+    proc = subprocess.Popen(cmd, **_process_group_kwargs(), **kwargs)
+    _register_job_process(job_id, proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        stdout, stderr = proc.communicate()
+        raise subprocess.TimeoutExpired(
+            cmd, timeout, output=stdout, stderr=stderr)
+    finally:
+        _unregister_job_process(job_id, proc)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
 
 
 def _read_pipeline_step(job_id: str) -> Optional[str]:
@@ -1474,6 +1600,7 @@ def _run_job(job_id: str) -> None:
     # pipe as UTF-8 with errors="replace" protects this parent too.
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
     env["PYTHONIOENCODING"] = "utf-8"
     # The job's workspace coordinates. The real pipeline ignores these
     # (it derives the same paths from its own location inside the
@@ -1484,6 +1611,7 @@ def _run_job(job_id: str) -> None:
     # This job's render lock serialises us against Series 2 trim
     # re-renders OF THIS JOB (same workdir → same ASS temp path).
     # Other jobs hold their own locks and run in parallel.
+    proc = None
     with _render_lock_for(job_id):
         try:
             with open(log_path, "w", encoding="utf-8") as log:
@@ -1491,7 +1619,17 @@ def _run_job(job_id: str) -> None:
                     cmd, cwd=str(workdir), env=env,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, encoding="utf-8", errors="replace",
+                    **_process_group_kwargs(),
                 )
+                _register_job_process(job_id, proc)
+                if _get_job(job_id) is None:
+                    # Deleted between queue pickup and spawn — the
+                    # delete found nothing registered, so stop the
+                    # tree ourselves instead of running orphaned.
+                    log.write("[Backend] Job was deleted before the "
+                              "pipeline started — stopping it.\n")
+                    log.flush()
+                    _kill_process_tree(proc)
                 assert proc.stdout is not None
                 # Stream stdout on a side thread and wait on the PROCESS,
                 # not the pipe. Iterating proc.stdout directly blocks
@@ -1574,7 +1712,15 @@ def _run_job(job_id: str) -> None:
                         error=f"Could not start pipeline: {exc}")
             _notify_job_finished(_get_job(job_id) or {})
             return
+        finally:
+            if proc is not None:
+                _unregister_job_process(job_id, proc)
 
+    if _get_job(job_id) is None:
+        # Deleted (and its process tree killed) while running: the
+        # record and files are already gone — do not recreate outputs
+        # or flip a missing job to done/failed.
+        return
     if return_code == 0:
         # Series 5 review mode: the pipeline stopped after scoring and
         # left candidates.json in the output dir — pause for the user's
@@ -2020,6 +2166,7 @@ def _run_selection_render(job_id: str, selected: list) -> None:
         opts = job.get("options") or {}
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
         env["PYTHONIOENCODING"] = "utf-8"
         workdir = _prepare_workdir(job_id)
         shutil.rmtree(work_root, ignore_errors=True)
@@ -2036,6 +2183,8 @@ def _run_selection_render(job_id: str, selected: list) -> None:
         summary_entries: list[dict] = []
         failures: list[str] = []
         for pos, cand in enumerate(selected, start=1):
+            if _get_job(job_id) is None:
+                return  # deleted mid-render; its processes were killed
             work = work_root / f"cand{cand['candidate_id']}"
             work.mkdir(parents=True, exist_ok=True)
             clips_file = work / "clips.json"
@@ -2063,8 +2212,9 @@ def _run_selection_render(job_id: str, selected: list) -> None:
                 cmd += ["--broll-plan", str(plan_path)]
             output = ""
             try:
-                proc = subprocess.run(
-                    cmd, cwd=str(workdir), env=env, capture_output=True,
+                proc = _run_registered(
+                    job_id, cmd, cwd=str(workdir), env=env,
+                    capture_output=True,
                     text=True, encoding="utf-8", errors="replace",
                     timeout=TRIM_TIMEOUT_SECONDS)
                 output = (proc.stdout or "") + (proc.stderr or "")
@@ -3100,10 +3250,11 @@ def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
     # Same UTF-8 treatment as the pipeline runner (Windows console crash).
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
     env["PYTHONIOENCODING"] = "utf-8"
     try:
-        proc = subprocess.run(
-            cmd, cwd=str(REPO_ROOT), env=env, capture_output=True,
+        proc = _run_registered(
+            job_id, cmd, cwd=str(REPO_ROOT), env=env, capture_output=True,
             text=True, encoding="utf-8", errors="replace",
             timeout=PUBLISH_TIMEOUT_SECONDS)
         output = (proc.stdout or "") + (proc.stderr or "")
@@ -3285,6 +3436,7 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
             cmd += ["--broll-plan", str(plan_path)]
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
         env["PYTHONIOENCODING"] = "utf-8"
         # Run the renderer with the job's workdir as CWD: its one
         # CWD-relative path — the temp ASS file (./temp_work/_temp_*.ass)
@@ -3292,8 +3444,8 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
         # every other job's renders.
         workdir = _prepare_workdir(job_id)
         try:
-            proc = subprocess.run(
-                cmd, cwd=str(workdir), env=env, capture_output=True,
+            proc = _run_registered(
+                job_id, cmd, cwd=str(workdir), env=env, capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
                 timeout=TRIM_TIMEOUT_SECONDS)
             output = (proc.stdout or "") + (proc.stderr or "")
@@ -3500,6 +3652,20 @@ def delete_job(job_id: str) -> None:
         if job is None:
             raise HTTPException(404, "Job not found")
         _save_jobs(jobs)
+    # The user's explicit Delete/Cancel click stops the work too:
+    # kill the job's whole process tree (pipeline + ffmpeg/Whisper
+    # children, or a trim/selection render, or an upload) and wait
+    # for exit BEFORE removing files, so Windows file locks release.
+    # Finished/queued jobs have nothing registered — unchanged.
+    killed = _kill_job_processes(job_id)
+    if killed:
+        try:
+            with open(LOG_DIR / f"{job_id}.log", "a",
+                      encoding="utf-8") as log:
+                log.write(f"[Backend] Job deleted by user — stopped "
+                          f"{killed} running process tree(s).\n")
+        except OSError:
+            pass  # log may still be held open; it is deleted below
     # Remove rendered outputs + log + the job's private pipeline
     # workspace (Series 4: its scratch, its pipeline copy and ITS copy
     # of the download — with per-job workspaces the download belongs to
@@ -3903,6 +4069,7 @@ def _list_channel_uploads(channel_input: str, limit: int = 8) -> dict:
     url = _channel_feed_url(channel_input)
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
     env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run(
         [sys.executable, "-m", "yt_dlp", "--flat-playlist",
@@ -4379,6 +4546,7 @@ def _start_live_recorder(session: dict) -> None:
     log_path = live_dir / "recorder.log"
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
     env["PYTHONIOENCODING"] = "utf-8"
     with open(log_path, "w", encoding="utf-8") as log:
         proc = subprocess.Popen(

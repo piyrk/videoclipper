@@ -3,6 +3,32 @@ title Universal Clipper Launcher
 setlocal
 cd /d "%~dp0"
 
+rem Single-instance guard: if port 8000 or 5173 is already listening,
+rem an old Clipper is still open. Starting again would create a second
+rem backend/frontend pair and jobs would go to the wrong window - so
+rem warn and stop. Nothing is closed automatically; closing the old
+rem windows is always the user's own action.
+set "CLIPPER_ALREADY_RUNNING="
+netstat -ano | findstr /C:":8000 " | findstr /C:"LISTENING" >nul && set "CLIPPER_ALREADY_RUNNING=8000"
+netstat -ano | findstr /C:":5173 " | findstr /C:"LISTENING" >nul && set "CLIPPER_ALREADY_RUNNING=5173"
+if defined CLIPPER_ALREADY_RUNNING (
+    echo ============================================
+    echo   Clipper is already running!
+    echo ============================================
+    echo.
+    echo Port %CLIPPER_ALREADY_RUNNING% is already in use, so an old
+    echo Clipper window is still open. Starting again would create a
+    echo second copy, and jobs would go to the wrong window.
+    echo.
+    echo Please close the "Clipper Backend" and "Clipper Frontend"
+    echo windows first, then run start-clipper.bat again.
+    echo.
+    echo Nothing was started, and nothing was closed automatically.
+    echo.
+    pause
+    exit /b 1
+)
+
 echo ============================================
 echo   Universal Clipper starting...
 echo   Backend : http://localhost:8000
