@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import {
   createUploadJob,
   createYouTubeJob,
+  diagnostics,
   getInsights,
   listClients,
   parseYouTubeId,
@@ -56,6 +57,10 @@ export default function NewJob({ onCreated }: Props) {
   const [broll, setBroll] = useState(false)
   const [layout, setLayout] = useState<'standard' | 'face' | 'full' | 'split'>('standard')
   const [insights, setInsights] = useState<Insights | null>(null)
+  // VRAM guard: detected GPU memory (GB) from backend diagnostics, null
+  // when unknown. Used ONLY to warn — the model choice is never changed
+  // automatically and submission is never blocked.
+  const [vramGb, setVramGb] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -66,6 +71,12 @@ export default function NewJob({ onCreated }: Props) {
     listClients()
       .then(setClients)
       .catch(() => setClients([]))
+    diagnostics()
+      .then((checks) => {
+        const gpu = checks.find((c) => c.name === 'GPU / CUDA')
+        setVramGb(gpu?.vram_gb ?? null)
+      })
+      .catch(() => setVramGb(null))
   }, [])
   const boostPattern = insights?.boost_pattern ?? null
 
@@ -231,6 +242,28 @@ export default function NewJob({ onCreated }: Props) {
             {['tiny','base','small','medium','large-v3'].map(size => <option key={size} value={size}>{size}</option>)}
           </select>
           <span className="text-sm text-ink-muted">Large-v3 uses CUDA when available. CPU fallback can be slow.</span>
+          {model === 'large-v3' && vramGb != null && vramGb <= 4.5 && (
+            <span role="alert" className="mt-2 block rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
+              Warning: large-v3 needs more than {vramGb.toFixed(1)} GB VRAM. On this GPU it
+              spills to shared memory and transcription can take hours. Use medium — same
+              quality here, far faster. You can still start; your model choice will not be
+              changed for you.
+            </span>
+          )}
+          {model === 'medium' && vramGb != null && vramGb <= 4.5 && (
+            <span role="alert" className="mt-2 block rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
+              Note: medium is close to this GPU's {vramGb.toFixed(1)} GB VRAM limit. It should
+              fit, but close other GPU-heavy apps first — if it spills to shared memory,
+              transcription slows down a lot. Small is the safe, fast option.
+            </span>
+          )}
+          {model === 'large-v3' && vramGb == null && (
+            <span role="alert" className="mt-2 block rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
+              Note: GPU VRAM could not be detected. large-v3 needs more than 4 GB VRAM — on a
+              4 GB GPU it spills to shared memory and transcription can take hours. Medium is
+              the safe choice there.
+            </span>
+          )}
         </label>
 
         {clients.length > 0 && (

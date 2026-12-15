@@ -671,5 +671,5 @@ export async function deleteClient(id: string): Promise<void> {
   if (!res.ok && res.status !== 204) throw new Error(`Delete failed: ${res.status}`)
 }
 
-export type Diagnostic = { name: string; ready: boolean; detail: string; fix: string }
+export type Diagnostic = { name: string; ready: boolean; detail: string; fix: string; vram_gb?: number | null }
 export const diagnostics = () => request<Diagnostic[]>('/api/diagnostics')

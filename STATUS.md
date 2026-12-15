@@ -72,3 +72,32 @@ git diff --cached --name-only
 ?? STATUS.md
 ?? pipeline/check_coverr.py
 ```
+
+## VRAM guard — December 15, 2026 (sandbox, NOT pushed)
+
+Why: a GTA job transcribed for 132 minutes on the 4 GB RTX 3050 —
+large-v3 did not fit in VRAM, spilled to shared memory, and crawled
+with no warning.
+
+- Backend `web/backend/app.py`: `_gpu_vram_gb()` detects total VRAM
+  (torch.cuda, else nvidia-smi, else null; cached). `/api/diagnostics`
+  GPU check detail now reads e.g. "1 CUDA devices · 4.0 GB VRAM" and
+  carries machine-readable `vram_gb`; `/api/health` mirrors
+  `gpu_vram_gb`. Still 10 diagnostic checks.
+- New Job: warning only, never blocks, never changes the model.
+  large-v3 on <=4.5 GB VRAM shows: "Warning: large-v3 needs more than
+  X GB VRAM. On this GPU it spills to shared memory and transcription
+  can take hours. Use medium — same quality here, far faster. You can
+  still start; your model choice will not be changed for you."
+  Medium on <=4.5 GB shows a softer close-to-limit note; large-v3 with
+  undetectable VRAM shows a generic >4 GB note.
+- Job page: progress % + elapsed already shown; added "Looks stuck —
+  progress has not moved for 10 minutes" hint with a Cancel job button
+  (confirm first, deletes via existing DELETE /api/jobs/{id}). No
+  auto-cancel. Default model unchanged (no silent changes).
+- Verified in sandbox: `py_compile` OK; frontend `npm run build`
+  passed (tsc + vite, 26 modules); full smoke suite PASSED exit 0
+  (`VRAM guard diagnostics OK -> vram_gb: None` in sandbox — no GPU —
+  then `RENDER HARDENING CHECKS PASSED`, `SMOKE TEST PASSED`).
+- Not verified: real 4 GB detection + warning on the laptop, stuck
+  hint timing on a real long job. Awaiting approval before push.

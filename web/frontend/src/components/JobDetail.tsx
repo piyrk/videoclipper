@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiUrl, clipFileUrl, generateText, getJob, publishClip, refreshStats, selectCandidates, trimClip, updateClipText } from '../api'
+import { apiUrl, clipFileUrl, deleteJob, generateText, getJob, publishClip, refreshStats, selectCandidates, trimClip, updateClipText } from '../api'
 import type { CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
@@ -1027,6 +1027,38 @@ export default function JobDetail({ jobId, onBack }: Props) {
     ? anchor.current.elapsed + (active ? (Date.now() - anchor.current.at) / 1000 : 0)
     : 0
 
+  // VRAM-guard stuck hint: if the in-step progress % has not moved for
+  // 10 minutes while running, say so and offer cancel. Frontend-side
+  // tracking only — nothing is cancelled automatically.
+  const progressMark = useRef<{ sig: string; since: number }>({ sig: '', since: Date.now() })
+  const [cancelBusy, setCancelBusy] = useState(false)
+  useEffect(() => {
+    if (!job || job.status !== 'running' || job.step_progress == null) {
+      progressMark.current = { sig: '', since: Date.now() }
+      return
+    }
+    const sig = `${job.step_index}:${Math.round(job.step_progress)}`
+    if (sig !== progressMark.current.sig) {
+      progressMark.current = { sig, since: Date.now() }
+    }
+  }, [job])
+  const looksStuck =
+    job?.status === 'running' &&
+    job.step_progress != null &&
+    Date.now() - progressMark.current.since >= 10 * 60 * 1000
+  async function cancelStuckJob() {
+    if (!job || cancelBusy) return
+    if (!window.confirm('Cancel this job? It will be deleted. Retry with a smaller Whisper model (medium or small).')) return
+    setCancelBusy(true)
+    try {
+      await deleteJob(job.id)
+      onBack()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not cancel the job')
+      setCancelBusy(false)
+    }
+  }
+
   // The theater clip is looked up fresh from the polled job each render
   // (null once the job/clip disappears), never a stale copy.
   const theaterClip =
@@ -1114,6 +1146,24 @@ export default function JobDetail({ jobId, onBack }: Props) {
                 <Stepper job={job} />
               </div>
               <ProgressBar job={job} className="mt-4" />
+              {looksStuck && (
+                <div role="alert" className="mt-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                  <p className="font-medium">Looks stuck — progress has not moved for 10 minutes.</p>
+                  <p className="mt-1">
+                    A Whisper model too big for the GPU's VRAM spills to shared memory and crawls
+                    like this. Cancel and retry with a smaller model (medium or small). Nothing
+                    is cancelled automatically — this is your call.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn-secondary mt-3"
+                    onClick={() => void cancelStuckJob()}
+                    disabled={cancelBusy}
+                  >
+                    {cancelBusy ? 'Cancelling…' : 'Cancel job'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

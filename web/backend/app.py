@@ -2500,10 +2500,54 @@ app.add_middleware(
 )
 
 
+# ── VRAM guard ──────────────────────────────────────────────────────────────
+# A Whisper model that does not fit in GPU VRAM spills to shared system
+# memory and transcription crawls (observed: large-v3 on a 4 GB RTX 3050
+# took 132 minutes). We only DETECT and REPORT total VRAM here; the UI
+# warns, and the user's model choice is never changed automatically.
+_vram_cache: dict = {"checked": False, "gb": None}
+
+
+def _gpu_vram_gb() -> float | None:
+    """Total VRAM (GiB, 1 decimal) of the largest CUDA GPU, or None.
+
+    Tries torch first (already a pipeline dependency when present), then
+    nvidia-smi. Cached after the first call — VRAM does not change while
+    the backend runs, and diagnostics is polled by the health panel.
+    """
+    if _vram_cache["checked"]:
+        return _vram_cache["gb"]
+    gb = None
+    try:
+        import torch
+        if torch.cuda.is_available():
+            total = max(
+                torch.cuda.get_device_properties(i).total_memory
+                for i in range(torch.cuda.device_count()))
+            gb = round(total / 2**30, 1)
+    except Exception:
+        gb = None
+    if gb is None:
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=10)
+            mib = [float(line.strip()) for line in out.stdout.splitlines()
+                   if line.strip().replace(".", "", 1).isdigit()]
+            if mib:
+                gb = round(max(mib) / 1024, 1)
+        except Exception:
+            gb = None
+    _vram_cache.update(checked=True, gb=gb)
+    return gb
+
+
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok", "pipeline_script": str(PIPELINE_SCRIPT),
-            "pipeline_present": PIPELINE_SCRIPT.exists()}
+            "pipeline_present": PIPELINE_SCRIPT.exists(),
+            "gpu_vram_gb": _gpu_vram_gb()}
 
 
 @app.get("/api/diagnostics")
@@ -2528,8 +2572,15 @@ def diagnostics() -> list[dict]:
         devices = ctranslate2.get_cuda_device_count()
     except Exception:
         devices = 0
-    check("GPU / CUDA", devices, f"{devices} CUDA devices",
+    vram_gb = _gpu_vram_gb()
+    gpu_detail = f"{devices} CUDA devices"
+    if vram_gb is not None:
+        gpu_detail += f" \u00b7 {vram_gb:.1f} GB VRAM"
+    check("GPU / CUDA", devices, gpu_detail,
           "Use CPU or install the NVIDIA driver, CUDA runtime and faster-whisper. Check nvidia-smi and restart.")
+    # Extra machine-readable field for the New Job VRAM guard; the health
+    # panel renders name/detail as before.
+    checks[-1]["vram_gb"] = vram_gb
     for name, var in [("Gemini", "GEMINI_API_KEY"), ("Coverr", "COVERR_API_KEY"),
                       ("Pexels", "PEXELS_API_KEY"), ("Pixabay", "PIXABAY_API_KEY")]:
         present = bool(os.getenv(var, "").strip())

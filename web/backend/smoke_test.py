@@ -49,6 +49,13 @@ assert r.status_code == 202
 job_id = r.json()["id"]
 _checks = client.get("/api/diagnostics").json()
 assert len(_checks) == 10 and all(c["ready"] or c["fix"] for c in _checks)
+# VRAM guard: GPU check carries machine-readable vram_gb (float or None
+# when undetectable — sandbox has no GPU), health mirrors it. Warning
+# only; nothing here may change a model choice.
+_gpu = next(c for c in _checks if c["name"] == "GPU / CUDA")
+assert "vram_gb" in _gpu and (_gpu["vram_gb"] is None or _gpu["vram_gb"] > 0), _gpu
+assert client.get("/api/health").json()["gpu_vram_gb"] == _gpu["vram_gb"]
+print("VRAM guard diagnostics OK -> vram_gb:", _gpu["vram_gb"])
 assert r.json()["status"] in ("queued", "running")
 
 # v2 fields: YouTube presentation + step progress model
