@@ -167,3 +167,47 @@ with no warning.
 - Awaiting approval before push; nothing pushed. Laptop eyeball:
   pull + restart, run a job — download % then transcribe % should
   move live; GPU util should rise during Transcribing.
+
+## Series 7 Reviewer Agent Assist MVP — December 17, 2026 (sandbox, NOT pushed)
+
+- New `web/backend/reviewer.py`: one batched Gemini call per review
+  job (same `GEMINI_API_KEY`/`CLIPPER_LLM_MODEL` via a new
+  `llm.generate_json_text` seam; no new deps). Per candidate: transcript
+  excerpt, hook/title, duration, base/final scores, scene tag + rubric,
+  signals, plus a taste summary from past `review_decision` feedback
+  rows (empty history = generic, conservative). Verdict:
+  approve/reject + approval-confidence 0-1 + reason + suggested_rank.
+  Gate: >=0.80 approve (pre-ticked), <=0.30 reject, middle
+  `needs_your_eye` (unticked, flagged). Defensive parse (fences, prose,
+  wrapper, partial, bad types clamped/abstain); fail-soft everywhere.
+- Modes (`review_agent` job option): `assist` DEFAULT, `auto` deliberate
+  opt-in (same `awaiting_selection` pause, picks pre-selected, Render
+  click still required), `off` available. **The agent NEVER renders or
+  publishes by itself in any mode.** Monitor/live jobs store
+  `review_agent: "off"` + `selection_mode: "auto"` — unchanged.
+  No key -> `agent_status: "not_configured"`, verdicts null, flow
+  unchanged; reviewer error -> `agent_status: "error"`, job parks.
+- Frontend: New Job reviewer-agent selector (Assist default, disabled
+  outside Review mode); candidate panel verdict badge + reason +
+  confidence + suggested rank, needs-your-eye flag, sort/filter by
+  agent recommendation, "Select agent-approved" button, pre-ticked
+  high-confidence approves; report card in Jobs Insights
+  (`GET /api/reviewer/report-card`, agreement rate null = clean empty
+  state). Selection writes `agent_decision` feedback rows (verdict vs
+  human's final call) for the agreement maths.
+- Deviation from plan: no keyframes (FrameSampler frames are not
+  persisted per candidate; `llm.py` is text-only) — visual signals
+  ride along as numbers. Phase 3 auto-threshold tightening and
+  agent-vs-human views comparison not built (agreement rate only).
+  Review-recovery re-entry re-runs the reviewer call.
+- Verification (sandbox): py_compile OK for app/reviewer/llm/feedback/
+  smoke_test; frontend `npm run build` passed (tsc + vite, 26 modules);
+  full smoke suite PASSED exit 0 in 5m14.9s, isolated sandbox copy —
+  all Series 1-8 + review-recovery + render-hardening sections green,
+  incl. new SERIES 7 CHECKS (parse/gate/taste/agreement/default/
+  fail-soft/no-key/assist/auto/off E2E/feedback rows/report card).
+  oxlint on touched frontend files: 0 errors (9 pre-existing warnings,
+  none in new code).
+- Not verified on laptop: real Gemini verdict quality/taste with his
+  key, pre-tick UX on a real review job, report card after real picks.
+  Awaiting approval before push; nothing pushed.

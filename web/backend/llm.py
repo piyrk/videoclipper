@@ -10,7 +10,8 @@ dependencies. Configuration is entirely by environment:
     CLIPPER_LLM_MODEL  optional model id (default "gemini-2.0-flash")
 
 The public surface is deliberately tiny — configured(),
-generate_clip_text() and (Series 5) tag_candidates() — so a second
+generate_clip_text(), (Series 5) tag_candidates() and (Series 7)
+generate_json_text() for the reviewer agent — so a second
 provider can slot in behind the same functions later. Every failure is
 raised as LLMError (or the NotConfiguredError subclass); callers convert
 it into a stored per-clip state, never a crashed request.
@@ -103,6 +104,18 @@ def _post_generate_content(prompt: str) -> str:
         return body["candidates"][0]["content"]["parts"][0]["text"]
     except (KeyError, IndexError, TypeError) as exc:
         raise LLMError("Gemini response had no text part") from exc
+
+
+def generate_json_text(prompt: str) -> str:
+    """One generateContent call returning the model's raw text.
+
+    Series 7: the reviewer agent's seam onto the same HTTP layer
+    (same key, same model, same errors) without duplicating it.
+    Raises NotConfiguredError / LLMError exactly like the other
+    public functions."""
+    if not configured():
+        raise NotConfiguredError(NOT_CONFIGURED_HINT)
+    return _post_generate_content(prompt)
 
 
 def _parse_clip_text(raw: str) -> dict:

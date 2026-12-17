@@ -70,6 +70,7 @@ default; override with `VITE_API_URL` (e.g. in `web/frontend/.env`).
 | GET | `/api/insights` | Published-clip performance bucketed by opening pattern, with sample sizes and the qualifying boost pattern (if any) |
 | GET | `/api/feedback/summary` | Series 6 feedback-dataset counts (total rows, per type, review split, clips with outcome labels) |
 | GET | `/api/feedback/export` | Series 6: download the feedback dataset (`feedback.jsonl`) |
+| GET | `/api/reviewer/report-card` | Series 7: reviewer-agent vs human agreement (rate is `null` until a decided agent call meets a human selection) |
 | GET / POST | `/api/monitors` | List / add channel monitors. Adding one only sets a baseline — it never creates a job |
 | PATCH / DELETE | `/api/monitors/{id}` | Enable/disable or switch a monitor's mode / remove it |
 | POST | `/api/monitors/{id}/clip-latest` | Explicitly clip the monitor's baseline video |
@@ -86,6 +87,8 @@ Job options: `num_clips` (1–25, default 7), `language` (`en` / `hi` / auto),
 (`mixed` / `comedy` / `educational`, default `mixed`) and
 `selection_mode` (`review` / `auto`, default `review` — see
 [Smart scene detection](#smart-scene-detection-series-5) below),
+`review_agent` (`assist` / `auto` / `off`, default `assist` — see
+[Reviewer agent](#reviewer-agent-series-7) below),
 `punch_in`, `caption_emphasis`, `caption_emoji`, `sfx`, `hook_overlay`,
 `progress_bar`, `cta_card`, `cta_text`, `broll` and `layout`
 (`standard` / `split`) (Series 8 interactive
@@ -459,6 +462,7 @@ are locked + fsynced, and reads skip a torn final line). Event types:
 | `auto_outcome` | an auto-mode (or monitor/live/fallback) job completes — one row per rendered clip | `selected: true`, `label_source: "auto"` — the machine's own pick |
 | `publish` | a clip reaches `published` on a platform | carries `platform` + `url` |
 | `performance` | a stats refresh stores a clip's numbers | the outcome label: `views`, `likes`, `comments`, `fetched_at` |
+| `agent_decision` | Series 7: the human makes their final selection on a job whose candidates carried reviewer verdicts — **one row per verdict-carrying candidate** | `agent` = the verdict (gate/confidence/reason/rank); `selected` = what the human actually did |
 
 Candidate/clip rows carry a **feature snapshot** (`features`):
 `start`, `end`, `duration`, `hook_title`, `base_score`, `final_score`
@@ -477,6 +481,68 @@ selected/rejected split, distinct clips with a performance row — the
 Jobs list's Insights card shows the labelled-example count) and
 `GET /api/feedback/export` (the raw JSONL as a download). Both sit
 behind the same optional admin gate as the rest of the API.
+
+## Reviewer agent (Series 7)
+
+The reviewer agent reviews the scored candidates *for* you before the
+review pause, so confirming picks takes seconds instead of minutes.
+**Hard gate: the agent only recommends. It never renders and NEVER
+publishes by itself** — rendering always needs your Render click and
+publishing always stays the existing per-clip human click, in every
+mode.
+
+**Modes** (`review_agent` job option, on the New Job form; review-mode
+jobs only):
+
+- `assist` (**default**) — each candidate gets a verdict badge
+  (approve/reject + confidence + one-line reason + suggested rank).
+  High-confidence approves come **pre-ticked**; you confirm or change.
+- `auto` — deliberate opt-in only. Same pause, same pre-selection of
+  the agent's high-confidence picks — it does **not** skip the pause,
+  auto-render, or auto-publish.
+- `off` — no agent call; review works exactly as in Series 5/6.
+
+Monitor- and live-created jobs store `review_agent: "off"` explicitly
+and keep their existing fully-auto selection — automation never gains
+a review pause or an agent.
+
+**How it decides.** One extra batched Gemini call per review job
+(`web/backend/reviewer.py`, same `GEMINI_API_KEY` / `CLIPPER_LLM_MODEL`
+as scene tagging — no new key, no new dependency). Per candidate the
+agent sees the transcript excerpt, hook/title, duration, base/final
+scores, scene tag + rubric, and signals (reaction spike, replay heat,
+scene cuts, expression energy). The prompt also carries a **taste
+summary** built from your own past `review_decision` rows (categories
+you pick/reject, average scores, recent example hooks) — with no
+labelled history it says so and judges generically, conservatively.
+(Keyframes are not sent in this MVP: sampled frames aren't persisted
+per candidate and the LLM layer is text-only; the visual signals ride
+along as numbers.)
+
+**Confidence gate.** `confidence` is *approval* confidence (0–1: how
+sure the agent is the candidate IS worth rendering):
+
+| confidence | gate | UI |
+|---|---|---|
+| ≥ 0.80 | `approve` | badge + **pre-ticked** |
+| ≤ 0.30 | `reject` | badge, unticked |
+| between | `needs_your_eye` | flagged "Needs your eye", unticked |
+
+The candidate panel can sort/filter by agent recommendation and has a
+"Select agent-approved" button (your click, like everything else).
+Verdicts ride on each candidate as `agent`; the job carries
+`agent_status`: `ok` / `not_configured` (no `GEMINI_API_KEY` — clean,
+flow unchanged) / `error` (call or parse failed — verdicts null, job
+parks normally) / `off`. Every failure is fail-soft.
+
+**Report card.** When you make your final selection, one
+`agent_decision` feedback row per verdict-carrying candidate records
+the verdict next to what you actually did. `GET
+/api/reviewer/report-card` (shown in the Jobs list Insights card)
+reports agent-vs-you agreement over *decided* calls (approve/reject
+gates; `needs_your_eye` abstentions are counted but excluded from the
+rate). Until the first decided call meets a selection, the rate is
+`null` and the card shows a clean empty state.
 
 ## Telegram notifications (optional)
 
@@ -672,7 +738,7 @@ before.
   active; no websockets/SSE yet.
 - **Local disk storage.** Uploads, outputs and the JSON stores live under
   `web/backend/data/` — no database, no object storage, no cleanup schedule.
-- **Upload cap** of 8 GiB per file.
+- **Upload cap** of 4 GiB per file.
 - Deleting a job removes its rendered clips **and its private workspace**
   (including its copy of the download). The uploaded original in
   `data/uploads/` is never deleted, matching Pack A cleanup rules.

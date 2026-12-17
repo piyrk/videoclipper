@@ -52,6 +52,7 @@ from starlette.datastructures import UploadFile
 
 import feedback  # Series 6: append-only feedback dataset (ranker training data)
 import llm  # Series 2: Gemini-backed AI text (stdlib-only provider layer)
+import reviewer  # Series 7: reviewer agent (recommends; never renders/publishes)
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -103,6 +104,15 @@ class JobOptions(BaseModel):
     # no selection_mode key and are treated as "auto" (see _run_job).
     focus: str = Field(default="mixed", pattern="^(mixed|comedy|educational)$")
     selection_mode: str = Field(default="review", pattern="^(review|auto)$")
+    # Series 7 reviewer agent — review-mode jobs only. "assist"
+    # (default): verdicts shown, high-confidence approves pre-ticked,
+    # human confirms. "auto": deliberate opt-in — same pause, agent
+    # picks pre-selected, but rendering STILL needs the human's
+    # Render click. "off": no agent call. The agent NEVER renders
+    # or publishes by itself in any mode. Monitor/live jobs store
+    # "off" explicitly and never pause for review anyway.
+    review_agent: str = Field(default="assist",
+                              pattern="^(off|assist|auto)$")
     # Series 8 interactive clips — strictly opt-in per job, default off
     # (automation never enables them). caption_emoji only takes effect
     # together with caption_emphasis.
@@ -226,6 +236,22 @@ class CandidateSignals(BaseModel):
     expression: Optional[float] = None
 
 
+class AgentVerdict(BaseModel):
+    """Series 7: the reviewer agent's verdict for one candidate.
+    confidence is approval confidence (0-1: how sure the agent is
+    the candidate IS worth rendering). gate: "approve" (>= 0.80,
+    pre-ticked), "reject" (<= 0.30), or "needs_your_eye" (middle,
+    unticked and flagged). The agent only recommends — rendering
+    and publishing always stay on the human's click."""
+    verdict: str  # approve | reject
+    confidence: float
+    reason: str = ""
+    suggested_rank: Optional[int] = None
+    gate: str  # approve | reject | needs_your_eye
+    needs_your_eye: bool = False
+    pre_selected: bool = False
+
+
 class CandidateOut(BaseModel):
     """Series 5: one scored candidate of a job paused in review mode."""
     candidate_id: str
@@ -238,6 +264,9 @@ class CandidateOut(BaseModel):
     tags: Optional[CandidateTags] = None
     signals: CandidateSignals = CandidateSignals()
     final_score: float = 0.0  # focus-reweighted — drives ordering
+    # Series 7: reviewer verdict, or null when the agent is off,
+    # unconfigured, errored, or skipped this candidate.
+    agent: Optional[AgentVerdict] = None
 
 
 class SelectRequest(BaseModel):
@@ -329,6 +358,10 @@ class JobOut(BaseModel):
     broll_status: Optional[str] = None
     broll_message: Optional[str] = None
     selection_mode_effective: Optional[str] = None
+    # Series 7: reviewer-agent outcome for the review pause —
+    # ok | not_configured | error | off, or null when it never ran
+    # (auto/monitor/live jobs, pre-Series-7 records).
+    agent_status: Optional[str] = None
 
 
 # ── YouTube helpers ──────────────────────────────────────────────────────────
@@ -1915,6 +1948,38 @@ def _tag_candidates_for(candidates: list, source_title: str) -> str:
     return "ready"
 
 
+def _review_candidates_for(job: dict, candidates: list) -> str:
+    """Series 7: run the reviewer agent over the built candidates
+    (tags + final scores already in place, _excerpt_full still
+    attached). Mutates each dict's "agent". Returns agent_status:
+    ok | not_configured | error | off. NEVER raises — any failure
+    leaves verdicts null and the job parks exactly as before.
+    The agent only recommends; nothing here renders or publishes."""
+    mode = (job.get("options") or {}).get("review_agent") or "assist"
+    for cand in candidates:
+        cand["agent"] = None
+    if mode == "off":
+        return "off"
+    if not candidates:
+        return "ok"
+    if not llm.configured():
+        return "not_configured"
+    try:
+        verdicts = reviewer.review_candidates(
+            candidates,
+            source_title=job.get("source_title") or job.get("source") or "",
+            taste_rows=feedback.read_rows(),
+            focus=(job.get("options") or {}).get("focus", "mixed"),
+            wanted=(job.get("options") or {}).get("num_clips"))
+    except llm.NotConfiguredError:
+        return "not_configured"
+    except Exception:
+        return "error"
+    for cand in candidates:
+        cand["agent"] = verdicts.get(cand["candidate_id"])
+    return "ok"
+
+
 def _enter_review(job_id: str) -> None:
     """The pipeline stopped after scoring: build the candidate list
     (excerpts, scene tags, signals, focus-reweighted final scores) and
@@ -1986,6 +2051,7 @@ def _enter_review(job_id: str) -> None:
                 "expression": _num(c.get("expression")),
             },
             "final_score": 0.0,
+            "agent": None,
         })
 
     source_title = job.get("source_title") or job.get("source") or ""
@@ -1995,10 +2061,16 @@ def _enter_review(job_id: str) -> None:
     for cand in candidates:
         cand["final_score"] = _final_score(
             focus, cand["base_score"], cand["tags"], cand["signals"])
+    # Series 7: reviewer verdicts (fail-soft; needs _excerpt_full,
+    # so it runs before the pop). Assist and auto both park here —
+    # auto only pre-selects, the Render click stays human.
+    agent_status = _review_candidates_for(job, candidates)
+    for cand in candidates:
         cand.pop("_excerpt_full", None)
     candidates.sort(key=lambda c: c["final_score"], reverse=True)
     _update_job(job_id, status="awaiting_selection", step="Awaiting selection",
-                candidates=candidates, ai_status=ai_status, error=None,
+                candidates=candidates, ai_status=ai_status,
+                agent_status=agent_status, error=None,
                 finished_at=None)
 
 
@@ -2427,6 +2499,42 @@ def _record_review_decisions(job: dict, picked_ids) -> None:
                 "candidate_id": cand.get("candidate_id"),
                 "selected": cand.get("candidate_id") in picked,
                 "label_source": "review",
+                "features": _feature_snapshot(
+                    job, start=cand.get("start"), end=cand.get("end"),
+                    duration=cand.get("duration"),
+                    hook_title=cand.get("hook_title"),
+                    base_score=cand.get("base_score"),
+                    final_score=cand.get("final_score"),
+                    tags=cand.get("tags"), signals=cand.get("signals")),
+            })
+        feedback.append_rows(rows)
+    except Exception:
+        pass
+
+
+def _record_agent_decisions(job: dict, picked_ids) -> None:
+    """Series 7: one agent_decision row PER CANDIDATE THAT CARRIED A
+    VERDICT, written at the human's final selection — agent verdict
+    next to what the human actually did, so the report card can
+    measure agreement. Best-effort like every recorder."""
+    try:
+        picked = set(picked_ids)
+        rows = []
+        for cand in job.get("candidates") or []:
+            agent = cand.get("agent")
+            if not isinstance(agent, dict):
+                continue
+            rows.append({
+                "type": "agent_decision",
+                "clip_key": feedback.clip_key(
+                    job["id"], cand.get("start"), cand.get("end")),
+                "job_id": job["id"],
+                "candidate_id": cand.get("candidate_id"),
+                "selected": cand.get("candidate_id") in picked,
+                "label_source": "review",
+                "review_agent": (job.get("options") or {}).get(
+                    "review_agent", "assist"),
+                "agent": agent,
                 "features": _feature_snapshot(
                     job, start=cand.get("start"), end=cand.get("end"),
                     duration=cand.get("duration"),
@@ -2905,6 +3013,7 @@ async def create_job(request: Request) -> JobOut:
                     in ("1", "true", "yes", "on"),
                     focus=str(form.get("focus", "mixed")),
                     selection_mode=str(form.get("selection_mode", "review")),
+                    review_agent=str(form.get("review_agent", "assist")),
                     punch_in=str(form.get("punch_in", "")).lower()
                     in ("1", "true", "yes", "on"),
                     caption_emphasis=str(form.get("caption_emphasis", "")).lower()
@@ -3637,6 +3746,8 @@ def select_candidates(job_id: str, payload: SelectRequest) -> JobOut:
     # Series 6: the pick itself is training data — one row per
     # candidate, picked AND rejected, snapshotted at decision time.
     _record_review_decisions(job, payload.candidate_ids)
+    # Series 7: agent verdict vs the human's final call, per candidate.
+    _record_agent_decisions(job, payload.candidate_ids)
     _update_job(job_id, status="running", step="Rendering", error=None,
                 selection_rendering=True)
     threading.Thread(target=_run_selection_render, args=(job_id, selected),
@@ -3819,6 +3930,15 @@ def feedback_summary() -> dict:
     selected/rejected split, and how many distinct clips carry an
     outcome (performance) label. See feedback.py + web/README.md."""
     return feedback.summary()
+
+
+@app.get("/api/reviewer/report-card")
+def reviewer_report_card() -> dict:
+    """Series 7 report card: agent-vs-human agreement from
+    agent_decision feedback rows. agreement_rate is null until the
+    agent has made at least one decided (approve/reject-gate) call
+    the human then confirmed or overrode — clean empty state."""
+    return reviewer.agreement_report(feedback.read_rows())
 
 
 @app.get("/api/feedback/export")
@@ -4109,6 +4229,7 @@ def _monitor_job_options(monitor: dict) -> dict:
         # pick — the monitor's own mode (notify/auto) is the gate the
         # user chose. Explicit, not the JobOptions default.
         selection_mode="auto",
+        review_agent="off",
     ).model_dump()
 
 
@@ -4430,7 +4551,7 @@ def _live_register_window(session: dict, chunk: Path, start: float,
         "upload", f"Live window {index + 1} · {session.get('url') or 'stream'}",
         # Series 5: live windows are automation — never pause for review.
         JobOptions(num_clips=session["num_clips_per_window"],
-                   selection_mode="auto").model_dump(),
+                   selection_mode="auto", review_agent="off").model_dump(),
         source_path=str(chunk),
         origin={"type": "live", "session_id": session["id"],
                 "window_index": index})

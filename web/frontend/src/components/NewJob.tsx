@@ -42,6 +42,10 @@ export default function NewJob({ onCreated }: Props) {
   // renders the top clips end-to-end (auto).
   const [focus, setFocus] = useState<'mixed' | 'comedy' | 'educational'>('mixed')
   const [selectionMode, setSelectionMode] = useState<'review' | 'auto'>('review')
+  // Series 7 reviewer agent: Assist is the default; Auto is a
+  // deliberate opt-in (still pauses for your Render click — the
+  // agent never renders or publishes by itself); Off disables it.
+  const [reviewAgent, setReviewAgent] = useState<'assist' | 'auto' | 'off'>('assist')
   // Series 8 interactive clips: explicit opt-ins, NEVER preselected.
   const [punchIn, setPunchIn] = useState(false)
   const [captionEmphasis, setCaptionEmphasis] = useState(false)
@@ -104,6 +108,7 @@ export default function NewJob({ onCreated }: Props) {
         use_insights: useInsights && boostPattern !== null,
         focus,
         selection_mode: selectionMode,
+        review_agent: reviewAgent,
         punch_in: punchIn,
         caption_emphasis: captionEmphasis,
         caption_emoji: captionEmphasis && captionEmoji,
@@ -372,6 +377,32 @@ export default function NewJob({ onCreated }: Props) {
                 : 'No pause: the top clips are rendered end-to-end, as before.'}
             </p>
           </div>
+        </div>
+
+        <div>
+          <label htmlFor="review_agent" className="mb-1.5 block font-medium">
+            Reviewer agent
+          </label>
+          <select
+            id="review_agent"
+            className="field"
+            value={reviewAgent}
+            disabled={selectionMode !== 'review'}
+            onChange={(e) => setReviewAgent(e.target.value as typeof reviewAgent)}
+          >
+            <option value="assist">Assist — agent verdicts, I confirm (default)</option>
+            <option value="auto">Auto — agent picks pre-selected, I still click Render</option>
+            <option value="off">Off — no agent, I pick everything</option>
+          </select>
+          <p className="mt-1.5 text-sm text-ink-muted">
+            {selectionMode !== 'review'
+              ? 'Only applies in Review selection mode.'
+              : reviewAgent === 'assist'
+                ? 'Each candidate gets an approve/reject verdict with confidence and a reason. Sure picks come pre-ticked; unsure ones are flagged for your eye. Needs GEMINI_API_KEY on the backend — without it, review works exactly as before.'
+                : reviewAgent === 'auto'
+                  ? 'The agent’s high-confidence picks come pre-selected when the job pauses. Nothing renders until you click Render, and publishing always stays your click.'
+                  : 'No agent call. Candidates are ranked by score, tags and signals only.'}
+          </p>
         </div>
 
         <div>

@@ -19,6 +19,12 @@ export interface JobOptions {
   /** Series 5: 'review' pauses after scoring for a human pick (the
    * default); 'auto' renders the top-N end-to-end. */
   selection_mode: 'review' | 'auto'
+  /** Series 7 reviewer agent (review-mode jobs only): 'assist'
+   * (default) shows verdicts and pre-ticks high-confidence approves;
+   * 'auto' is a deliberate opt-in that pre-selects the agent's picks
+   * but still pauses for your Render click; 'off' disables it.
+   * The agent never renders or publishes by itself. */
+  review_agent: 'off' | 'assist' | 'auto'
   /** Series 8 interactive clips — opt-in per job, default off.
    * caption_emoji only takes effect with caption_emphasis. */
   punch_in: boolean
@@ -80,6 +86,20 @@ export interface CandidateSignals {
   expression: number | null
 }
 
+/** Series 7: the reviewer agent's verdict for one candidate.
+ * confidence is approval confidence (0-1). gate: 'approve'
+ * (>= 0.80, pre-ticked), 'reject' (<= 0.30), or 'needs_your_eye'
+ * (middle — unticked, flagged for your call). */
+export interface AgentVerdict {
+  verdict: 'approve' | 'reject'
+  confidence: number
+  reason: string
+  suggested_rank: number | null
+  gate: 'approve' | 'reject' | 'needs_your_eye'
+  needs_your_eye: boolean
+  pre_selected: boolean
+}
+
 /** Series 5: one scored candidate of a job paused in review mode. */
 export interface Candidate {
   candidate_id: string
@@ -94,6 +114,9 @@ export interface Candidate {
   signals: CandidateSignals
   /** Focus-reweighted score — drives the candidate ordering. */
   final_score: number
+  /** Series 7 reviewer verdict, or null (agent off/unconfigured/
+   * errored, or this candidate was skipped). */
+  agent: AgentVerdict | null
 }
 
 /** Where a job came from (Series 3): null for hand-created jobs. */
@@ -222,6 +245,9 @@ export interface Job {
   /** Series 5: the selection mode that actually ran ('review' | 'auto'
    * | 'auto (two-pass)'), or null for pre-Series-5 records. */
   selection_mode_effective: string | null
+  /** Series 7 reviewer outcome: ok | not_configured | error | off,
+   * or null when it never ran (auto/monitor/live jobs). */
+  agent_status: string | null
 }
 
 /** Client-side twin of the backend parser — used only for the live
@@ -304,6 +330,7 @@ export function createUploadJob(
     client_id?: string | null
     focus?: string
     selection_mode?: string
+    review_agent?: string
     punch_in?: boolean
     caption_emphasis?: boolean
     caption_emoji?: boolean
@@ -328,6 +355,7 @@ export function createUploadJob(
   if (options.client_id) form.append('client_id', options.client_id)
   if (options.focus) form.append('focus', options.focus)
   if (options.selection_mode) form.append('selection_mode', options.selection_mode)
+  if (options.review_agent) form.append('review_agent', options.review_agent)
   if (options.punch_in) form.append('punch_in', 'true')
   if (options.caption_emphasis) form.append('caption_emphasis', 'true')
   if (options.caption_emoji) form.append('caption_emoji', 'true')
@@ -467,6 +495,24 @@ export interface FeedbackSummary {
 
 export function getFeedbackSummary(): Promise<FeedbackSummary> {
   return request<FeedbackSummary>('/api/feedback/summary')
+}
+
+/** Series 7 report card: agent-vs-human agreement. agreement_rate
+ * is null until a decided agent call has met a human selection. */
+export interface ReviewerReportCard {
+  total: number
+  decided: number
+  agreed: number
+  agreement_rate: number | null
+  approve_total: number
+  approve_agreed: number
+  reject_total: number
+  reject_agreed: number
+  needs_your_eye_total: number
+}
+
+export function getReviewerReportCard(): Promise<ReviewerReportCard> {
+  return request<ReviewerReportCard>('/api/reviewer/report-card')
 }
 
 // ── Series 3: channel monitors ──────────────────────────────────────────────

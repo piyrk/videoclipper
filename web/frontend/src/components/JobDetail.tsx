@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiUrl, clipFileUrl, deleteJob, generateText, getJob, publishClip, refreshStats, selectCandidates, trimClip, updateClipText } from '../api'
-import type { CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
+import type { AgentVerdict, Candidate, CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
 import Waveform from './Waveform'
@@ -28,6 +28,34 @@ function TagChip({ tags }: { tags: CandidateTags }) {
   return (
     <span className="rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900">
       {CATEGORY_LABELS[tags.category] ?? tags.category} · {tags.score}
+    </span>
+  )
+}
+
+/** Series 7: reviewer-agent verdict badge. Confidence is approval
+ * confidence; the gate decides pre-tick / flag / reject. */
+function AgentBadge({ agent }: { agent: AgentVerdict }) {
+  const pct = Math.round(agent.confidence * 100)
+  if (agent.gate === 'approve') {
+    return (
+      <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-900"
+        title="Reviewer agent is confident this is worth rendering — pre-ticked, untick if you disagree">
+        Agent approve · {pct}%
+      </span>
+    )
+  }
+  if (agent.gate === 'reject') {
+    return (
+      <span className="rounded-full bg-red-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-red-900"
+        title="Reviewer agent is confident this is not worth rendering — tick it anyway if you disagree">
+        Agent reject · {pct}%
+      </span>
+    )
+  }
+  return (
+    <span className="rounded-full bg-amber-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-900"
+      title="The agent is unsure about this one — it needs your eye">
+      Needs your eye · {pct}%
     </span>
   )
 }
@@ -442,9 +470,28 @@ function CandidatesPanel({
   busy: boolean
   onSelect: (ids: string[]) => void
 }) {
-  const [picked, setPicked] = useState<Set<string>>(new Set())
   const candidates = job.candidates
   const wanted = job.options.num_clips
+  // Series 7: high-confidence agent approves come pre-ticked (Assist
+  // and Auto alike). Nothing renders until Render is clicked.
+  const [picked, setPicked] = useState<Set<string>>(
+    () => new Set(candidates.filter((c) => c.agent?.pre_selected).map((c) => c.candidate_id)),
+  )
+  const [sortMode, setSortMode] = useState<'score' | 'agent'>('score')
+  const [agentFilter, setAgentFilter] = useState<'all' | 'approve' | 'needs_your_eye' | 'reject'>('all')
+  const agentApproved = candidates.filter((c) => c.agent?.gate === 'approve')
+  const agentUnsure = candidates.filter((c) => c.agent?.needs_your_eye)
+  const hasVerdicts = candidates.some((c) => c.agent)
+  const gateOrder = (c: Candidate) =>
+    c.agent?.gate === 'approve' ? 0 : c.agent?.gate === 'needs_your_eye' ? 1 : c.agent?.gate === 'reject' ? 2 : 3
+  const visible = candidates
+    .filter((c) => agentFilter === 'all' || c.agent?.gate === agentFilter)
+    .slice()
+    .sort((a, b) => sortMode === 'agent'
+      ? gateOrder(a) - gateOrder(b)
+        || (a.agent?.suggested_rank ?? 999) - (b.agent?.suggested_rank ?? 999)
+        || (b.agent?.confidence ?? 0) - (a.agent?.confidence ?? 0)
+      : b.final_score - a.final_score)
 
   function toggle(id: string) {
     setPicked((prev) => {
@@ -460,7 +507,7 @@ function CandidatesPanel({
       if (busy || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
           (event.target instanceof Element && event.target.closest('input, textarea, select, button, [contenteditable], video'))) return
       const index = Number(event.key) - 1
-      if (candidates[index]) toggle(candidates[index].candidate_id)
+      if (visible[index]) toggle(visible[index].candidate_id)
       else if (event.key.toLowerCase() === 't') setPicked(new Set(candidates.slice(0, wanted).map(c => c.candidate_id)))
       else if (event.key === 'Escape') setPicked(new Set())
       else return
@@ -468,11 +515,15 @@ function CandidatesPanel({
     }
     window.addEventListener('keydown', shortcut)
     return () => window.removeEventListener('keydown', shortcut)
-  }, [busy, candidates, wanted])
+  }, [busy, candidates, visible, wanted])
 
   function selectTopN() {
     // Candidates arrive sorted by final score, best first.
     setPicked(new Set(candidates.slice(0, wanted).map((c) => c.candidate_id)))
+  }
+
+  function selectAgentApproved() {
+    setPicked(new Set(agentApproved.map((c) => c.candidate_id)))
   }
 
   return (
@@ -501,8 +552,50 @@ function CandidatesPanel({
           candidates are ranked by hook score and signals only.
         </p>
       )}
+      {job.agent_status === 'ok' && hasVerdicts && (
+        <p className="mt-3 rounded-md bg-emerald-50 px-3 py-2 text-xs leading-snug text-emerald-900">
+          <span className="font-semibold">Reviewer agent ({job.options.review_agent ?? 'assist'}):</span>{' '}
+          {agentApproved.length} approved (pre-ticked), {agentUnsure.length} need your eye.
+          Change anything — nothing renders until you click Render selected, and publishing always stays your click.
+        </p>
+      )}
+      {job.agent_status === 'not_configured' && (
+        <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
+          <span className="font-semibold">Reviewer agent unavailable:</span> no
+          GEMINI_API_KEY is set on the backend, so there are no agent verdicts — pick as usual.
+        </p>
+      )}
+      {job.agent_status === 'error' && (
+        <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
+          <span className="font-semibold">Reviewer agent failed:</span> no verdicts
+          this time — pick as usual, the job is unaffected.
+        </p>
+      )}
+      {hasVerdicts && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+          <label className="flex items-center gap-1.5">
+            Sort
+            <select className="field w-auto py-1" value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as typeof sortMode)}>
+              <option value="score">Final score</option>
+              <option value="agent">Agent recommendation</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-1.5">
+            Show
+            <select className="field w-auto py-1" value={agentFilter}
+              onChange={(e) => setAgentFilter(e.target.value as typeof agentFilter)}>
+              <option value="all">All candidates</option>
+              <option value="approve">Agent approved</option>
+              <option value="needs_your_eye">Needs your eye</option>
+              <option value="reject">Agent rejected</option>
+            </select>
+          </label>
+          <span className="font-mono text-xs text-ink-muted">{visible.length} shown</span>
+        </div>
+      )}
       <ul className="mt-4 space-y-3">
-        {candidates.map((cand) => {
+        {visible.map((cand) => {
           const checked = picked.has(cand.candidate_id)
           return (
             <li key={cand.candidate_id}>
@@ -541,12 +634,14 @@ function CandidatesPanel({
                       “{cand.excerpt}”
                     </span>
                   )}
-                  {(cand.tags ||
+                  {(cand.agent ||
+                    cand.tags ||
                     cand.signals.reaction ||
                     cand.signals.replay_heat != null ||
                     (cand.signals.expression != null &&
                       cand.signals.expression >= 60)) && (
                     <span className="mt-2 flex flex-wrap items-center gap-1.5">
+                      {cand.agent && <AgentBadge agent={cand.agent} />}
                       {cand.tags && <TagChip tags={cand.tags} />}
                       {cand.signals.reaction && (
                         <span
@@ -575,6 +670,14 @@ function CandidatesPanel({
                         )}
                     </span>
                   )}
+                  {cand.agent?.reason && (
+                    <span className="mt-1 block text-xs text-ink-muted">
+                      <span className="font-semibold">Agent:</span> {cand.agent.reason}
+                      {cand.agent.suggested_rank != null && (
+                        <span className="font-mono"> · suggested #{cand.agent.suggested_rank}</span>
+                      )}
+                    </span>
+                  )}
                   {cand.tags?.reason && (
                     <span className="mt-1 block text-xs italic text-ink-muted">
                       {cand.tags.reason}
@@ -591,6 +694,12 @@ function CandidatesPanel({
         <button type="button" className="btn-secondary" onClick={selectTopN}>
           Select top {Math.min(wanted, candidates.length)}
         </button>
+        {hasVerdicts && (
+          <button type="button" className="btn-secondary" disabled={agentApproved.length === 0}
+            onClick={selectAgentApproved}>
+            Select agent-approved ({agentApproved.length})
+          </button>
+        )}
         <button
           type="button"
           className="btn-secondary"

@@ -16,7 +16,7 @@ _source = Path(__file__).resolve().parent
 _root = Path(_sandbox.name)
 _backend = _root / "web" / "backend"
 _backend.mkdir(parents=True)
-for _module in ("app.py", "feedback.py", "llm.py"):
+for _module in ("app.py", "feedback.py", "llm.py", "reviewer.py"):
     shutil.copy2(_source / _module, _backend)
 shutil.copytree(_source.parents[1] / "pipeline", _root / "pipeline",
                 ignore=shutil.ignore_patterns("__pycache__"))
@@ -3114,6 +3114,286 @@ finally:
     backend._REVIEW_EXIT_GRACE_SECONDS = _orig_grace_rec
     os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
 print("REVIEW RECOVERY CHECKS PASSED")
+
+
+# ── Series 7: reviewer agent (Assist MVP) ──────────────────────────────────
+# Verdict parse + gate, taste summary, agreement maths, default mode,
+# no-key/off/error fail-soft, and a stubbed-Gemini review E2E proving
+# Assist AND Auto both park in awaiting_selection (never auto-render,
+# never publish) and agent_decision rows land at selection time.
+import feedback as _fb7
+import reviewer as _reviewer7
+
+# Gate thresholds (boundaries inclusive as documented).
+assert _reviewer7.gate_for(0.80) == "approve"
+assert _reviewer7.gate_for(0.79) == "needs_your_eye"
+assert _reviewer7.gate_for(0.50) == "needs_your_eye"
+assert _reviewer7.gate_for(0.31) == "needs_your_eye"
+assert _reviewer7.gate_for(0.30) == "reject"
+assert _reviewer7.gate_for("junk") == "needs_your_eye"
+
+# Parse: good payload.
+_v7 = _reviewer7.parse_verdicts(_json.dumps([
+    {"id": "1", "verdict": "approve", "confidence": 0.9,
+     "reason": "punchline lands cleanly", "suggested_rank": 1},
+    {"id": "2", "verdict": "reject", "confidence": 0.1,
+     "reason": "needs the full video", "suggested_rank": 3},
+    {"id": "3", "verdict": "approve", "confidence": 0.55,
+     "reason": "decent hook, weak payoff", "suggested_rank": 2},
+]), {"1", "2", "3"})
+assert _v7["1"]["gate"] == "approve" and _v7["1"]["pre_selected"] is True
+assert _v7["2"]["gate"] == "reject" and _v7["2"]["pre_selected"] is False
+assert _v7["3"]["gate"] == "needs_your_eye"
+assert _v7["3"]["needs_your_eye"] is True and _v7["3"]["pre_selected"] is False
+assert _v7["1"]["suggested_rank"] == 1
+# Parse: fenced, prose-wrapped, and {"verdicts": [...]} wrapper.
+_fenced7 = "```json\n" + _json.dumps(
+    [{"id": "1", "verdict": "approve", "confidence": 0.85,
+      "reason": "strong", "suggested_rank": 1}]) + "\n```"
+assert _reviewer7.parse_verdicts(_fenced7, {"1"})["1"]["gate"] == "approve"
+_prose7 = "Here you go: " + _json.dumps(
+    [{"id": "1", "confidence": 0.2, "reason": "weak"}]) + " hope that helps"
+assert _reviewer7.parse_verdicts(_prose7, {"1"})["1"]["verdict"] == "reject"
+_wrap7 = _json.dumps({"verdicts": [
+    {"id": "1", "verdict": "approve", "confidence": 0.9, "reason": "x"}]})
+assert _reviewer7.parse_verdicts(_wrap7, {"1"})["1"]["gate"] == "approve"
+# Parse: garbage never raises; partial + bad types clamp/abstain.
+assert _reviewer7.parse_verdicts("not json at all {{{", {"1"}) == {}
+assert _reviewer7.parse_verdicts("", {"1"}) == {}
+assert _reviewer7.parse_verdicts('{"nope": true}', {"1"}) == {}
+_partial7 = _reviewer7.parse_verdicts(_json.dumps([
+    {"id": "1", "verdict": "maybe", "confidence": "85",
+     "reason": "percent-scale confidence"},
+    {"id": "2", "confidence": "high", "reason": "bad type"},
+    {"id": "2", "verdict": "approve", "confidence": 0.99,
+     "reason": "duplicate must be dropped"},
+    {"id": "9", "verdict": "approve", "confidence": 0.99,
+     "reason": "unknown id must be dropped"},
+    {"verdict": "approve", "confidence": 0.99, "reason": "no id"},
+    "not-a-dict",
+]), {"1", "2", "3"})
+assert _partial7["1"]["confidence"] == 0.85
+assert _partial7["1"]["verdict"] == "approve"  # derived from confidence
+assert _partial7["2"]["confidence"] == 0.5  # abstains, not the duplicate
+assert _partial7["2"]["gate"] == "needs_your_eye"
+assert "9" not in _partial7 and "3" not in _partial7  # skipped = absent
+assert _partial7["1"]["suggested_rank"] == 1  # filled by confidence order
+assert _partial7["2"]["suggested_rank"] == 2
+_clamp7 = _reviewer7.parse_verdicts(_json.dumps([
+    {"id": "1", "confidence": 1.7, "reason": "over"},
+    {"id": "2", "confidence": -0.5, "reason": "under"},
+]), {"1", "2"})
+assert _clamp7["1"]["confidence"] == 1.0 and _clamp7["2"]["confidence"] == 0.0
+print("S7 verdict parse OK (good/fenced/prose/wrapper/garbage/partial/"
+      "bad-types/clamp, gate boundaries)")
+
+# Taste summary from a synthetic feedback fixture + empty history.
+_taste_rows7 = [
+    {"type": "review_decision", "selected": True, "features": {
+        "hook_title": "the punchline nobody saw coming",
+        "final_score": 88.0, "tags": {"category": "comedy"}}},
+    {"type": "review_decision", "selected": True, "features": {
+        "hook_title": "funniest reaction of the stream",
+        "final_score": 82.0, "tags": {"category": "comedy"}}},
+    {"type": "review_decision", "selected": False, "features": {
+        "hook_title": "slow intro explaining the setup",
+        "final_score": 41.0, "tags": {"category": "general"}}},
+    {"type": "publish", "selected": True, "features": {
+        "hook_title": "must not count as taste"}},
+]
+_taste7 = _reviewer7.build_taste_summary(_taste_rows7)
+assert "picked 2, rejected 1" in _taste7, _taste7
+assert "comedy x2" in _taste7 and "general x1" in _taste7
+assert "punchline nobody saw coming" in _taste7
+assert "must not count" not in _taste7
+assert "No labelled examples yet" in _reviewer7.build_taste_summary([])
+print("S7 taste summary OK (synthetic picks/rejects, empty = generic)")
+
+# Agreement maths + clean empty state.
+assert _reviewer7.agreement_report([])["agreement_rate"] is None
+_agree7 = _reviewer7.agreement_report([
+    {"type": "agent_decision", "selected": True,
+     "agent": {"gate": "approve", "confidence": 0.9}},
+    {"type": "agent_decision", "selected": False,
+     "agent": {"gate": "approve", "confidence": 0.85}},
+    {"type": "agent_decision", "selected": False,
+     "agent": {"gate": "reject", "confidence": 0.1}},
+    {"type": "agent_decision", "selected": True,
+     "agent": {"gate": "needs_your_eye", "confidence": 0.5}},
+    {"type": "review_decision", "selected": True, "agent": {"gate": "approve"}},
+])
+assert _agree7["total"] == 4 and _agree7["decided"] == 3
+assert _agree7["agreed"] == 2 and _agree7["agreement_rate"] == 0.667
+assert _agree7["approve_agreed"] == 1 and _agree7["reject_agreed"] == 1
+assert _agree7["needs_your_eye_total"] == 1
+print("S7 agreement calc OK (2/3 decided, abstention excluded, empty null)")
+
+# Default setting is Assist; monitor jobs store off + auto selection.
+assert backend.JobOptions().review_agent == "assist"
+try:
+    backend.JobOptions(review_agent="yolo")
+    raise AssertionError("invalid review_agent must be rejected")
+except Exception:
+    pass
+_mon_opts7 = backend._monitor_job_options({})
+assert _mon_opts7["review_agent"] == "off"
+assert _mon_opts7["selection_mode"] == "auto"
+print("S7 default OK (assist; monitor jobs off/auto, invalid rejected)")
+
+# Fail-soft unit paths: off / no-key / reviewer blowing up.
+_cands7 = [{"candidate_id": "1", "hook_title": "h", "excerpt": "e",
+            "duration": 10.0, "base_score": 50.0, "final_score": 50.0,
+            "tags": None, "signals": {}, "agent": "stale"}]
+os.environ.pop("GEMINI_API_KEY", None)
+assert backend._review_candidates_for(
+    {"options": {"review_agent": "off"}}, _cands7) == "off"
+assert _cands7[0]["agent"] is None
+assert backend._review_candidates_for(
+    {"options": {"review_agent": "assist"}}, _cands7) == "not_configured"
+assert _cands7[0]["agent"] is None
+_orig_review7 = _reviewer7.review_candidates
+_reviewer7.review_candidates = lambda *a, **k: (_ for _ in ()).throw(
+    RuntimeError("gemini exploded"))
+os.environ["GEMINI_API_KEY"] = "smoke-test-key"
+try:
+    assert backend._review_candidates_for(
+        {"options": {"review_agent": "assist"}}, _cands7) == "error"
+    assert _cands7[0]["agent"] is None
+finally:
+    _reviewer7.review_candidates = _orig_review7
+    os.environ.pop("GEMINI_API_KEY", None)
+print("S7 fail-soft OK (off / not_configured / error -> verdicts null)")
+
+# Stubbed-Gemini E2E: tagging and reviewer share the HTTP seam; the
+# fake routes on prompt content. Assist (default) and Auto must BOTH
+# park in awaiting_selection with pre-ticks — never auto-render.
+_s7_calls = {"reviewer": 0, "tagging": 0}
+_verdict_payload7 = [
+    {"id": "1", "verdict": "approve", "confidence": 0.92,
+     "reason": "secret hook pays off fast", "suggested_rank": 1},
+    {"id": "2", "verdict": "approve", "confidence": 0.55,
+     "reason": "question hook, payoff unclear", "suggested_rank": 2},
+    {"id": "3", "verdict": "reject", "confidence": 0.12,
+     "reason": "list with no payoff shown", "suggested_rank": 3},
+]
+_tag_payload7 = [
+    {"id": str(i), "category": "general", "score": 50,
+     "reason": "smoke tag"} for i in (1, 2, 3)]
+
+
+class _FakeResp7:
+    def __init__(self, payload):
+        self._body = {"candidates": [{"content": {"parts": [
+            {"text": _json.dumps(payload)}]}}]}
+
+    def read(self):
+        return _json.dumps(self._body).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _fake_urlopen7(req, timeout=None):
+    prompt = _json.loads(req.data.decode())["contents"][0]["parts"][0]["text"]
+    if "reviewer agent" in prompt:
+        _s7_calls["reviewer"] += 1
+        return _FakeResp7(_verdict_payload7)
+    _s7_calls["tagging"] += 1
+    return _FakeResp7(_tag_payload7)
+
+
+_s7_jobs = []
+_orig_urlopen7 = _urlreq.urlopen
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = _fake5_path
+try:
+    # No key: Assist default, clean not_configured, flow unchanged.
+    os.environ.pop("GEMINI_API_KEY", None)
+    _j7a = _post_s5_job({"num_clips": 1, "selection_mode": "review"})
+    _s7_jobs.append(_j7a)
+    _job = _wait_status(_j7a, ("awaiting_selection", "failed"))
+    assert _job["status"] == "awaiting_selection", _job
+    assert _job["options"]["review_agent"] == "assist"  # the default
+    assert _job["agent_status"] == "not_configured", _job["agent_status"]
+    assert all(c["agent"] is None for c in _job["candidates"])
+    print("S7 no-key E2E OK (parks normally, agent_status not_configured)")
+
+    _urlreq.urlopen = _fake_urlopen7
+    os.environ["GEMINI_API_KEY"] = "smoke-test-key"
+    try:
+        # Assist with stubbed Gemini: verdicts land, only the
+        # high-confidence approve is pre-selected, job still parks.
+        _j7b = _post_s5_job({"num_clips": 1, "selection_mode": "review"})
+        _s7_jobs.append(_j7b)
+        _job = _wait_status(_j7b, ("awaiting_selection", "failed"))
+        assert _job["status"] == "awaiting_selection", _job
+        assert _job["agent_status"] == "ok", _job["agent_status"]
+        _by7 = {c["candidate_id"]: c for c in _job["candidates"]}
+        assert _by7["1"]["agent"]["gate"] == "approve"
+        assert _by7["1"]["agent"]["pre_selected"] is True
+        assert _by7["2"]["agent"]["needs_your_eye"] is True
+        assert _by7["2"]["agent"]["pre_selected"] is False
+        assert _by7["3"]["agent"]["gate"] == "reject"
+        assert _job["clips"] == []  # nothing rendered without his click
+        print("S7 assist E2E OK (verdicts + gate + pre-tick, still parked)")
+
+        # Auto: deliberate opt-in, SAME pause — pre-selected only.
+        _j7c = _post_s5_job({"num_clips": 1, "selection_mode": "review",
+                             "review_agent": "auto"})
+        _s7_jobs.append(_j7c)
+        _job = _wait_status(_j7c, ("awaiting_selection", "failed"))
+        assert _job["status"] == "awaiting_selection", _job
+        assert _job["options"]["review_agent"] == "auto"
+        assert _job["agent_status"] == "ok"
+        assert _job["clips"] == []  # auto NEVER auto-renders/publishes
+        print("S7 auto E2E OK (pre-selected, still needs Render click)")
+
+        # Off: no reviewer call at all, verdicts null.
+        _before7 = _s7_calls["reviewer"]
+        _j7d = _post_s5_job({"num_clips": 1, "selection_mode": "review",
+                             "review_agent": "off"})
+        _s7_jobs.append(_j7d)
+        _job = _wait_status(_j7d, ("awaiting_selection", "failed"))
+        assert _job["status"] == "awaiting_selection", _job
+        assert _job["agent_status"] == "off"
+        assert all(c["agent"] is None for c in _job["candidates"])
+        assert _s7_calls["reviewer"] == _before7
+        print("S7 off E2E OK (no reviewer call, verdicts null)")
+    finally:
+        _urlreq.urlopen = _orig_urlopen7
+        os.environ.pop("GEMINI_API_KEY", None)
+
+    # Selection records agent_decision rows + report card moves.
+    _card_before7 = client.get("/api/reviewer/report-card").json()
+    r = client.post(f"/api/jobs/{_j7b}/select",
+                    json={"candidate_ids": ["1"]})
+    assert r.status_code == 202, r.text
+    _job = _wait_status(_j7b, ("done", "failed"), timeout=180)
+    assert _job["status"] == "done", _job.get("error")
+    _agent_rows7 = [row for row in _fb7.read_rows()
+                    if row.get("type") == "agent_decision"
+                    and row.get("job_id") == _j7b]
+    assert len(_agent_rows7) == 3, _agent_rows7
+    _sel7 = {row["candidate_id"]: row["selected"] for row in _agent_rows7}
+    assert _sel7 == {"1": True, "2": False, "3": False}, _sel7
+    assert all(row["agent"]["gate"] for row in _agent_rows7)
+    _card7 = client.get("/api/reviewer/report-card").json()
+    assert _card7["decided"] == _card_before7["decided"] + 2, _card7
+    assert _card7["agreed"] == _card_before7["agreed"] + 2, _card7
+    assert (_card7["needs_your_eye_total"]
+            == _card_before7["needs_your_eye_total"] + 1), _card7
+    assert _card7["agreement_rate"] is not None
+    print("S7 feedback OK (3 agent_decision rows, report card +2/+2, "
+          f"rate {_card7['agreement_rate']})")
+finally:
+    _urlreq.urlopen = _orig_urlopen7
+    os.environ.pop("GEMINI_API_KEY", None)
+    os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
+    for _jid7 in _s7_jobs:
+        client.delete(f"/api/jobs/{_jid7}")
+print("SERIES 7 CHECKS PASSED")
 
 # ── Render stall hardening (2026-12-11 live failure) ────────────────────────
 # FFmpeg froze at frame=299 on the user's Windows laptop for every

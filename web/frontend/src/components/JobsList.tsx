@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { diagnostics, type Diagnostic, apiUrl, deleteJob, getFeedbackSummary, getInsights, listClients, listJobs } from '../api'
-import type { Client, FeedbackSummary, Insights, Job, JobStatus } from '../api'
+import { diagnostics, type Diagnostic, apiUrl, deleteJob, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
+import type { Client, FeedbackSummary, Insights, Job, JobStatus, ReviewerReportCard } from '../api'
 import { ProgressBar } from './Progress'
 import { celebrateJob } from './Celebration'
 
@@ -134,6 +134,8 @@ function InsightsCard() {
   const [insights, setInsights] = useState<Insights | null>(null)
   // Series 6: feedback-dataset size, shown as one line in this card.
   const [feedbackSummary, setFeedbackSummary] = useState<FeedbackSummary | null>(null)
+  // Series 7: reviewer-agent report card (agent vs human agreement).
+  const [reportCard, setReportCard] = useState<ReviewerReportCard | null>(null)
 
   useEffect(() => {
     let live = true
@@ -151,6 +153,13 @@ function InsightsCard() {
         })
         .catch(() => {
           /* the training-data line is best-effort too */
+        })
+      getReviewerReportCard()
+        .then((d) => {
+          if (live) setReportCard(d)
+        })
+        .catch(() => {
+          /* the report card is best-effort too */
         })
     }
     load()
@@ -206,6 +215,32 @@ function InsightsCard() {
               : 'No pattern qualifies for the scoring bias yet (needs a bucket at 1.5× the overall average from at least 3 clips).'}
           </p>
         </>
+      )}
+      {reportCard && (
+        <div className="mt-3 border-t border-ink/10 pt-3">
+          <p className="eyebrow">Reviewer agent report card</p>
+          {reportCard.agreement_rate === null ? (
+            <p className="mt-1.5 text-sm text-ink-muted">
+              No agent-vs-you decisions yet. Run a Review job with the reviewer
+              agent on (Assist is the default) and make your picks — this card
+              then shows how often the agent agreed with you. The agent only
+              recommends; it never renders or publishes by itself.
+            </p>
+          ) : (
+            <p className="mt-1.5 text-sm text-ink-muted">
+              Agent agreed with you on{' '}
+              <span className="font-semibold text-ink">
+                {Math.round(reportCard.agreement_rate * 100)}%
+              </span>{' '}
+              of decided calls ({reportCard.agreed}/{reportCard.decided} —{' '}
+              {reportCard.approve_agreed}/{reportCard.approve_total} approves kept,{' '}
+              {reportCard.reject_agreed}/{reportCard.reject_total} rejects left
+              unpicked
+              {reportCard.needs_your_eye_total > 0 &&
+                `, ${reportCard.needs_your_eye_total} flagged needs-your-eye`}).
+            </p>
+          )}
+        </div>
       )}
       {feedbackSummary && (
         <p className="mt-3 border-t border-ink/10 pt-3 font-mono text-xs text-ink-muted">

@@ -4,7 +4,7 @@ feedback.py — Series 6 feedback dataset: the training data a future
 learned ranker will learn from.
 
 One append-only JSONL store (data/feedback.jsonl), one JSON object per
-line. Four event types:
+line. Five event types:
 
   review_decision  one row PER CANDIDATE when a review-mode user picks
                    (selected true/false) — the human labels.
@@ -14,6 +14,11 @@ line. Four event types:
   publish          a clip reached "published" on a platform.
   performance      a stats refresh stored views/likes/comments for a
                    clip — the outcome labels.
+  agent_decision   Series 7: one row PER CANDIDATE that carried a
+                   reviewer-agent verdict, written when the human
+                   makes their final selection — the agent's verdict
+                   ("agent") next to what the human actually did
+                   ("selected"), so agreement can be measured.
 
 Every candidate/clip row carries the same feature snapshot shape and
 the same join key: clip_key = sha1(f"{job_id}|{start:.2f}|{end:.2f}")
@@ -40,7 +45,8 @@ FEEDBACK_FILE = Path(__file__).resolve().parent / "data" / "feedback.jsonl"
 
 _lock = threading.Lock()
 
-EVENT_TYPES = ("review_decision", "auto_outcome", "publish", "performance")
+EVENT_TYPES = ("review_decision", "auto_outcome", "publish",
+               "performance", "agent_decision")
 
 
 def clip_key(job_id: str, start, end) -> str | None:
