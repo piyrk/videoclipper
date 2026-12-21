@@ -284,11 +284,13 @@ function PublishControls({
   pendingKey,
   onPublish,
   onApproval,
+  onGoPublish,
 }: {
   clip: Clip
   pendingKey: string | null
   onPublish: (clipId: string, platform: PublishPlatform) => void
   onApproval: (clipId: string, decision: ApprovalStatus) => void
+  onGoPublish?: () => void
 }) {
   const approval = clip.approval?.status ?? 'pending'
   return (
@@ -321,43 +323,46 @@ function PublishControls({
               : 'Backend state: pending · publishing is blocked'}
         </span>
       </div>
-      <div className="mt-2.5 grid grid-cols-2 gap-2.5">
-        <button
-          type="button"
-          onClick={() => onApproval(clip.clip_id, 'approved')}
-          aria-pressed={approval === 'approved'}
-          className="btn-primary min-h-[50px] text-[15px] font-extrabold"
-          style={
-            approval === 'approved'
-              ? { boxShadow: '0 0 0 2px var(--bg), 0 0 0 4.5px var(--em), 0 12px 28px rgba(18,217,140,.35)' }
-              : undefined
-          }
-        >
-          Approve
-        </button>
-        <button
-          type="button"
-          onClick={() => onApproval(clip.clip_id, 'rejected')}
-          aria-pressed={approval === 'rejected'}
-          className="inline-flex min-h-[50px] items-center justify-center rounded-[14px] border text-[15px] font-extrabold transition hover:-translate-y-0.5"
-          style={
-            approval === 'rejected'
-              ? { background: 'var(--rose)', borderColor: 'var(--rose)', color: '#fff' }
-              : { borderColor: 'rgba(251,113,133,.45)', color: 'var(--rose)', background: 'transparent' }
-          }
-        >
-          Reject
-        </button>
-        {approval !== 'pending' && (
+      {/* Decision made = decision buttons gone (Piyush, 2026-12-21):
+          approved shows Approved + Publish Queue, rejected shows
+          Rejected; only a tiny undo link remains. Pending keeps the
+          Approve/Reject pair. */}
+      {approval === 'pending' ? (
+        <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => onApproval(clip.clip_id, 'approved')}
+            className="btn-primary min-h-[50px] text-[15px] font-extrabold"
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            onClick={() => onApproval(clip.clip_id, 'rejected')}
+            className="inline-flex min-h-[50px] items-center justify-center rounded-[14px] border text-[15px] font-extrabold transition hover:-translate-y-0.5"
+            style={{ borderColor: 'rgba(251,113,133,.45)', color: 'var(--rose)', background: 'transparent' }}
+          >
+            Reject
+          </button>
+        </div>
+      ) : (
+        <div className="mt-2.5">
+          {approval === 'approved' && onGoPublish && (
+            <button type="button" className="btn-primary w-full" onClick={onGoPublish}>
+              Go to Publish Queue →
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onApproval(clip.clip_id, 'pending')}
-            className="col-span-2 inline-flex min-h-[40px] items-center justify-center rounded-xl border border-dashed border-ink/20 text-[13px] font-semibold text-ink-muted transition hover:text-ink"
+            className="mt-1.5 w-full text-center text-[12px] font-medium text-ink-faint underline-offset-2 transition hover:text-ink hover:underline"
           >
-            Reset to pending
+            Undo — reset to pending
           </button>
-        )}
-      </div>
+        </div>
+      )}
+      {approval !== 'rejected' && (
+        <>
       <h3 className="mt-4 text-xs font-bold uppercase tracking-[.08em] text-ink-faint">
         Publish
       </h3>
@@ -441,6 +446,8 @@ function PublishControls({
         }
         return null
       })}
+        </>
+      )}
     </div>
   )
 }
@@ -1518,6 +1525,7 @@ function ReviewStudio({
             pendingKey={publishPending}
             onPublish={onPublish}
             onApproval={onApproval}
+            onGoPublish={onGoPublish}
           />
 
           {approval === 'approved' ? (
@@ -1549,7 +1557,7 @@ function ReviewStudio({
             </button>
           )}
           <p className="num mt-3 text-center text-[11px] text-ink-faint">
-            <kbd>A</kbd> approve · <kbd>R</kbd> reject · <kbd>←</kbd>/<kbd>→</kbd> prev/next clip
+            {approval === 'pending' && (<><kbd>A</kbd> approve · <kbd>R</kbd> reject · </>)}<kbd>←</kbd>/<kbd>→</kbd> prev/next clip
           </p>
         </aside>
       </div>
@@ -2192,8 +2200,9 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false, 
       const clip = job?.clips[safeClipIndex]
       if (!clip) return
       const key = e.key.toLowerCase()
-      if (key === 'a') void handleApproval(clip.clip_id, 'approved')
-      else if (key === 'r') void handleApproval(clip.clip_id, 'rejected')
+      const decided = (clip.approval?.status ?? 'pending') !== 'pending'
+      if (key === 'a' && !decided) void handleApproval(clip.clip_id, 'approved')
+      else if (key === 'r' && !decided) void handleApproval(clip.clip_id, 'rejected')
       else if (e.key === 'ArrowLeft') setClipIndex(Math.max(0, safeClipIndex - 1))
       else if (e.key === 'ArrowRight')
         setClipIndex(Math.min((job?.clips.length ?? 1) - 1, safeClipIndex + 1))
