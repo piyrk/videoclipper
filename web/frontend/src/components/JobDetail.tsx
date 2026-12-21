@@ -1142,6 +1142,7 @@ function ReviewStudio({
   onTrim,
   sourceCard,
   onOpenJob,
+  onGoPublish,
 }: {
   job: Job
   queue: Job[]
@@ -1158,6 +1159,7 @@ function ReviewStudio({
   onTrim: (clipId: string, startDelta: number, endDelta: number) => void
   sourceCard: ReactNode
   onOpenJob?: (job: Job) => void
+  onGoPublish?: () => void
 }) {
   const clip = job.clips[index]
   if (!clip) return null
@@ -1166,6 +1168,53 @@ function ReviewStudio({
   const pendingCount = job.clips.filter(
     (c) => (c.approval?.status ?? 'pending') === 'pending',
   ).length
+  // Approved clips live on their own side (Piyush, 2026-12-21):
+  // pending stays the primary review queue, approved gets a distinct
+  // side panel with download + Publish Queue, rejected its own strip.
+  const grouped = (status: ApprovalStatus) =>
+    job.clips
+      .map((c, i) => ({ c, i }))
+      .filter(({ c }) => (c.approval?.status ?? 'pending') === status)
+  const pendingClips = grouped('pending')
+  const approvedClips = grouped('approved')
+  const rejectedClips = grouped('rejected')
+  const clipCard = ({ c, i }: { c: Clip; i: number }) => {
+    const st = c.approval?.status ?? 'pending'
+    const border =
+      i === index
+        ? 'var(--em)'
+        : st === 'approved'
+          ? 'var(--em-line)'
+          : st === 'rejected'
+            ? 'rgba(251,113,133,.5)'
+            : 'rgba(245,184,76,.45)'
+    return (
+      <button
+        key={c.clip_id}
+        type="button"
+        onClick={() => onIndex(i)}
+        aria-current={i === index ? 'true' : undefined}
+        aria-label={`Clip ${i + 1}: ${c.title} (${st})`}
+        className="w-[118px] shrink-0 overflow-hidden rounded-[14px] border-2 text-left transition hover:-translate-y-0.5"
+        style={{ borderColor: border, background: 'var(--panel2)' }}
+      >
+        {c.thumbnail_url ? (
+          <img src={apiUrl(c.thumbnail_url)} alt="" loading="lazy" className="aspect-[9/16] w-full object-cover" />
+        ) : (
+          <span className="stage grid aspect-[9/16] w-full place-items-center" aria-hidden>
+            <svg viewBox="0 0 24 24" className="h-6 w-6" fill="#3df0ab"><path d="M8 5.5v13l11-6.5z" /></svg>
+          </span>
+        )}
+        <span className="block p-2">
+          <span className="line-clamp-2 block text-[11.5px] font-semibold leading-snug">{c.title}</span>
+          <span className="num mt-1 flex items-center justify-between text-[11px] text-ink-muted">
+            <span className={scorePillClass(c.score * 100)}>{Math.round(c.score * 100)}</span>
+            <span>{c.duration.toFixed(0)}s</span>
+          </span>
+        </span>
+      </button>
+    )
+  }
   const verdict =
     score100 >= 80
       ? { label: 'Strong approve', cls: 'ok' }
@@ -1503,68 +1552,110 @@ function ReviewStudio({
         </aside>
       </div>
 
-      {/* ── Candidate strip ── */}
-      <section className="card mt-5 p-5">
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="card-head">
-            <h2>Candidate clips</h2>
-          </div>
-          <span className="num text-[11.5px] text-ink-muted">
-            {job.clips.length} found · ranked by score
-          </span>
-          <span className="ml-auto flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-ink-muted">
-            <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--em)' }} />Approved</span>
-            <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--amber)' }} />Pending</span>
-            <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--rose)' }} />Rejected</span>
-          </span>
-        </div>
-        <div className="mt-4 flex gap-3 overflow-x-auto pb-2">
-          {job.clips.map((c, i) => {
-            const st = c.approval?.status ?? 'pending'
-            const border =
-              i === index
-                ? 'var(--em)'
-                : st === 'approved'
-                  ? 'var(--em-line)'
-                  : st === 'rejected'
-                    ? 'rgba(251,113,133,.5)'
-                    : 'rgba(245,184,76,.45)'
-            return (
-              <button
-                key={c.clip_id}
-                type="button"
-                onClick={() => onIndex(i)}
-                aria-current={i === index ? 'true' : undefined}
-                aria-label={`Clip ${i + 1}: ${c.title} (${st})`}
-                className="w-[118px] shrink-0 overflow-hidden rounded-[14px] border-2 text-left transition hover:-translate-y-0.5"
-                style={{ borderColor: border, background: 'var(--panel2)' }}
-              >
-                {c.thumbnail_url ? (
-                  <img
-                    src={apiUrl(c.thumbnail_url)}
-                    alt=""
-                    loading="lazy"
-                    className="aspect-[9/16] w-full object-cover"
-                  />
-                ) : (
-                  <span className="stage grid aspect-[9/16] w-full place-items-center" aria-hidden>
-                    <svg viewBox="0 0 24 24" className="h-6 w-6" fill="#3df0ab">
-                      <path d="M8 5.5v13l11-6.5z" />
-                    </svg>
-                  </span>
-                )}
-                <span className="block p-2">
-                  <span className="line-clamp-2 block text-[11.5px] font-semibold leading-snug">{c.title}</span>
-                  <span className="num mt-1 flex items-center justify-between text-[11px] text-ink-muted">
-                    <span className={scorePillClass(c.score * 100)}>{Math.round(c.score * 100)}</span>
-                    <span>{c.duration.toFixed(0)}s</span>
-                  </span>
+      {/* ── Pending queue (primary) + Approved side + Rejected ── */}
+      <div className="mt-5 grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+        <div className="min-w-0 space-y-5">
+          <section className="card p-5" aria-label="Pending review">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="card-head"><h2>Pending review</h2></div>
+              <span className="num rounded-full px-2.5 py-1 text-[11px] font-bold" style={{ background: 'rgba(245,184,76,.18)', color: 'var(--amber)' }}>
+                {pendingClips.length} awaiting your call
+              </span>
+              <span className="num ml-auto text-[11.5px] text-ink-muted">{job.clips.length} clips found · ranked by score</span>
+            </div>
+            {pendingClips.length > 0 ? (
+              <div className="mt-4 flex gap-3 overflow-x-auto pb-2">{pendingClips.map(clipCard)}</div>
+            ) : (
+              <p className="mt-4 text-sm text-ink-muted">Nothing pending — every clip has your decision. Approved clips are on the side panel.</p>
+            )}
+          </section>
+
+          {rejectedClips.length > 0 && (
+            <section className="card p-5" aria-label="Rejected clips">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="card-head"><h2>Rejected</h2></div>
+                <span className="num rounded-full px-2.5 py-1 text-[11px] font-bold" style={{ background: 'rgba(251,113,133,.15)', color: 'var(--rose)' }}>
+                  {rejectedClips.length}
                 </span>
-              </button>
-            )
-          })}
+                <span className="text-[11.5px] text-ink-muted">Click one to reopen it in the studio and change your mind.</span>
+              </div>
+              <div className="mt-4 flex gap-3 overflow-x-auto pb-2 opacity-80">{rejectedClips.map(clipCard)}</div>
+            </section>
+          )}
         </div>
-      </section>
+
+        {/* Approved side — its own panel, apart from the review queue */}
+        <aside
+          className="card p-5 xl:sticky xl:top-24"
+          aria-label="Approved clips"
+          style={{ borderColor: 'var(--em-line)', background: 'linear-gradient(180deg, var(--em-soft), transparent 55%)' }}
+        >
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="card-head"><h2>Approved side</h2></div>
+            <span className="num rounded-full px-2.5 py-1 text-[11px] font-bold" style={{ background: 'var(--em)', color: '#04150c' }}>
+              {approvedClips.length} approved
+            </span>
+          </div>
+          <p className="mt-2 text-[12px] leading-relaxed text-ink-muted">
+            Your yes-list, kept apart from pending. Download here, or send
+            them out from the Publish Queue — nothing publishes by itself.
+          </p>
+          {approvedClips.length > 0 ? (
+            <ul className="mt-4 space-y-2.5">
+              {approvedClips.map(({ c, i }) => (
+                <li
+                  key={c.clip_id}
+                  className="flex items-center gap-3 rounded-[14px] border p-2.5"
+                  style={{
+                    borderColor: i === index ? 'var(--em)' : 'var(--em-line)',
+                    background: 'var(--panel2)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onIndex(i)}
+                    aria-current={i === index ? 'true' : undefined}
+                    aria-label={`Open approved clip ${i + 1}: ${c.title}`}
+                    className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                  >
+                    {c.thumbnail_url ? (
+                      <img src={apiUrl(c.thumbnail_url)} alt="" loading="lazy" className="h-[64px] w-[36px] shrink-0 rounded-[8px] object-cover" />
+                    ) : (
+                      <span className="stage grid h-[64px] w-[36px] shrink-0 place-items-center rounded-[8px]" aria-hidden>
+                        <svg viewBox="0 0 24 24" className="h-4 w-4" fill="#3df0ab"><path d="M8 5.5v13l11-6.5z" /></svg>
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="line-clamp-2 block text-[12.5px] font-semibold leading-snug">{c.title}</span>
+                      <span className="num mt-1 block text-[11px] text-ink-muted">
+                        score {Math.round(c.score * 100)} · {c.duration.toFixed(0)}s
+                      </span>
+                    </span>
+                  </button>
+                  <a
+                    className="btn-secondary shrink-0 px-3"
+                    href={clipFileUrl(job.id, c.clip_id)}
+                    download={c.filename}
+                    aria-label={`Download approved clip: ${c.title}`}
+                  >
+                    Download
+                  </a>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-4 rounded-[14px] border border-dashed border-ink/15 px-4 py-5 text-center text-sm text-ink-muted">
+              No approved clips yet — approve one in the studio and it
+              lands here, on its own side.
+            </p>
+          )}
+          {onGoPublish && (
+            <button type="button" className="btn-primary mt-4 w-full" onClick={onGoPublish}>
+              Go to Publish Queue →
+            </button>
+          )}
+        </aside>
+      </div>
     </div>
   )
 }
@@ -1748,6 +1839,7 @@ interface Props {
   onOpenJob?: (job: Job) => void
   /** Merged Jobs & Review page: no back button, studio sits beside rail. */
   embedded?: boolean
+  onGoPublish?: () => void
 }
 
 /** Source card: embedded YouTube player (click-to-load over the thumbnail)
@@ -1818,7 +1910,7 @@ function SourceCard({ job }: { job: Job }) {
   )
 }
 
-export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false }: Props) {
+export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false, onGoPublish }: Props) {
   const [job, setJob] = useState<Job | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [publishPending, setPublishPending] = useState<string | null>(null)
@@ -2376,6 +2468,7 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false }
                 onTrim={handleTrim}
                 sourceCard={<SourceCard job={job} />}
                 onOpenJob={onOpenJob}
+                onGoPublish={onGoPublish}
               />
             </div>
           )}

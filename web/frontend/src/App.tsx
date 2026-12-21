@@ -378,7 +378,7 @@ export default function App() {
             )}
             {view.name === 'new' && <NewJob onCreated={openJob} />}
             {view.name === 'review' && (
-              <JobsReview key={view.jobId ?? 'queue'} initialJobId={view.jobId} />
+              <JobsReview key={view.jobId ?? 'queue'} initialJobId={view.jobId} onGoPublish={() => setView({ name: 'publish' })} />
             )}
             {view.name === 'monitors' && <Monitors onOpen={openJob} />}
             {view.name === 'insights' && <InsightsPage />}

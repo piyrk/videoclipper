@@ -9,7 +9,7 @@ import type { Job } from '../api'
    rail above studio and selecting a job scrolls to the studio.
    All job/clip behaviour lives in the two existing components —
    approval gate, trim, publish, reviewer unchanged. */
-export default function JobsReview({ initialJobId }: { initialJobId?: string }) {
+export default function JobsReview({ initialJobId, onGoPublish }: { initialJobId?: string; onGoPublish?: () => void }) {
   const [selectedId, setSelectedId] = useState<string | null>(initialJobId ?? null)
   const studioRef = useRef<HTMLDivElement>(null)
 
@@ -50,6 +50,7 @@ export default function JobsReview({ initialJobId }: { initialJobId?: string }) 
             embedded
             onBack={() => setSelectedId(null)}
             onOpenJob={open}
+            onGoPublish={onGoPublish}
           />
         ) : (
           <div className="empty-state">
