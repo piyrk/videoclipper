@@ -436,6 +436,8 @@ export function PublishQueuePage({ onOpenJob }: { onOpenJob: (job: Job) => void 
   const [jobs, setJobs] = useState<Job[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [publishingKey, setPublishingKey] = useState<string | null>(null)
+  const [publishedSearch, setPublishedSearch] = useState('')
+  const [publishedPlatform, setPublishedPlatform] = useState<'all' | PublishPlatform>('all')
 
   const refresh = useCallback(async () => {
     try {
@@ -492,17 +494,38 @@ export function PublishQueuePage({ onOpenJob }: { onOpenJob: (job: Job) => void 
   const pending = rows.filter((r) => r.kind === 'pending')
   const approved = rows.filter((r) => r.kind === 'approved')
 
-  const history: { job: Job; clip: Clip; platform: string; at: number }[] = []
+  const history: {
+    job: Job
+    clip: Clip
+    platform: PublishPlatform
+    at: number
+    url: string | null
+  }[] = []
   for (const job of jobs ?? []) {
     for (const clip of job.clips) {
-      for (const [platform, st] of Object.entries(clip.publish)) {
+      for (const { key: platform } of PLATFORMS) {
+        const st = clip.publish[platform]
         if (st.status === 'published' && st.published_at != null) {
-          history.push({ job, clip, platform, at: st.published_at })
+          history.push({ job, clip, platform, at: st.published_at, url: st.url })
         }
       }
     }
   }
   history.sort((a, b) => b.at - a.at)
+
+  // Published details: every published clip × platform, newest first,
+  // searchable by title/source and filterable by platform.
+  const publishedQuery = publishedSearch.trim().toLowerCase()
+  const publishedRows = history.filter(
+    (h) =>
+      (publishedPlatform === 'all' || h.platform === publishedPlatform) &&
+      (publishedQuery === '' ||
+        h.clip.title.toLowerCase().includes(publishedQuery) ||
+        (h.job.source_title || h.job.source).toLowerCase().includes(publishedQuery) ||
+        (h.job.source_channel || '').toLowerCase().includes(publishedQuery)),
+  )
+  const platformLabel = (p: PublishPlatform) =>
+    PLATFORMS.find(({ key }) => key === p)?.label ?? p
 
   // This week (Mon–Sun) from real publish timestamps.
   const monday = new Date()
@@ -545,6 +568,7 @@ export function PublishQueuePage({ onOpenJob }: { onOpenJob: (job: Job) => void 
       )}
 
       {jobs !== null && (
+        <>
         <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_400px]">
           <Reveal>
             <div className="card p-5 sm:p-6">
@@ -744,6 +768,145 @@ export function PublishQueuePage({ onOpenJob }: { onOpenJob: (job: Job) => void 
             </Reveal>
           </div>
         </div>
+
+        <Reveal delayMs={80}>
+          <div className="card mt-5 p-5 sm:p-6">
+            <div className="card-head">
+              <h2>Published details</h2>
+              <span className="sub">
+                {history.length} published ·{' '}
+                {history.filter((h) => h.platform === 'youtube').length} YouTube ·{' '}
+                {history.filter((h) => h.platform === 'instagram').length} Instagram
+              </span>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <input
+                type="search"
+                value={publishedSearch}
+                onChange={(e) => setPublishedSearch(e.target.value)}
+                placeholder="Search published title, source or channel…"
+                aria-label="Search published clips"
+                className="min-w-0 flex-1 rounded-xl border border-ink/10 bg-[var(--panel2)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--em-line)]"
+              />
+              {(
+                [
+                  ['all', 'All platforms'],
+                  ['youtube', 'YouTube Shorts'],
+                  ['instagram', 'Instagram Reels'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setPublishedPlatform(key)}
+                  aria-pressed={publishedPlatform === key}
+                  className={publishedPlatform === key ? 'btn-primary' : 'btn-secondary'}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {history.length === 0 ? (
+              <div className="empty-state mt-4">
+                Nothing published yet. Approve a clip, publish it from the
+                queue above, and its platform, date, link and stats will
+                be listed here.
+              </div>
+            ) : publishedRows.length === 0 ? (
+              <div className="empty-state mt-4">
+                No published clip matches this search/filter.
+              </div>
+            ) : (
+              <ul className="mt-4 space-y-2.5">
+                {publishedRows.map(({ job, clip, platform, at, url }) => (
+                  <li
+                    key={`pub-${job.id}-${clip.clip_id}-${platform}`}
+                    className="flex flex-wrap items-center gap-4 rounded-[14px] border border-ink/10 bg-[var(--panel2)] p-3.5"
+                  >
+                    {clip.thumbnail_url ? (
+                      <img
+                        src={apiUrl(clip.thumbnail_url)}
+                        alt=""
+                        loading="lazy"
+                        className="aspect-[9/16] w-12 shrink-0 rounded-lg object-cover"
+                      />
+                    ) : (
+                      <span
+                        className="stage flex aspect-[9/16] w-12 shrink-0 items-center justify-center rounded-lg"
+                        aria-hidden
+                      >
+                        <svg viewBox="0 0 24 24" className="ml-0.5 h-4 w-4" fill="#3df0ab">
+                          <path d="M8 5.5v13l11-6.5z" />
+                        </svg>
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => onOpenJob(job)}
+                        className="block max-w-full truncate text-left font-medium hover:underline"
+                        title="Open job"
+                      >
+                        {clip.title}
+                      </button>
+                      <span className="num mt-0.5 block truncate text-xs text-ink-muted">
+                        {job.source_title || job.source}
+                        {job.source_channel ? ` · ${job.source_channel}` : ''} ·{' '}
+                        {clip.duration.toFixed(0)}s · score {Math.round(clip.score * 100)}
+                      </span>
+                      <span className="mt-1.5 flex flex-wrap gap-1.5">
+                        <span className="pg-pill ok">{platformLabel(platform)}</span>
+                        <span className="pg-pill">
+                          {new Date(at * 1000).toLocaleString(undefined, {
+                            day: 'numeric',
+                            month: 'short',
+                            year: 'numeric',
+                            hour: 'numeric',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                        {platform === 'youtube' && clip.stats ? (
+                          <span className="pg-pill">
+                            {formatCount(clip.stats.views)} views
+                            {clip.stats.likes != null
+                              ? ` · ${formatCount(clip.stats.likes)} likes`
+                              : ''}
+                            {clip.stats.comments != null
+                              ? ` · ${formatCount(clip.stats.comments)} comments`
+                              : ''}
+                          </span>
+                        ) : (
+                          <span className="pg-pill">
+                            {platform === 'youtube'
+                              ? 'Stats not refreshed yet'
+                              : 'Stats not stored for Instagram'}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    {url ? (
+                      <a
+                        href={url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="btn-secondary shrink-0"
+                      >
+                        Open {platform === 'youtube' ? 'Short' : 'Reel'} ↗
+                      </a>
+                    ) : (
+                      <span className="pg-pill shrink-0">No link stored</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <p className="num mt-3 text-sm text-ink-muted">
+              Views/likes/comments are the stored YouTube stats from the
+              last refresh in the job — not live numbers.
+            </p>
+          </div>
+        </Reveal>
+        </>
       )}
     </section>
   )
