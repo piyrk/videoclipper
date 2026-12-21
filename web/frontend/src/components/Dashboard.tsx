@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { apiUrl, clipFileUrl, diagnostics, getInsights, listClients, listJobs, listMonitors } from '../api'
 import type { Diagnostic, Insights, Job } from '../api'
+import { PROMO_YOUTUBE, youtubeId } from '../promoVideo'
 
 /* Dashboard — ported 1:1 from the approved prototype
  * (clipper-factory-ui-prototype/dashboard.html): pure-black full-bleed
@@ -285,6 +286,60 @@ function SecHead({
       </h2>
       <p className="mt-3.5 max-w-[62ch] text-[#bcc9b8]">{lede}</p>
     </DashReveal>
+  )
+}
+
+/* Promo film: YouTube embed once Piyush uploads the promo and pastes
+ * the link (saved in this browser) or sets PROMO_YOUTUBE in
+ * src/promoVideo.ts. Until then an honest placeholder, no fake ID. */
+function PromoVideo() {
+  const [saved, setSaved] = useState(() => {
+    try { return localStorage.getItem('clipper-promo-youtube') || '' } catch { return '' }
+  })
+  const [draft, setDraft] = useState('')
+  const id = youtubeId(saved) || youtubeId(PROMO_YOUTUBE)
+  const save = () => {
+    const v = draft.trim()
+    if (!youtubeId(v)) return
+    try { localStorage.setItem('clipper-promo-youtube', v) } catch { /* private mode */ }
+    setSaved(v); setDraft('')
+  }
+  return (
+    <div className="overflow-hidden rounded-[14px] border border-[rgba(255,255,255,0.08)] bg-[#10130f]">
+      {id ? (
+        <div className="relative aspect-video w-full">
+          <iframe
+            className="absolute inset-0 h-full w-full"
+            src={`https://www.youtube-nocookie.com/embed/${id}?rel=0`}
+            title="Universal Clipper — promo film"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowFullScreen
+            loading="lazy"
+          />
+        </div>
+      ) : (
+        <div className="flex aspect-video w-full flex-col items-center justify-center gap-4 px-6 text-center">
+          <span aria-hidden className="flex h-16 w-16 items-center justify-center rounded-full bg-[#14d98c] text-[22px] text-[#04150c]">▶</span>
+          <p className="m-0 max-w-[46ch] text-[#bcc9b8]">
+            The Universal Clipper promo film will play here. Upload it to
+            YouTube, then paste the video link below.
+          </p>
+          <span className="flex w-full max-w-[520px] flex-wrap justify-center gap-2">
+            <input
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') save() }}
+              placeholder="Paste YouTube link or video ID"
+              className="min-w-0 flex-1 rounded-[8px] border border-[rgba(255,255,255,0.15)] bg-black/40 px-3.5 py-2.5 text-sm text-[#fbfbf4] outline-none focus:border-[#14d98c]"
+            />
+            <button type="button" onClick={save} disabled={!youtubeId(draft)}
+              className="rounded-[8px] bg-[#14d98c] px-4 py-2.5 text-sm font-semibold text-[#04150c] disabled:opacity-45">
+              Show video
+            </button>
+          </span>
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -1953,6 +2008,18 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview, onNavigat
         </div>
       </section>
 
+
+      {/* ── Promo film ───────────────────────────────────────────── */}
+      <section id="promo" className="pb-[88px] pt-2 max-[640px]:pb-[60px]">
+        <div className={WRAP}>
+          <SecHead
+            kicker="Watch the film"
+            title="Universal Clipper, in forty seconds"
+            lede="Podcast in, AI scores, you approve, it publishes — the whole factory in one short film."
+          />
+          <DashReveal><PromoVideo /></DashReveal>
+        </div>
+      </section>
 
       {/* ── Every room in the factory ────────────────────────────── */}
       <section id="rooms" className="pb-[88px] pt-2 max-[640px]:pb-[60px]">
