@@ -158,6 +158,41 @@ with backend._store_lock:
     _jobs[fab_id] = fab_job
     backend._save_jobs(_jobs)
 
+# ── Factory P0: mandatory human approval ────────────────────────────────────
+# A fresh clip is pending; publishing it must be refused by the BACKEND
+# (403), not just hidden in the UI. Rejected also refuses. Only an
+# explicit approve decision (persisted, timestamped) opens the gate.
+assert backend.JobOptions().model == "medium", "factory default model"
+assert backend._initial_max_parallel() == 1 or os.environ.get("CLIPPER_MAX_PARALLEL"), \
+    "one GPU-heavy worker by default"
+assert backend._restart_requeue_allowed({}) is True
+assert backend._restart_requeue_allowed({"restart_count": 1}) is False
+r = client.get(f"/api/jobs/{fab_id}")
+assert r.json()["clips"][0]["approval"] == {"status": "pending", "decided_at": None}
+r = client.post(f"/api/jobs/{fab_id}/clips/1/publish", json={"platform": "youtube"})
+print("POST publish pending clip ->", r.status_code)
+assert r.status_code == 403 and "not approved" in r.json()["detail"]
+r = client.post(f"/api/jobs/{fab_id}/clips/1/approval", json={"decision": "rejected"})
+assert r.status_code == 200
+_appr = r.json()["clips"][0]["approval"]
+assert _appr["status"] == "rejected" and _appr["decided_at"] > 0
+r = client.post(f"/api/jobs/{fab_id}/clips/1/publish", json={"platform": "youtube"})
+assert r.status_code == 403, "rejected clip must never publish"
+r = client.post(f"/api/jobs/{fab_id}/clips/approval",
+                json={"clip_ids": ["1"], "decision": "approved"})
+assert r.status_code == 200
+assert r.json()["clips"][0]["approval"]["status"] == "approved"
+# Trim invalidation: editing the rendered clip resets approval.
+backend._invalidate_clip_approval(fab_id, "1")
+r = client.get(f"/api/jobs/{fab_id}")
+assert r.json()["clips"][0]["approval"]["status"] == "pending"
+r = client.post(f"/api/jobs/{fab_id}/clips/1/approval", json={"decision": "approved"})
+assert r.status_code == 200
+# Health exposes GPU + worker state (values may be None without a GPU).
+_h = client.get("/api/health").json()
+assert "gpu" in _h and _h["workers"]["limit"] >= 1 and "queued" in _h["workers"]
+print("FACTORY P0 APPROVAL CHECKS PASSED")
+
 # Publish with NO uploader config in the repo root -> not_configured state
 # with a setup hint, never a 500, and the uploader is never run.
 assert not (backend.REPO_ROOT / "client_secrets.json").exists()
@@ -1843,6 +1878,10 @@ class _FakeProc6:
 # registry), so the stub patches that seam, not subprocess.run.
 _orig_run6 = backend._run_registered
 backend._run_registered = lambda *a, **kw: _FakeProc6()
+# Factory P0: even a direct _run_publish call re-validates approval.
+backend._run_publish(_pub6_id, "1", "youtube")
+assert _fb_rows_for(_pub6_id, "publish") == [], "unapproved publish must not run"
+backend._set_clip_approval(_pub6_id, ["1"], "approved")
 try:
     backend._run_publish(_pub6_id, "1", "youtube")
 finally:

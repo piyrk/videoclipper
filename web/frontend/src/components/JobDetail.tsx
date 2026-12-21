@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiUrl, clipFileUrl, deleteJob, generateText, getJob, publishClip, refreshStats, selectCandidates, trimClip, updateClipText } from '../api'
-import type { AgentVerdict, Candidate, CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
+import { apiUrl, bulkSetClipApproval, clipFileUrl, deleteJob, generateText, getJob, publishClip, refreshStats, selectCandidates, setClipApproval, trimClip, updateClipText } from '../api'
+import type { AgentVerdict, ApprovalStatus, Candidate, CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
 import Waveform from './Waveform'
@@ -151,13 +151,63 @@ function PublishControls({
   clip,
   pendingKey,
   onPublish,
+  onApproval,
 }: {
   clip: Clip
   pendingKey: string | null
   onPublish: (clipId: string, platform: PublishPlatform) => void
+  onApproval: (clipId: string, decision: ApprovalStatus) => void
 }) {
+  const approval = clip.approval?.status ?? 'pending'
   return (
     <div className="mt-3 border-t border-ink/10 pt-3">
+      {/* Factory P0: mandatory human approval. The backend enforces
+          it too — these buttons are the human's decision, and publish
+          stays disabled until the clip is approved. */}
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <span
+          className={
+            approval === 'approved'
+              ? 'rounded-full bg-brand-700 px-2.5 py-1 text-[11px] font-semibold text-white'
+              : approval === 'rejected'
+                ? 'rounded-full bg-red-700 px-2.5 py-1 text-[11px] font-semibold text-white'
+                : 'rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-800'
+          }
+        >
+          {approval === 'approved'
+            ? 'Approved ✓'
+            : approval === 'rejected'
+              ? 'Rejected'
+              : 'Awaiting your approval'}
+        </span>
+        {approval !== 'approved' && (
+          <button
+            type="button"
+            onClick={() => onApproval(clip.clip_id, 'approved')}
+            className="inline-flex min-h-[36px] items-center rounded-lg bg-brand-700 px-3 text-xs font-medium text-white transition hover:bg-brand-800"
+          >
+            Approve
+          </button>
+        )}
+        {approval !== 'rejected' && (
+          <button
+            type="button"
+            onClick={() => onApproval(clip.clip_id, 'rejected')}
+            className="inline-flex min-h-[36px] items-center rounded-lg border border-red-300 bg-white px-3 text-xs font-medium text-red-700 transition hover:bg-red-50"
+          >
+            Reject
+          </button>
+        )}
+        {approval !== 'pending' && (
+          <button
+            type="button"
+            onClick={() => onApproval(clip.clip_id, 'pending')}
+            className="inline-flex min-h-[36px] items-center rounded-lg border border-ink/15 bg-white px-3 text-xs font-medium text-ink transition hover:border-brand-700 hover:text-brand-700"
+          >
+            Reset
+          </button>
+        )}
+      </div>
       <div className="flex flex-wrap gap-2">
         {PUBLISH_PLATFORMS.map(({ key, label }) => {
           const st = clip.publish[key]
@@ -176,11 +226,13 @@ function PublishControls({
             )
           }
           const busy = st.status === 'publishing' || pendingKey === `${clip.clip_id}:${key}`
+          const blocked = approval !== 'approved'
           return (
             <button
               key={key}
               type="button"
-              disabled={busy}
+              disabled={busy || blocked}
+              title={blocked ? 'Approve this clip first — publishing needs your explicit approval' : undefined}
               onClick={() => onPublish(clip.clip_id, key)}
               className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-ink/15 bg-white px-3 text-xs font-medium text-ink transition hover:border-brand-700 hover:text-brand-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
@@ -743,6 +795,7 @@ function TheaterOverlay({
   textBusy,
   trimPending,
   onPublish,
+  onApproval,
   onSaveText,
   onTrim,
   onClose,
@@ -753,6 +806,7 @@ function TheaterOverlay({
   textBusy: boolean
   trimPending: string | null
   onPublish: (clipId: string, platform: PublishPlatform) => void
+  onApproval: (clipId: string, decision: ApprovalStatus) => void
   onSaveText: (
     clipId: string,
     text: { title: string; description: string; hashtags: string[] },
@@ -880,7 +934,7 @@ function TheaterOverlay({
             </a>
           )}
           <AiTextSection clip={clip} saving={textBusy} onSave={onSaveText} />
-          <PublishControls clip={clip} pendingKey={publishPending} onPublish={onPublish} />
+          <PublishControls clip={clip} pendingKey={publishPending} onPublish={onPublish} onApproval={onApproval} />
           <TrimControls clip={clip} pending={trimPending === clip.clip_id} onTrim={onTrim} />
         </div>
       </div>
@@ -1000,6 +1054,32 @@ export default function JobDetail({ jobId, onBack }: Props) {
     },
     [jobId],
   )
+
+  const handleApproval = useCallback(
+    async (clipId: string, decision: ApprovalStatus) => {
+      try {
+        setJob(await setClipApproval(jobId, clipId, decision))
+        setError(null)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Approval request failed')
+      }
+    },
+    [jobId],
+  )
+
+  const handleApproveAll = useCallback(async () => {
+    if (!job) return
+    const pending = job.clips
+      .filter((c) => (c.approval?.status ?? 'pending') === 'pending')
+      .map((c) => c.clip_id)
+    if (pending.length === 0) return
+    try {
+      setJob(await bulkSetClipApproval(jobId, pending, 'approved'))
+      setError(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Bulk approval failed')
+    }
+  }, [job, jobId])
 
   const handleGenerateText = useCallback(async () => {
     setTextBusy(true)
@@ -1344,6 +1424,28 @@ export default function JobDetail({ jobId, onBack }: Props) {
           )}
 
           {job.status === 'done' &&
+            job.clips.some((c) => (c.approval?.status ?? 'pending') === 'pending') && (
+              <div className="card surface-tint mt-4 flex flex-wrap items-center gap-3 p-4">
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium">Review &amp; approve</p>
+                  <p className="text-sm text-ink-muted">
+                    Publishing needs your explicit approval for every clip.
+                    Approve clips one by one on their cards, or approve all
+                    pending clips here.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => void handleApproveAll()}
+                >
+                  Approve all pending (
+                  {job.clips.filter((c) => (c.approval?.status ?? 'pending') === 'pending').length})
+                </button>
+              </div>
+            )}
+
+          {job.status === 'done' &&
             job.clips.some((c) => c.publish.youtube.status === 'published') && (
               <div className="card mt-4 p-4">
                 <div className="flex flex-wrap items-center gap-3">
@@ -1507,6 +1609,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
                     clip={clip}
                     pendingKey={publishPending}
                     onPublish={(clipId, platform) => void handlePublish(clipId, platform)}
+                    onApproval={(clipId, decision) => void handleApproval(clipId, decision)}
                   />
                   <TrimControls
                     clip={clip}
@@ -1526,6 +1629,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
               textBusy={textBusy}
               trimPending={trimPending}
               onPublish={(clipId, platform) => void handlePublish(clipId, platform)}
+              onApproval={(clipId, decision) => void handleApproval(clipId, decision)}
               onSaveText={(clipId, text) => void handleSaveText(clipId, text)}
               onTrim={(clipId, sd, ed) => void handleTrim(clipId, sd, ed)}
               onClose={() => setTheaterClipId(null)}

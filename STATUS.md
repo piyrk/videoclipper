@@ -211,3 +211,41 @@ with no warning.
 - Not verified on laptop: real Gemini verdict quality/taste with his
   key, pre-tick UX on a real review job, report card after real picks.
   Awaiting approval before push; nothing pushed.
+
+## Factory P0 — audit + approval/GPU/recovery (2026-12-21, sandbox, NOT pushed)
+
+Audit: `clipper-factory-audit-2026-12-21.md` in the goal files.
+Clone verified byte-for-byte vs GitHub main `fe7c2f3` before edits.
+
+- **Mandatory human approval, backend-enforced.** Every clip carries
+  `approval {status: pending|approved|rejected, decided_at}` (older
+  records default pending). `POST /api/jobs/{id}/clips/{clip}/approval`
+  and explicit bulk `POST /api/jobs/{id}/clips/approval` record the
+  human decision persistently with timestamp. `publish_clip` returns
+  403 for pending/rejected; `_run_publish` re-validates at upload
+  time. Trim re-render resets approval to pending. Agent/monitors/
+  auto paths never set approval. UI: approve/reject/reset + badge on
+  card and theater, publish disabled until approved, explicit
+  "Approve all pending" bulk button.
+- **One GPU-heavy worker by default.** `CLIPPER_MAX_PARALLEL` default
+  2 -> 1 (raising it is explicit opt-in).
+- **Default Whisper model medium** (backend options, upload fallback,
+  New Job UI); small remains the fallback; large-v3 never default.
+- **GPU/queue status.** `/api/health` adds `gpu {name, vram_used_gb,
+  vram_total_gb}` + `workers {active, limit, queued}`; diagnostics
+  GPU line shows name, used/total VRAM, workers, queued.
+- **Crash recovery.** A job running at backend restart is re-queued
+  once (`restart_count` guard), second interruption fails loudly.
+  Queued/review recovery unchanged.
+- Verification (sandbox, no GPU, not Windows): FACTORY P0 APPROVAL
+  CHECKS PASSED; Series 1-6 smoke sections PASSED; frontend
+  `npm run build` PASSED. Full smoke still stops at the PRE-EXISTING
+  Series 8 synthetic punch-in zoom assertion in this sandbox
+  (identical failure on unmodified main; later sections not reached
+  in a linear run). Real CUDA/Windows behaviour NOT verified here.
+- Laptop test after an approved push: `git pull` in aads, restart via
+  start-clipper.bat, open a finished job, confirm publish buttons are
+  disabled until Approve, approve one clip and publish (private),
+  trim an approved clip and confirm approval resets, check System
+  health GPU line, run one medium-model podcast job and confirm
+  `[Transcribe] Compute device: CUDA (float16)` in the backend log.

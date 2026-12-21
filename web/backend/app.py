@@ -86,7 +86,10 @@ MAX_UPLOAD_BYTES = 8 * 1024 ** 3
 class JobOptions(BaseModel):
     num_clips: int = Field(default=7, ge=1, le=25)
     language: Optional[str] = Field(default=None, description="en, hi, or null for auto-detect")
-    model: str = Field(default="base", pattern="^(tiny|base|small|medium|large-v3)$")
+    # Factory default: medium is the quality model that fits the
+    # 4 GB RTX 3050; small is the fallback; large-v3 is never the
+    # default on this GPU (VRAM guard warns when it is picked).
+    model: str = Field(default="medium", pattern="^(tiny|base|small|medium|large-v3)$")
     # Series 2 caption look — the defaults reproduce pre-Series-2 renders.
     caption_template: str = Field(default="classic", pattern="^(classic|bold|minimal)$")
     brand_color: Optional[str] = Field(
@@ -186,6 +189,29 @@ class PublishState(BaseModel):
     error: Optional[str] = None
     message: Optional[str] = None  # setup hint when status == "not_configured"
     published_at: Optional[float] = None
+
+
+class ApprovalState(BaseModel):
+    """Factory P0: mandatory human approval, enforced by the backend.
+
+    status: pending (default, incl. clips from older records) |
+    approved | rejected. Only an explicit human decision endpoint
+    changes it — the reviewer agent, monitors and auto mode never
+    touch it. Publishing requires status == "approved"; a trim
+    re-render resets it to pending (the approved artefact changed).
+    decided_at is the epoch time of the human decision."""
+    status: str = "pending"
+    decided_at: Optional[float] = None
+
+
+class ApprovalRequest(BaseModel):
+    decision: str = Field(pattern="^(approved|rejected|pending)$")
+
+
+class BulkApprovalRequest(BaseModel):
+    # Bulk approval exists only as this explicit user-triggered call.
+    clip_ids: list[str] = Field(min_length=1)
+    decision: str = Field(pattern="^(approved|rejected|pending)$")
 
 
 class ClipStats(BaseModel):
@@ -302,6 +328,8 @@ class ClipOut(BaseModel):
     # Series 5: scene tags of this clip's source candidate (auto mode
     # tags the final clips after the run; null when untagged).
     tags: Optional[CandidateTags] = None
+    # Factory P0: human approval state (pending until the user decides).
+    approval: ApprovalState = ApprovalState()
 
 
 class JobOut(BaseModel):
@@ -683,6 +711,7 @@ def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
         # Series 2 states get the same treatment: always present, always
         # fully shaped, whatever the stored record happens to hold.
         clip["ai_text"] = clip.get("ai_text") or AiTextState().model_dump()
+        clip["approval"] = clip.get("approval") or ApprovalState().model_dump()
         clip["trim"] = clip.get("trim") or TrimState().model_dump()
         clip["stats"] = clip.get("stats") or None
         # Series 5: scene tags ride along when present.
@@ -705,10 +734,13 @@ _job_queue: "Queue[str]" = Queue()
 
 
 def _initial_max_parallel() -> int:
+    # Factory P0: ONE GPU-heavy job at a time by default — two Whisper
+    # medium loads collide on the 4 GB RTX 3050. Raising the pool is
+    # an explicit opt-in via CLIPPER_MAX_PARALLEL.
     try:
-        return max(1, int(os.environ.get("CLIPPER_MAX_PARALLEL", "2")))
+        return max(1, int(os.environ.get("CLIPPER_MAX_PARALLEL", "1")))
     except ValueError:
-        return 2
+        return 1
 
 
 # The pool gate: a dispatcher thread hands queued jobs to per-job threads,
@@ -2621,6 +2653,11 @@ _dispatcher = threading.Thread(target=_dispatcher_loop, daemon=True,
                                name="pipeline-dispatcher")
 _dispatcher.start()
 
+def _restart_requeue_allowed(job: dict) -> bool:
+    """Factory P0: a restart-interrupted job may be re-queued once."""
+    return int(job.get("restart_count") or 0) < 1
+
+
 # On API restart, jobs left mid-flight can never finish (their subprocess is
 # gone) — mark them failed so the UI doesn't spin forever. Queued jobs are
 # re-queued. One exception: a review-mode job whose pipeline already wrote
@@ -2637,8 +2674,17 @@ with _store_lock:
         if _is_recoverable_review_job(_job):
             _recover_review_ids.append(_job["id"])
         elif _job["status"] == "running":
-            _job.update(status="failed", step=None,
-                        error="Backend restarted while the job was running.")
+            # Factory P0 crash recovery: a job interrupted by a
+            # backend restart is re-queued ONCE (restart_count guards
+            # against a crash loop); a second interruption fails it
+            # loudly instead of spinning forever.
+            if _restart_requeue_allowed(_job):
+                _job.update(status="queued", step=None, error=None,
+                            restart_count=int(_job.get("restart_count") or 0) + 1)
+                _job_queue.put(_job["id"])
+            else:
+                _job.update(status="failed", step=None,
+                            error="Backend restarted while the job was running.")
             _changed = True
         elif _job["status"] == "queued":
             _job_queue.put(_job["id"])
@@ -2801,11 +2847,39 @@ def _gpu_vram_gb() -> float | None:
     return gb
 
 
+def _gpu_status() -> dict:
+    """Live GPU name + VRAM used/total via nvidia-smi (Factory P0).
+    All fields None when no NVIDIA GPU/tool is present — detection
+    failure must never break health/diagnostics."""
+    status = {"name": None, "vram_used_gb": None,
+              "vram_total_gb": _gpu_vram_gb()}
+    try:
+        out = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=name,memory.used,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10)
+        line = out.stdout.strip().splitlines()[0]
+        name, used, total = [part.strip() for part in line.split(",")]
+        status["name"] = name or None
+        status["vram_used_gb"] = round(float(used) / 1024, 2)
+        status["vram_total_gb"] = round(float(total) / 1024, 1)
+    except Exception:
+        pass
+    return status
+
+
 @app.get("/api/health")
 def health() -> dict:
+    gpu = _gpu_status()
     return {"status": "ok", "pipeline_script": str(PIPELINE_SCRIPT),
             "pipeline_present": PIPELINE_SCRIPT.exists(),
-            "gpu_vram_gb": _gpu_vram_gb()}
+            "gpu_vram_gb": gpu["vram_total_gb"],
+            "gpu": gpu,
+            # Factory P0: one GPU-heavy worker by default; expose the
+            # pool/queue state so the UI can show what is running.
+            "workers": {"active": _pool_active, "limit": _pool_limit,
+                        "queued": _job_queue.qsize()}}
 
 
 @app.get("/api/diagnostics")
@@ -2830,10 +2904,17 @@ def diagnostics() -> list[dict]:
         devices = ctranslate2.get_cuda_device_count()
     except Exception:
         devices = 0
-    vram_gb = _gpu_vram_gb()
+    gpu = _gpu_status()
+    vram_gb = gpu["vram_total_gb"]
     gpu_detail = f"{devices} CUDA devices"
+    if gpu["name"]:
+        gpu_detail = f"{gpu['name']} \u00b7 {gpu_detail}"
     if vram_gb is not None:
         gpu_detail += f" \u00b7 {vram_gb:.1f} GB VRAM"
+        if gpu["vram_used_gb"] is not None:
+            gpu_detail += f" ({gpu['vram_used_gb']:.1f} GB used)"
+    gpu_detail += (f" \u00b7 workers {_pool_active}/{_pool_limit}"
+                   f" \u00b7 queued {_job_queue.qsize()}")
     check("GPU / CUDA", devices, gpu_detail,
           "Use CPU or install the NVIDIA driver, CUDA runtime and faster-whisper. Check nvidia-smi and restart.")
     # Extra machine-readable field for the New Job VRAM guard; the health
@@ -3006,7 +3087,7 @@ async def create_job(request: Request) -> JobOut:
                 options = JobOptions(
                     num_clips=form.get("num_clips", 7),
                     language=form.get("language") or None,
-                    model=str(form.get("model", "base")),
+                    model=str(form.get("model", "medium")),
                     caption_template=str(form.get("caption_template", "classic")),
                     brand_color=(str(form["brand_color"]) if form.get("brand_color") else None),
                     use_insights=str(form.get("use_insights", "")).lower()
@@ -3189,6 +3270,39 @@ def _update_clip_ai_text(job_id: str, clip_id: str, state: dict) -> Optional[dic
     return _update_clip(job_id, clip_id, ai_text=state)
 
 
+# ── Factory P0: mandatory human approval ─────────────────────────────────────
+def _clip_approval_status(clip: dict) -> str:
+    return (clip.get("approval") or {}).get("status") or "pending"
+
+
+def _set_clip_approval(job_id: str, clip_ids: list, decision: str) -> Optional[dict]:
+    """Record the human's decision for one or more clips, persistently,
+    with a timestamp. Returns the job, or None when job/clip missing.
+    Only the approval endpoints call this — never the agent, monitors
+    or any automatic path."""
+    with _store_lock:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            return None
+        by_id = {c["clip_id"]: c for c in job.get("clips", [])}
+        if any(cid not in by_id for cid in clip_ids):
+            return None
+        state = {"status": decision,
+                 "decided_at": time.time() if decision != "pending" else None}
+        for cid in clip_ids:
+            by_id[cid]["approval"] = dict(state)
+        _save_jobs(jobs)
+        return job
+
+
+def _invalidate_clip_approval(job_id: str, clip_id: str) -> None:
+    """A trim re-render changes the artefact the human approved, so the
+    approval no longer applies: back to pending until re-approved."""
+    _update_clip(job_id, clip_id,
+                 approval={"status": "pending", "decided_at": None})
+
+
 # ── AI text generation (Series 2) ────────────────────────────────────────────
 def _clip_transcript_excerpt(job_id: str, clip: dict) -> str:
     """The words actually spoken inside the clip's range, from the
@@ -3332,6 +3446,12 @@ def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
     clip = next((c for c in (job or {}).get("clips", []) if c["clip_id"] == clip_id), None)
     if job is None or clip is None:
         return
+    # Factory P0: re-validate approval at upload time, independently
+    # of the endpoint check (approval may have been revoked, or the
+    # clip trimmed, between the click and this thread starting).
+    if _clip_approval_status(clip) != "approved":
+        finish(error="Publish blocked: clip is not approved.")
+        return
     clip_path = OUTPUTS_DIR / job_id / clip["filename"]
     if not clip_path.exists():
         finish(error="Clip file is missing on disk")
@@ -3387,6 +3507,29 @@ def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
         finish(error=_publish_error_tail(output))
 
 
+@app.post("/api/jobs/{job_id}/clips/{clip_id}/approval",
+          response_model=JobOut)
+def set_clip_approval(job_id: str, clip_id: str,
+                      payload: ApprovalRequest) -> JobOut:
+    """Record the human's approve/reject decision for one clip.
+    Publishing requires 'approved' (enforced in publish_clip and
+    again in _run_publish)."""
+    job = _set_clip_approval(job_id, [clip_id], payload.decision)
+    if job is None:
+        raise HTTPException(404, "Job or clip not found")
+    return _job_out(job)
+
+
+@app.post("/api/jobs/{job_id}/clips/approval", response_model=JobOut)
+def bulk_set_clip_approval(job_id: str,
+                           payload: BulkApprovalRequest) -> JobOut:
+    """Bulk approve/reject — only ever this explicit user call."""
+    job = _set_clip_approval(job_id, payload.clip_ids, payload.decision)
+    if job is None:
+        raise HTTPException(404, "Job or clip not found")
+    return _job_out(job)
+
+
 @app.post("/api/jobs/{job_id}/clips/{clip_id}/publish",
           response_model=JobOut, status_code=202)
 def publish_clip(job_id: str, clip_id: str, payload: PublishRequest) -> JobOut:
@@ -3403,6 +3546,16 @@ def publish_clip(job_id: str, clip_id: str, payload: PublishRequest) -> JobOut:
     if clip is None:
         raise HTTPException(404, "Clip not found")
     platform = payload.platform
+
+    # Factory P0: backend-enforced human approval. The UI button is
+    # not the security boundary — this check is. Rejected and
+    # unreviewed (pending) clips cannot publish, full stop.
+    approval = _clip_approval_status(clip)
+    if approval != "approved":
+        raise HTTPException(
+            403, f"Clip is not approved for publishing (approval: "
+                 f"{approval}). Approve it first — publishing always "
+                 f"needs explicit human approval.")
 
     current = (clip.get("publish") or {}).get(platform) or {}
     if current.get("status") == "publishing":
@@ -3661,6 +3814,8 @@ def trim_clip(job_id: str, clip_id: str, payload: TrimRequest) -> JobOut:
     if new_end - new_start < 1.0:
         raise HTTPException(422, "The trimmed clip would be shorter than 1 second.")
     _update_clip(job_id, clip_id, trim={"status": "rendering", "error": None})
+    # Factory P0: editing the rendered clip invalidates its approval.
+    _invalidate_clip_approval(job_id, clip_id)
     threading.Thread(target=_run_trim, args=(job_id, clip_id, new_start, new_end),
                      daemon=True, name=f"trim-{job_id}-{clip_id}").start()
     return _job_out(_get_job(job_id) or job)

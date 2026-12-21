@@ -25,7 +25,7 @@ export default function NewJob({ onCreated }: Props) {
   const [url, setUrl] = useState('')
   const [file, setFile] = useState<File | null>(null)
   const [numClips, setNumClips] = useState(7)
-  const [model, setModel] = useState('base')
+  const [model, setModel] = useState('medium')
   const [language, setLanguage] = useState('')
   const [captionTemplate, setCaptionTemplate] = useState('classic')
   const [brandColor, setBrandColor] = useState('#ffff00')

@@ -179,6 +179,13 @@ export interface PublishState {
   published_at: number | null
 }
 
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
+
+export interface ApprovalState {
+  status: ApprovalStatus
+  decided_at: number | null
+}
+
 export interface Clip {
   clip_id: string
   title: string
@@ -199,6 +206,8 @@ export interface Clip {
   stats: ClipStats | null
   /** Series 5: scene tags of this clip's source candidate, else null. */
   tags: CandidateTags | null
+  /** Factory P0: human approval — publishing requires 'approved'. */
+  approval: ApprovalState
 }
 
 export interface Job {
@@ -436,6 +445,32 @@ export function trimClip(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(deltas),
+  })
+}
+
+/** Record the human approve/reject decision for one clip. */
+export function setClipApproval(
+  jobId: string,
+  clipId: string,
+  decision: ApprovalStatus,
+): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/clips/${clipId}/approval`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ decision }),
+  })
+}
+
+/** Bulk approve/reject — only ever an explicit user click. */
+export function bulkSetClipApproval(
+  jobId: string,
+  clipIds: string[],
+  decision: ApprovalStatus,
+): Promise<Job> {
+  return request<Job>(`/api/jobs/${jobId}/clips/approval`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ clip_ids: clipIds, decision }),
   })
 }
 
