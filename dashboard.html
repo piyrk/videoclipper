@@ -333,6 +333,71 @@ html{scroll-behavior:auto}
 .gate-state b{color:var(--gold)}
 .btn-primary{box-shadow:0 8px 24px rgba(20,217,140,.18)}
 .sec-head .kicker{color:var(--gold)}
+
+/* mobile scroll-driven steps: sticky compact stage, scroll advances 1..7 */
+.render-spec>div{border:1px solid var(--line);border-radius:10px;padding:14px;background:var(--panel)}
+.render-spec .v,.render-spec .k{border:none;padding:0;background:none}
+@media (max-width:1020px) and (min-height:620px){
+.scroll-story{height:460vh;padding:0}
+.scroll-pin{position:sticky;top:60px;height:calc(100dvh - 60px);display:flex;flex-direction:column;padding-top:14px;padding-bottom:14px;overflow:hidden}
+.scroll-story .sec-head{margin-bottom:10px}
+.scroll-story .sec-head h2{font-size:clamp(23px,6vw,32px)}
+.scroll-story .lede{margin-top:6px;font-size:13.5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.scroll-story .flow{display:flex;flex-direction:column;gap:12px;flex:1;min-height:0}
+.scroll-story .steps{display:flex;justify-content:space-between;flex:none}
+.scroll-story .steps::before{left:24px;right:24px;top:15px;bottom:auto;width:auto;height:1px}
+.scroll-story .steps::after{left:24px;top:15px;width:calc((100% - 48px)*var(--flow-p,0));height:1px;transition:width .5s var(--ease)}
+.scroll-story .step{flex:1;min-width:0}
+.scroll-story .step button{flex-direction:column;align-items:center;gap:5px;padding:0 1px;width:100%}
+.scroll-story .step .n{width:31px;height:31px}
+.scroll-story .step.active .n{transform:scale(1.14);box-shadow:0 0 0 5px rgba(20,217,140,.14)}
+.scroll-story .step .t{font-size:10px;line-height:1.15;text-align:center;height:23px;overflow:hidden}
+.scroll-story .step .d{display:none}
+.scroll-story .flow>div{display:flex;flex-direction:column;flex:1;min-height:0}
+.scroll-story .step-panel{position:static;flex:1;min-height:0;overflow:hidden;padding:20px}
+.scroll-story .step-panel h3{font-size:23px}
+.scroll-story .step-panel p{font-size:14px;line-height:1.48;margin-top:8px}
+.scroll-story .panel-demo{margin-top:16px;padding:14px}
+.scroll-story .flow-controls{margin-top:10px;flex:none}
+.scroll-story .auto-note{order:-1;flex-basis:100%;text-align:center;font-size:11.5px}
+.scroll-story .wave{height:38px}
+.scroll-story .moment{padding:9px 12px;gap:10px}
+.scroll-story .transcript-lines{gap:5px;font-size:13px}
+.scroll-story .big-check .ring{width:46px;height:46px}
+}
+@media (max-width:1020px) and (max-height:740px){
+.scroll-story .lede{display:none}
+.scroll-story .step-panel{padding:16px}
+.scroll-story .step-panel h3{font-size:21px}
+.scroll-story .panel-demo{margin-top:12px;padding:12px}
+.scroll-story .auto-note{display:none}
+}
+@media (max-width:640px){
+.render-spec{grid-template-columns:1fr 1fr;gap:8px}
+.render-spec>div{padding:10px 12px;min-height:0}
+.render-spec .v{font-size:17px;white-space:nowrap}
+.render-spec .k{font-size:11px;white-space:nowrap}
+.render-spec>div:last-child{grid-column:span 2}
+.moment .tag{display:none}
+.url-bar{padding:9px 11px;font-size:12.5px}
+}
+.panel-fade .panel-demo>*{animation:demoIn .45s var(--ease) both}
+.panel-fade .panel-demo>*:nth-child(2){animation-delay:.06s}
+.panel-fade .panel-kicker{animation:demoIn .35s var(--ease) both}
+@keyframes demoIn{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){
+.scroll-story{height:auto!important;padding:60px 0!important}
+.scroll-pin{position:static!important;height:auto!important;display:block!important;overflow:visible!important}
+.scroll-story .flow{display:grid!important}
+.scroll-story .steps{display:block!important}
+.scroll-story .steps::before{left:15px;right:auto;top:18px;bottom:18px;width:1px;height:auto}
+.scroll-story .steps::after{left:15px;top:18px;width:1px;height:var(--flow-h,0%)}
+.scroll-story .step button{flex-direction:row;align-items:flex-start;padding:13px 10px 13px 0}
+.scroll-story .step .t{font-size:15px;height:auto;text-align:left}
+.scroll-story .step .d{display:block}
+.scroll-story .step-panel{overflow:visible}
+.panel-fade .panel-demo>*,.panel-fade .panel-kicker{animation:none}
+}
 </style>
 </head>
 <body>
@@ -668,6 +733,7 @@ function show(i){
     el.classList.toggle('done', j<current);
   });
   stepsEl.style.setProperty('--flow-h', (current/(STEPS.length-1)*92)+'%');
+  stepsEl.style.setProperty('--flow-p', String(current/(STEPS.length-1)));
   panel.innerHTML = '<div class="panel-fade"><p class="panel-kicker">'+s.k+'</p><h3>'+s.h+'</h3><p>'+s.p+'</p><div class="panel-demo">'+s.demo+'</div></div>';
   $('stepPrev').disabled = current===0;
   $('stepNext').textContent = current===STEPS.length-1 ? 'Back to start' : 'Next step';
@@ -688,7 +754,7 @@ show(0);
 if(auto){
   autoTimer = setInterval(function(){
     if(document.hidden) return;
-    var st=$('how'); if(st && window.innerWidth>1020 && window.innerHeight>=720) return; /* pinned: scroll drives steps, autoplay would fight it */
+    var st=$('how'); if(st && ((window.innerWidth>1020 && window.innerHeight>=720)||(window.innerWidth<=1020 && window.innerHeight>=620))) return; /* scroll drives steps on desktop + mobile, autoplay would fight it */
     show(current===STEPS.length-1 ? 0 : current+1);
   }, 4200);
 } else {
@@ -796,7 +862,8 @@ DAYS.forEach(function(d,i){
       story=$('how'), ticking=false, lastY=window.scrollY||0, tickerX=0, tickerV=0;
   var cssTimeline = window.CSS && CSS.supports && CSS.supports('animation-timeline: scroll()');
   function pinned(){
-    return !reduced && window.innerWidth>1020 && window.innerHeight>=720;
+    return !reduced && ((window.innerWidth>1020 && window.innerHeight>=720) ||
+      (window.innerWidth<=1020 && window.innerHeight>=620));
   }
   function storyProgress(){
     if(!story) return null;
@@ -852,7 +919,12 @@ DAYS.forEach(function(d,i){
   }
   function onScroll(){ if(!ticking){ ticking=true; requestAnimationFrame(update); } }
   window.addEventListener('scroll',onScroll,{passive:true});
-  window.addEventListener('resize',onScroll);
+  var lastPinned=pinned();
+  window.addEventListener('resize',function(){
+    var now=pinned();
+    if(now!==lastPinned){ lastPinned=now; scrollIdx=null; }
+    onScroll();
+  });
   update();
   if(ticker && !reduced){
     (function loop(){
