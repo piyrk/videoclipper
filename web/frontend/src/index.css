@@ -442,24 +442,11 @@ html:not(.dark) .brand-name { background: linear-gradient(100deg, var(--ink) 60%
 
 /* ── Mobile (prototype breakpoints) ───────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
-  .dash-panel-fade, .dash-panel-fade .dash-panel-demo > *,
-  .dash-panel-fade .dash-panel-kicker, .vram-bar i { animation: none !important; }
-  /* Prototype reduced-motion story: no pin, steps back to a vertical
-     list (rail vertical, row buttons, full title + description). */
-  .dash-story { height: auto !important; padding: 60px 0 !important; }
-  .dash-pin { position: static !important; height: auto !important; display: block !important; overflow: visible !important; }
-  .dash-flow { display: grid !important; }
-  .dash-steps { display: block !important; }
-  .dash-steps .dash-rail { left: 15px !important; right: auto !important; top: 18px !important; bottom: 18px !important; width: 1px !important; height: auto !important; }
-  .dash-steps .dash-rail-fill { left: 15px !important; top: 18px !important; width: 1px !important; height: var(--flow-h) !important; }
-  .dash-step-btn { flex-direction: row !important; align-items: flex-start !important; padding: 13px 10px 13px 0 !important; }
-  .dash-step-t { font-size: 15px !important; height: auto !important; text-align: left !important; }
-  .dash-step-d { display: block !important; }
-  .dash-panel-wrap { display: block !important; }
-  .dash-panel { overflow: visible !important; }
-  .dash-sechead-wrap > div { margin-bottom: 40px !important; }
-  .dash-sechead-wrap h2 { font-size: clamp(28px, 3.6vw, 40px) !important; }
-  .dash-sechead-wrap p:last-child { display: block !important; }
+  /* Dashboard story stays scroll-driven even when the OS reports
+     reduced motion (Windows animation-effects off): scrolling is
+     user-driven. Autoplay/parallax are gated in JS instead. */
+  .dash-panel-fade { animation-duration: .38s !important; animation-iteration-count: 1 !important; }
+  .dash-rail-fill, .dash-step-btn, .dash-step-btn * { transition-duration: .3s !important; }
 }
 
 @media (max-width: 760px) {

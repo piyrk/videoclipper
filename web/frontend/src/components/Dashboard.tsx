@@ -561,6 +561,8 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
   const stageRef = useRef<HTMLDivElement>(null)
   const tickerRef = useRef<HTMLDivElement>(null)
   const progressRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const railRef = useRef<HTMLSpanElement>(null)
   const bleedMlRef = useRef(0)
   const scrollIdxRef = useRef<number | null>(null)
   const stepRef = useRef(0)
@@ -640,9 +642,8 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
   }, [])
 
   const isPinned = () =>
-    !reduced &&
-    ((window.innerWidth > 1020 && window.innerHeight >= 560) ||
-      (window.innerWidth <= 1020 && window.innerHeight >= 620))
+    (window.innerWidth > 1020 && window.innerHeight >= 560) ||
+    (window.innerWidth <= 1020 && window.innerHeight >= 620)
 
   /* Scroll engine: progress bar, hero parallax, ticker velocity and
    * the pinned How-it-works steps (7 equal segments + hysteresis). */
@@ -667,9 +668,9 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
         if (stageRef.current) {
           stageRef.current.style.transform = `translateY(${hp * 34}px) scale(${1 - hp * 0.025})`
         }
-        const track = tickerRef.current as (HTMLDivElement & { _v?: number }) | null
-        if (track) track._v = (track._v ?? 0) + Math.max(-14, Math.min(14, (y - lastY) * 0.08))
       }
+      const track = tickerRef.current as (HTMLDivElement & { _v?: number }) | null
+      if (track) track._v = (track._v ?? 0) + Math.max(-14, Math.min(14, (y - lastY) * 0.08))
       lastY = y
       if (isPinned() && storyRef.current) {
         const r = storyRef.current.getBoundingClientRect()
@@ -686,6 +687,19 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
           }
           scrollIdxRef.current = idx
           if (idx !== stepRef.current) setStep(idx)
+          // Continuous prototype motion: panel slides/scales/fades with
+          // scroll progress inside the segment, rail fills smoothly.
+          const segP = Math.max(0, Math.min(1, p * STEPS.length - idx))
+          if (panelRef.current) {
+            const d = segP - 0.5
+            panelRef.current.style.transform = `translateY(${(-d * 26).toFixed(1)}px) scale(${(1 - Math.abs(d) * 0.035).toFixed(3)})`
+            panelRef.current.style.opacity = String(1 - Math.abs(d) * 0.55)
+          }
+          if (railRef.current) {
+            const fill = Math.max(0, Math.min(1, (idx + segP) / (STEPS.length - 1)))
+            if (window.innerWidth > 1020) railRef.current.style.height = `${fill * 92}%`
+            else railRef.current.style.width = `calc((100% - 48px) * ${fill})`
+          }
         }
       }
     }
@@ -716,14 +730,13 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
 
   /* Ticker drift (scroll velocity feeds it, as in the prototype). */
   useEffect(() => {
-    if (reduced) return
     let raf = 0
     let x = 0
     const loop = () => {
       const track = tickerRef.current as (HTMLDivElement & { _v?: number }) | null
       if (track) {
         track._v = (track._v ?? 0) * 0.94
-        x -= 0.45 + track._v
+        x -= 0.65 + track._v
         const half = track.scrollWidth / 2
         if (half > 0) {
           if (-x >= half) x += half
@@ -735,7 +748,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
     }
     raf = requestAnimationFrame(loop)
     return () => cancelAnimationFrame(raf)
-  }, [reduced])
+  }, [])
 
   /* Step autoplay — only when the story is NOT scroll-pinned. */
   useEffect(() => {
@@ -1333,16 +1346,12 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
         id="how"
         ref={storyRef}
         className={
-          reduced
-            ? 'dash-story py-[60px]'
-            : 'py-[88px] max-[640px]:py-[60px] min-[1021px]:[@media(min-height:560px)]:h-[320vh] min-[1021px]:[@media(min-height:560px)]:py-0 max-[1020px]:[@media(min-height:620px)]:h-[460vh] max-[1020px]:[@media(min-height:620px)]:py-0'
+          'py-[88px] max-[640px]:py-[60px] min-[1021px]:[@media(min-height:560px)]:h-[320vh] min-[1021px]:[@media(min-height:560px)]:py-0 max-[1020px]:[@media(min-height:620px)]:h-[460vh] max-[1020px]:[@media(min-height:620px)]:py-0'
         }
       >
         <div
           className={
-            reduced
-              ? `${WRAP} dash-pin`
-              : `${WRAP} min-[1021px]:[@media(min-height:560px)]:sticky min-[1021px]:[@media(min-height:560px)]:top-[var(--dash-nav)] min-[1021px]:[@media(min-height:560px)]:flex min-[1021px]:[@media(min-height:560px)]:min-h-[calc(100dvh_-_var(--dash-nav))] min-[1021px]:[@media(min-height:560px)]:flex-col min-[1021px]:[@media(min-height:560px)]:justify-center min-[1021px]:[@media(min-height:560px)]:pb-[18px] min-[1021px]:[@media(min-height:560px)]:pt-[18px] max-[1020px]:[@media(min-height:620px)]:sticky max-[1020px]:[@media(min-height:620px)]:top-[var(--dash-nav)] max-[1020px]:[@media(min-height:620px)]:flex max-[1020px]:[@media(min-height:620px)]:h-[calc(100dvh_-_var(--dash-nav))] max-[1020px]:[@media(min-height:620px)]:flex-col max-[1020px]:[@media(min-height:620px)]:overflow-hidden max-[1020px]:[@media(min-height:620px)]:pb-3.5 max-[1020px]:[@media(min-height:620px)]:pt-3.5`
+            `${WRAP} min-[1021px]:[@media(min-height:560px)]:sticky min-[1021px]:[@media(min-height:560px)]:top-[var(--dash-nav)] min-[1021px]:[@media(min-height:560px)]:flex min-[1021px]:[@media(min-height:560px)]:min-h-[calc(100dvh_-_var(--dash-nav))] min-[1021px]:[@media(min-height:560px)]:flex-col min-[1021px]:[@media(min-height:560px)]:justify-center min-[1021px]:[@media(min-height:560px)]:pb-[18px] min-[1021px]:[@media(min-height:560px)]:pt-[18px] max-[1020px]:[@media(min-height:620px)]:sticky max-[1020px]:[@media(min-height:620px)]:top-[var(--dash-nav)] max-[1020px]:[@media(min-height:620px)]:flex max-[1020px]:[@media(min-height:620px)]:h-[calc(100dvh_-_var(--dash-nav))] max-[1020px]:[@media(min-height:620px)]:flex-col max-[1020px]:[@media(min-height:620px)]:overflow-hidden max-[1020px]:[@media(min-height:620px)]:pb-3.5 max-[1020px]:[@media(min-height:620px)]:pt-3.5`
           }
         >
           <div className="dash-sechead-wrap min-[1021px]:[@media(min-height:560px)]:[&>div]:mb-[18px] min-[1021px]:[@media(max-height:719px)]:[&_p:last-child]:hidden min-[1021px]:[@media(max-height:719px)]:[&_h2]:text-[30px] max-[1020px]:[@media(min-height:620px)]:[&>div]:mb-2.5 max-[1020px]:[@media(min-height:620px)]:[&_h2]:text-[clamp(23px,6vw,32px)] max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:mt-1.5 max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:line-clamp-2 max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:text-[13.5px] max-[1020px]:[@media(max-height:740px)]:[&_p:last-child]:hidden">
@@ -1361,6 +1370,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
                 style={{ background: LINE2 }}
               />
               <span
+                ref={railRef}
                 aria-hidden
                 className="dash-rail-fill absolute left-[15px] top-[18px] h-[var(--flow-h)] w-px bg-[#14d98c] max-[1020px]:[@media(min-height:620px)]:left-6 max-[1020px]:[@media(min-height:620px)]:top-[15px] max-[1020px]:[@media(min-height:620px)]:h-px max-[1020px]:[@media(min-height:620px)]:w-[var(--flow-w)]"
                 style={
@@ -1414,10 +1424,11 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
             </ol>
             <div className="dash-panel-wrap max-[1020px]:[@media(min-height:620px)]:flex max-[1020px]:[@media(min-height:620px)]:min-h-0 max-[1020px]:[@media(min-height:620px)]:flex-1 max-[1020px]:[@media(min-height:620px)]:flex-col">
               <div
+                ref={panelRef}
                 aria-live="polite"
                 className={`dash-panel ${PANEL} sticky top-[92px] min-h-[348px] p-8 max-[1020px]:static max-[640px]:px-5 max-[640px]:py-6 min-[1021px]:[@media(min-height:560px)]:static min-[1021px]:[@media(min-height:560px)]:min-h-[330px] min-[1021px]:[@media(min-height:560px)]:p-7 max-[1020px]:[@media(min-height:620px)]:min-h-0 max-[1020px]:[@media(min-height:620px)]:flex-1 max-[1020px]:[@media(min-height:620px)]:overflow-hidden max-[1020px]:[@media(min-height:620px)]:p-5 max-[1020px]:[@media(max-height:740px)]:p-4`}
               >
-                <div key={step} className={reduced ? '' : 'dash-panel-fade'}>
+                <div key={step} className="dash-panel-fade">
                   <p className="dash-panel-kicker mb-2 mt-0 text-[12.5px] font-semibold text-[#14d98c]">
                     Step {step + 1} of 7
                   </p>
@@ -1453,9 +1464,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
                 </button>
                 <span className="flex-1" />
                 <span className="text-[12.5px] text-[#97a892] max-[1020px]:[@media(min-height:620px)]:order-first max-[1020px]:[@media(min-height:620px)]:w-full max-[1020px]:[@media(min-height:620px)]:text-center max-[1020px]:[@media(min-height:620px)]:text-[11.5px] max-[1020px]:[@media(max-height:740px)]:hidden">
-                  {reduced
-                    ? 'Click any step to explore'
-                    : !auto
+                  {!auto
                       ? 'You are in control — step through at your pace'
                       : pinned
                         ? 'Scroll to move through the steps — or click any step'
