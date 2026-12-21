@@ -20,13 +20,23 @@ interface Props {
   onCreated: (job: Job) => void
 }
 
+/* Device-saved factory defaults (Settings page writes these keys;
+   prototype defaults Hindi / 10 clips / medium when unset). Opt-in
+   features are deliberately NOT defaultable — they always start off. */
+function savedDefault(key: string): string | null {
+  try { return localStorage.getItem(key) } catch { return null }
+}
+
 export default function NewJob({ onCreated }: Props) {
   const [mode, setMode] = useState<'youtube' | 'upload'>('youtube')
   const [url, setUrl] = useState('')
   const [file, setFile] = useState<File | null>(null)
-  const [numClips, setNumClips] = useState(7)
-  const [model, setModel] = useState('medium')
-  const [language, setLanguage] = useState('')
+  const [numClips, setNumClips] = useState(() => {
+    const n = Number(savedDefault('clipper-default-clips'))
+    return Number.isFinite(n) && n >= 1 && n <= 25 ? n : 10
+  })
+  const [model, setModel] = useState(() => savedDefault('clipper-default-model') || 'medium')
+  const [language, setLanguage] = useState(() => savedDefault('clipper-default-language') ?? 'hi')
   const [captionTemplate, setCaptionTemplate] = useState('classic')
   const [brandColor, setBrandColor] = useState('#ffff00')
   // Series 4: optional client (workspace). Picking one applies its
@@ -143,16 +153,15 @@ export default function NewJob({ onCreated }: Props) {
 
   return (
     <section className="mx-auto grid max-w-5xl items-start gap-5 lg:grid-cols-[minmax(0,1fr)_19rem] lg:gap-8">
-      <div className="card min-w-0 overflow-hidden p-4 sm:p-8">
-      <p className="eyebrow">Create · Clip · Share</p>
-      <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">
-        Turn long videos into Shorts
-      </h1>
-      <p className="mt-2 max-w-2xl text-sm leading-6 text-ink-muted sm:text-base">
-        Pick a source, review highlights, and create vertical clips with captions.
+      <div className="card min-w-0 overflow-hidden p-5 sm:p-7">
+      <p className="pg-kicker">Every source, one queue</p>
+      <h1 className="pg-title">New clipping job</h1>
+      <p className="pg-lede">
+        Paste a podcast or interview link. It joins the queue behind the
+        current GPU job — nothing publishes without your approval.
       </p>
 
-      <div className="mt-7 grid grid-cols-2 gap-1.5 rounded-2xl bg-brand-50 p-1.5" role="group" aria-label="Video source">
+      <div className="mt-7 grid grid-cols-2 gap-1 rounded-full border border-ink/10 bg-[var(--panel2)] p-1" role="group" aria-label="Video source">
         <button
           type="button"
           disabled={busy}
@@ -213,7 +222,7 @@ export default function NewJob({ onCreated }: Props) {
         <div className="grid gap-5 sm:grid-cols-2">
           <div>
             <label htmlFor="num_clips" className="mb-1.5 block font-medium">
-              Number of clips
+              Candidates to find
             </label>
             <input
               id="num_clips"
@@ -227,7 +236,7 @@ export default function NewJob({ onCreated }: Props) {
           </div>
           <div>
             <label htmlFor="language" className="mb-1.5 block font-medium">
-              Language hint
+              Language
             </label>
             <select
               id="language"
@@ -235,9 +244,9 @@ export default function NewJob({ onCreated }: Props) {
               value={language}
               onChange={(e) => setLanguage(e.target.value)}
             >
-              <option value="">Auto-detect</option>
-              <option value="en">English</option>
               <option value="hi">Hindi</option>
+              <option value="en">English</option>
+              <option value="">Auto-detect</option>
             </select>
           </div>
         </div>
@@ -246,7 +255,11 @@ export default function NewJob({ onCreated }: Props) {
           <select className="field mt-1.5" value={model} onChange={e => setModel(e.target.value)}>
             {['tiny','base','small','medium','large-v3'].map(size => <option key={size} value={size}>{size}</option>)}
           </select>
-          <span className="text-sm text-ink-muted">All models use the GPU (CUDA) when available. CPU fallback can be slow.</span>
+          <span className="text-sm text-ink-muted">
+            <b>medium</b> is the sweet spot for 4GB VRAM. <b>small</b> is
+            the fallback; large-v3 is never the default here. GPU-only
+            when a GPU is available — never a silent CPU fallback.
+          </span>
           {model === 'large-v3' && vramGb != null && vramGb <= 4.5 && (
             <span role="alert" className="mt-2 block rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-900">
               Warning: large-v3 needs more than {vramGb.toFixed(1)} GB VRAM. On this GPU it
@@ -410,35 +423,38 @@ export default function NewJob({ onCreated }: Props) {
             <input
               id="use_insights"
               type="checkbox"
-              className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
               checked={useInsights}
               disabled={boostPattern === null}
               onChange={(e) => setUseInsights(e.target.checked)}
             />
             <span>
-              <span className="font-medium">Use performance insights</span>
+              <span className="font-medium">
+                Scoring boost<span className="opt-tag">Opt-in</span>
+              </span>
               <span className="mt-0.5 block text-sm font-normal text-ink-muted">
                 {boostPattern
-                  ? `Your published clips show ${PATTERN_LABELS[boostPattern]} openings earning the most views. Ticking this biases this job's scoring toward them (max +25%). Off unless you tick it.`
-                  : 'Not available yet — publish some clips and refresh their stats first, so there is real performance data to learn from.'}
+                  ? `Extra weight on hook strength when ranking candidates — your published clips show ${PATTERN_LABELS[boostPattern]} openings earning the most views (max +25%). Off keeps the balanced score; off unless you tick it.`
+                  : 'Extra weight on hook strength when ranking candidates. Not available yet — publish some clips and refresh their stats first, so there is real performance data to learn from.'}
               </span>
             </span>
           </label>
         </div>
         </div>
 
-        <details className="group rounded-2xl border border-ink/15 bg-paper p-4 sm:p-5">
-          <summary className="cursor-pointer rounded-lg py-1 font-semibold text-brand-800 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand-700">Effects, thumbnails and layout <span className="ml-1 text-sm font-normal text-ink-muted">Optional</span></summary>
+        <details className="group rounded-[18px] border border-ink/15 bg-paper p-4 sm:p-5">
+          <summary className="cursor-pointer rounded-lg py-1 font-semibold text-brand-800 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand-700">Interactive clips, effects, thumbnails and layout <span className="opt-tag">Opt-in</span></summary>
           <p className="mt-1 text-sm text-ink-muted">
-            Optional styling that makes clips feel alive. All off unless
-            you tick them.
+            Add polls, tap-to-reveal and quiz overlays to rendered Shorts,
+            plus styling that makes clips feel alive. Off renders clean
+            captions only — all off unless you tick them.
           </p>
           <div className="mt-3 space-y-3">
             <label htmlFor="punch_in" className="flex cursor-pointer items-start gap-2.5">
               <input
                 id="punch_in"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={punchIn}
                 onChange={(e) => setPunchIn(e.target.checked)}
               />
@@ -454,7 +470,7 @@ export default function NewJob({ onCreated }: Props) {
               <input
                 id="caption_emphasis"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={captionEmphasis}
                 onChange={(e) => {
                   setCaptionEmphasis(e.target.checked)
@@ -476,7 +492,7 @@ export default function NewJob({ onCreated }: Props) {
               <input
                 id="caption_emoji"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={captionEmphasis && captionEmoji}
                 disabled={!captionEmphasis}
                 onChange={(e) => setCaptionEmoji(e.target.checked)}
@@ -493,7 +509,7 @@ export default function NewJob({ onCreated }: Props) {
               <input
                 id="sfx"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={sfx}
                 onChange={(e) => setSfx(e.target.checked)}
               />
@@ -509,7 +525,7 @@ export default function NewJob({ onCreated }: Props) {
               <input
                 id="hook_overlay"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={hookOverlay}
                 onChange={(e) => setHookOverlay(e.target.checked)}
               />
@@ -525,7 +541,7 @@ export default function NewJob({ onCreated }: Props) {
               <input
                 id="progress_bar"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={progressBar}
                 onChange={(e) => setProgressBar(e.target.checked)}
               />
@@ -541,7 +557,7 @@ export default function NewJob({ onCreated }: Props) {
               <input
                 id="cta_card"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={ctaCard}
                 onChange={(e) => setCtaCard(e.target.checked)}
               />
@@ -595,7 +611,7 @@ export default function NewJob({ onCreated }: Props) {
               <input
                 id="broll"
                 type="checkbox"
-                className="mt-0.5 h-4 w-4 shrink-0 accent-brand-700"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-[#0bb673]"
                 checked={broll}
                 onChange={(e) => setBroll(e.target.checked)}
               />
@@ -652,7 +668,7 @@ export default function NewJob({ onCreated }: Props) {
           </figure>
         )}
 
-        <div className="sticky bottom-2 z-10 -mx-1 mt-6 rounded-2xl border border-ink/10 bg-white/95 p-2.5 shadow-lift backdrop-blur-md sm:bottom-4 sm:mx-0 sm:p-3">
+        <div className="sticky bottom-2 z-10 -mx-1 mt-6 rounded-[18px] border border-ink/10 bg-[var(--panel2)] p-2.5 shadow-[var(--shadow)] backdrop-blur-md sm:bottom-4 sm:mx-0 sm:p-3">
         {error && (
           <p role="alert" className="mb-2 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-sm font-medium text-red-950">
             {error}
@@ -660,19 +676,28 @@ export default function NewJob({ onCreated }: Props) {
         )}
 
         <button type="submit" className="btn-primary w-full sm:w-auto sm:min-w-64" disabled={!canSubmit} aria-describedby={fileError && mode === 'upload' ? 'file-info' : undefined}>
-          {busy ? (mode === 'upload' ? 'Uploading video…' : 'Starting…') : selectionMode === 'review' ? 'Find highlights for review' : 'Start automatic clipping'}
+          {busy ? (mode === 'upload' ? 'Uploading video…' : 'Starting…') : 'Add to queue'}
         </button>
         </div>
       </form>
       </div>
-      <aside aria-label="How clipping works" className="surface-tint order-first p-5 lg:sticky lg:top-24 lg:order-none">
-        <p className="eyebrow">Three simple steps</p>
+      <aside aria-label="How clipping works" className="card order-first p-5 lg:sticky lg:top-24 lg:order-none">
+        <div className="card-head"><h2>Job Queue</h2><span className="sub">one GPU worker</span></div>
+        <p className="mt-2 text-sm leading-relaxed text-ink-muted">
+          <b className="text-ink">One GPU worker</b> by design — Whisper{' '}
+          <b className="text-ink">medium</b> on the RTX 3050, never
+          silently falling back to CPU.
+        </p>
+        <p className="pg-kicker mt-5">Three simple steps</p>
         <ol className="mt-4 space-y-4 text-sm">
-          <li className="flex gap-3"><span aria-hidden className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 font-mono font-semibold text-brand-800">1</span><span><strong className="text-ink">Choose a source</strong><span className="mt-0.5 block text-ink-muted">Paste a YouTube link or select a video file.</span></span></li>
-          <li className="flex gap-3"><span aria-hidden className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 font-mono font-semibold text-brand-800">2</span><span><strong className="text-ink">Find the highlights</strong><span className="mt-0.5 block text-ink-muted">Review clips or choose automatic selection.</span></span></li>
-          <li className="flex gap-3"><span aria-hidden className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-brand-100 font-mono font-semibold text-brand-800">3</span><span><strong className="text-ink">Create and share</strong><span className="mt-0.5 block text-ink-muted">Get vertical videos with captions, ready to publish.</span></span></li>
+          <li className="flex gap-3"><span aria-hidden className="num flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--em-soft)] font-semibold" style={{ color: 'var(--em)' }}>1</span><span><strong className="text-ink">Choose a source</strong><span className="mt-0.5 block text-ink-muted">Paste a YouTube link or select a video file.</span></span></li>
+          <li className="flex gap-3"><span aria-hidden className="num flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--em-soft)] font-semibold" style={{ color: 'var(--em)' }}>2</span><span><strong className="text-ink">Find the highlights</strong><span className="mt-0.5 block text-ink-muted">Review clips or choose automatic selection.</span></span></li>
+          <li className="flex gap-3"><span aria-hidden className="num flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--em-soft)] font-semibold" style={{ color: 'var(--em)' }}>3</span><span><strong className="text-ink">Create and share</strong><span className="mt-0.5 block text-ink-muted">Get vertical videos with captions, ready to publish.</span></span></li>
         </ol>
-        <p className="mt-5 border-t border-brand-900/10 pt-3 text-xs leading-5 text-ink-muted">Your selected clip count, language, and video settings are submitted with the job.</p>
+        <p className="safe-note mt-5 text-xs leading-5">
+          <b>Your approval is the gate.</b> Pending and rejected clips
+          cannot publish, and the reviewer only recommends.
+        </p>
       </aside>
     </section>
   )

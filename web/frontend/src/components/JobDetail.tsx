@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { apiUrl, bulkSetClipApproval, clipFileUrl, deleteJob, generateText, getJob, publishClip, refreshStats, selectCandidates, setClipApproval, trimClip, updateClipText } from '../api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
+import { apiUrl, bulkSetClipApproval, clipFileUrl, deleteJob, generateText, getJob, listJobs, publishClip, refreshStats, selectCandidates, setClipApproval, trimClip, updateClipText } from '../api'
 import type { AgentVerdict, ApprovalStatus, Candidate, CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
@@ -116,23 +117,27 @@ function RubricBars({ tags }: { tags: CandidateTags }) {
   const axes = RUBRIC_AXES.filter((a) => rubric[a.key] != null)
   if (axes.length === 0) return null
   return (
-    <span className="mt-2.5 block max-w-sm space-y-1">
+    <span className="mt-2.5 block max-w-sm space-y-[7px]">
       {axes.map(({ key, label, hint }) => {
         const value = rubric[key] as number
         return (
-          <span key={key} className="flex items-center gap-2" title={hint}>
-            <span className="w-[4.7rem] shrink-0 font-mono text-[10px] uppercase tracking-wide text-ink-muted">
-              {label}
-            </span>
-            <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-ink/10">
+          <span key={key} className="grid grid-cols-[118px_1fr_30px] items-center gap-[11px] text-[12.5px]" title={hint}>
+            <span className="font-semibold text-ink-muted">{label}</span>
+            <span className="h-[7px] overflow-hidden rounded-full bg-ink/10">
               <span
-                className="block h-full rounded-full bg-[linear-gradient(90deg,#34d399,#047857)]"
-                style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
+                className="block h-full rounded-full transition-[width] duration-1000"
+                style={{
+                  width: `${Math.max(0, Math.min(100, value))}%`,
+                  background:
+                    value < 45
+                      ? 'linear-gradient(90deg,#e11d48,#fb7185)'
+                      : value < 70
+                        ? 'linear-gradient(90deg,#d97706,#f5b84c)'
+                        : 'linear-gradient(90deg,#0bb673,#3df0ab)',
+                }}
               />
             </span>
-            <span className="w-6 shrink-0 text-right font-mono text-[11px] text-ink-muted">
-              {Math.round(value)}
-            </span>
+            <span className="num text-right text-[12.5px]">{Math.round(value)}</span>
           </span>
         )
       })}
@@ -156,7 +161,7 @@ const SUB_SCORE_AXES: { key: keyof SubScores; label: string; hint: string }[] = 
   { key: 'hook', label: 'Hook', hint: 'Pull of the opening seconds' },
   { key: 'emotion', label: 'Emotion', hint: 'Emotional charge of the moment' },
   { key: 'clarity', label: 'Clarity', hint: 'How cleanly it lands standalone' },
-  { key: 'shareability', label: 'Share', hint: 'Likelihood viewers pass it on' },
+  { key: 'shareability', label: 'Shareability', hint: 'Likelihood viewers pass it on' },
 ]
 
 function SubScoreBars({ item }: { item: WithP1 }) {
@@ -166,24 +171,28 @@ function SubScoreBars({ item }: { item: WithP1 }) {
   if (axes.length === 0) return null
   const unitScale = axes.every((a) => (scores[a.key] as number) <= 1)
   return (
-    <span className="mt-2.5 block max-w-sm space-y-1" aria-label="Sub-scores">
+    <span className="mt-2.5 block max-w-sm space-y-[7px]" aria-label="Sub-scores">
       {axes.map(({ key, label, hint }) => {
         const raw = scores[key] as number
         const value = unitScale ? raw * 100 : raw
         return (
-          <span key={key} className="flex items-center gap-2" title={hint}>
-            <span className="w-[4.7rem] shrink-0 font-mono text-[10px] uppercase tracking-wide text-ink-muted">
-              {label}
-            </span>
-            <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-ink/10">
+          <span key={key} className="grid grid-cols-[118px_1fr_30px] items-center gap-[11px] text-[12.5px]" title={hint}>
+            <span className="font-semibold text-ink-muted">{label}</span>
+            <span className="h-[7px] overflow-hidden rounded-full bg-ink/10">
               <span
-                className="block h-full rounded-full bg-[linear-gradient(90deg,#14d98c,#2fe39c)]"
-                style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
+                className="block h-full rounded-full transition-[width] duration-1000"
+                style={{
+                  width: `${Math.max(0, Math.min(100, value))}%`,
+                  background:
+                    value < 45
+                      ? 'linear-gradient(90deg,#e11d48,#fb7185)'
+                      : value < 70
+                        ? 'linear-gradient(90deg,#d97706,#f5b84c)'
+                        : 'linear-gradient(90deg,#0bb673,#3df0ab)',
+                }}
               />
             </span>
-            <span className="w-6 shrink-0 text-right font-mono text-[11px] text-ink-muted">
-              {Math.round(value)}
-            </span>
+            <span className="num text-right text-[12.5px]">{Math.round(value)}</span>
           </span>
         )
       })}
@@ -264,8 +273,8 @@ function KeyframeStrip({ item, fetchPath }: { item: WithP1; fetchPath?: string }
 }
 
 const PUBLISH_PLATFORMS: { key: PublishPlatform; label: string }[] = [
-  { key: 'youtube', label: 'YouTube' },
-  { key: 'instagram', label: 'Instagram' },
+  { key: 'youtube', label: 'YouTube Shorts' },
+  { key: 'instagram', label: 'Instagram Reels' },
 ]
 
 /** One-click publish controls for a clip: one button per platform,
@@ -287,50 +296,79 @@ function PublishControls({
       {/* Factory P0: mandatory human approval. The backend enforces
           it too — these buttons are the human's decision, and publish
           stays disabled until the clip is approved. */}
-      <div className="mb-2 flex flex-wrap items-center gap-2">
-        <span
-          className={
+      <div
+        className={`state-banner ${
+          approval === 'approved'
+            ? 'sb-approved'
+            : approval === 'rejected'
+              ? 'sb-rejected'
+              : 'sb-pending'
+        }`}
+        role="status"
+      >
+        <b>
+          {approval === 'approved'
+            ? 'Approved by you'
+            : approval === 'rejected'
+              ? 'Rejected by you'
+              : 'Awaiting your approval'}
+        </b>
+        <span>
+          {approval === 'approved'
+            ? 'Backend state: approved · ready to publish'
+            : approval === 'rejected'
+              ? 'Backend state: rejected · cannot be published'
+              : 'Backend state: pending · publishing is blocked'}
+        </span>
+      </div>
+      <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+        <button
+          type="button"
+          onClick={() => onApproval(clip.clip_id, 'approved')}
+          aria-pressed={approval === 'approved'}
+          className="btn-primary min-h-[50px] text-[15px] font-extrabold"
+          style={
             approval === 'approved'
-              ? 'rounded-full bg-brand-700 px-2.5 py-1 text-[11px] font-semibold text-white'
-              : approval === 'rejected'
-                ? 'rounded-full bg-red-700 px-2.5 py-1 text-[11px] font-semibold text-white'
-                : 'rounded-full bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-800'
+              ? { boxShadow: '0 0 0 2px var(--bg), 0 0 0 4.5px var(--em), 0 12px 28px rgba(18,217,140,.35)' }
+              : undefined
           }
         >
-          {approval === 'approved'
-            ? 'Approved ✓'
-            : approval === 'rejected'
-              ? 'Rejected'
-              : 'Awaiting your approval'}
-        </span>
-        {approval !== 'approved' && (
-          <button
-            type="button"
-            onClick={() => onApproval(clip.clip_id, 'approved')}
-            className="inline-flex min-h-[36px] items-center rounded-lg bg-brand-700 px-3 text-xs font-medium text-white transition hover:bg-brand-800"
-          >
-            Approve
-          </button>
-        )}
-        {approval !== 'rejected' && (
-          <button
-            type="button"
-            onClick={() => onApproval(clip.clip_id, 'rejected')}
-            className="inline-flex min-h-[36px] items-center rounded-lg border border-red-300 bg-white px-3 text-xs font-medium text-red-700 transition hover:bg-red-50"
-          >
-            Reject
-          </button>
-        )}
+          Approve
+        </button>
+        <button
+          type="button"
+          onClick={() => onApproval(clip.clip_id, 'rejected')}
+          aria-pressed={approval === 'rejected'}
+          className="inline-flex min-h-[50px] items-center justify-center rounded-[14px] border text-[15px] font-extrabold transition hover:-translate-y-0.5"
+          style={
+            approval === 'rejected'
+              ? { background: 'var(--rose)', borderColor: 'var(--rose)', color: '#fff' }
+              : { borderColor: 'rgba(251,113,133,.45)', color: 'var(--rose)', background: 'transparent' }
+          }
+        >
+          Reject
+        </button>
         {approval !== 'pending' && (
           <button
             type="button"
             onClick={() => onApproval(clip.clip_id, 'pending')}
-            className="inline-flex min-h-[36px] items-center rounded-lg border border-ink/15 bg-white px-3 text-xs font-medium text-ink transition hover:border-brand-700 hover:text-brand-700"
+            className="col-span-2 inline-flex min-h-[40px] items-center justify-center rounded-xl border border-dashed border-ink/20 text-[13px] font-semibold text-ink-muted transition hover:text-ink"
           >
-            Reset
+            Reset to pending
           </button>
         )}
       </div>
+      <h3 className="mt-4 text-xs font-bold uppercase tracking-[.08em] text-ink-faint">
+        Publish
+      </h3>
+      <p
+        className="mt-1.5 flex items-center gap-2 text-xs font-semibold"
+        style={{ color: approval === 'approved' ? 'var(--em)' : 'var(--amber)' }}
+      >
+        {approval === 'approved'
+          ? 'Unlocked — approved by you, ready when you are.'
+          : 'Locked — approve this clip first. Publishing needs your explicit approval.'}
+      </p>
       <div className="flex flex-wrap gap-2">
         {PUBLISH_PLATFORMS.map(({ key, label }) => {
           const st = clip.publish[key]
@@ -341,7 +379,8 @@ function PublishControls({
                 href={st.url}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-brand-700 px-3 text-xs font-medium text-white transition hover:bg-brand-800"
+                className="flex min-h-[46px] w-full items-center gap-2.5 rounded-[13px] border px-4 text-[13.5px] font-bold transition hover:-translate-y-px"
+                style={{ borderColor: 'var(--em-line)', background: 'var(--em-soft)', color: 'var(--em)' }}
               >
                 {label} · Published
                 <span aria-hidden>↗</span>
@@ -357,7 +396,7 @@ function PublishControls({
               disabled={busy || blocked}
               title={blocked ? 'Approve this clip first — publishing needs your explicit approval' : undefined}
               onClick={() => onPublish(clip.clip_id, key)}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-ink/15 bg-white px-3 text-xs font-medium text-ink transition hover:border-brand-700 hover:text-brand-700 disabled:cursor-not-allowed disabled:opacity-60"
+              className="flex min-h-[46px] w-full items-center gap-2.5 rounded-[13px] border border-ink/10 bg-[var(--panel2)] px-4 text-left text-[13.5px] font-bold text-ink transition enabled:hover:-translate-y-px enabled:hover:border-[var(--em-line)] disabled:cursor-not-allowed disabled:opacity-45"
             >
               {busy && (
                 <span
@@ -369,7 +408,10 @@ function PublishControls({
                 ? `Publishing to ${label}…`
                 : st.status === 'failed'
                   ? `Retry ${label}`
-                  : `Publish: ${label}`}
+                  : label}
+              {!busy && blocked && (
+                <span className="num ml-auto text-[11px] text-ink-faint">locked</span>
+              )}
             </button>
           )
         })}
@@ -562,7 +604,7 @@ function TrimControls({
   return (
     <div className="mt-3 border-t border-ink/10 pt-3">
       <div className="flex items-center justify-between gap-2">
-        <p className="eyebrow">Trim</p>
+        <p className="pg-kicker !mb-0">Trim</p>
         <button
           type="button"
           className="text-xs font-medium text-brand-700 hover:underline"
@@ -618,7 +660,9 @@ function TrimControls({
             {rendering ? 'Re-rendering…' : 'Re-render clip'}
           </button>
           <p className="mt-1.5 text-[11px] leading-snug text-ink-muted">
-            Positive Δ moves the edge later, negative earlier. Only this clip is re-rendered.
+            Positive Δ moves the edge later, negative earlier. Only this
+            clip is re-rendered. Trimming an approved clip resets it to{' '}
+            <b>pending</b> — it must be approved again before publishing.
           </p>
         </div>
       )}
@@ -703,11 +747,11 @@ function CandidatesPanel({
 
   return (
     <div className="card mt-6 p-5">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <p className="eyebrow">Pick your clips</p>
-        <p className="font-mono text-xs text-ink-muted">
-          {candidates.length} candidates · focus: {job.options.focus}
-        </p>
+      <div className="card-head flex-wrap">
+        <h2>Candidate clips</h2>
+        <span className="sub">
+          {candidates.length} found · ranked by score · focus: {job.options.focus}
+        </span>
       </div>
       <p className="mt-2 text-sm text-ink-muted">
         Scoring is done. These are the strongest moments found, ranked for
@@ -729,20 +773,22 @@ function CandidatesPanel({
       )}
       {job.agent_status === 'ok' && hasVerdicts && (
         <p className="mt-3 rounded-md bg-emerald-50 px-3 py-2 text-xs leading-snug text-emerald-900">
-          <span className="font-semibold">Reviewer agent ({job.options.review_agent ?? 'assist'}):</span>{' '}
+          <span className="font-semibold">AI Reviewer ({job.options.review_agent ?? 'assist'} mode):</span>{' '}
           {agentApproved.length} approved (pre-ticked), {agentUnsure.length} need your eye.
-          Change anything — nothing renders until you click Render selected, and publishing always stays your click.
+          The reviewer only recommends. It can never approve or publish —
+          that decision is always yours. Nothing renders until you click
+          Render selected.
         </p>
       )}
       {job.agent_status === 'not_configured' && (
         <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
-          <span className="font-semibold">Reviewer agent unavailable:</span> no
+          <span className="font-semibold">AI Reviewer unavailable:</span> no
           GEMINI_API_KEY is set on the backend, so there are no agent verdicts — pick as usual.
         </p>
       )}
       {job.agent_status === 'error' && (
         <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs leading-snug text-amber-800">
-          <span className="font-semibold">Reviewer agent failed:</span> no verdicts
+          <span className="font-semibold">AI Reviewer failed:</span> no verdicts
           this time — pick as usual, the job is unaffected.
         </p>
       )}
@@ -775,15 +821,15 @@ function CandidatesPanel({
           return (
             <li key={cand.candidate_id}>
               <label
-                className={`flex cursor-pointer gap-3 rounded-xl border p-4 shadow-[0_1px_2px_rgba(28,42,33,0.04)] transition-[border-color,background-color,box-shadow,transform] duration-200 ease-out ${
+                className={`flex cursor-pointer gap-3 rounded-[16px] border-[1.5px] p-4 transition-[border-color,background-color,box-shadow,transform] duration-300 ${
                   checked
-                    ? 'border-brand-700 bg-[linear-gradient(160deg,#ecfdf5,#ffffff)] shadow-lift'
-                    : 'border-ink/10 bg-white hover:-translate-y-px hover:border-ink/25 hover:shadow-lift'
+                    ? 'border-[var(--em)] bg-[var(--panel2)] shadow-[0_0_0_1px_var(--em),0_16px_34px_rgba(18,217,140,.22)]'
+                    : 'border-ink/10 bg-[var(--panel2)] hover:-translate-y-1 hover:border-ink/25 hover:shadow-[var(--shadow)]'
                 }`}
               >
                 <input
                   type="checkbox"
-                  className="mt-1 h-4 w-4 shrink-0 accent-brand-700"
+                  className="mt-1 h-4 w-4 shrink-0 accent-[#0bb673]"
                   checked={checked}
                   onChange={() => toggle(cand.candidate_id)}
                 />
@@ -870,7 +916,7 @@ function CandidatesPanel({
           )
         })}
       </ul>
-      <div className="sticky bottom-4 mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-ink/10 bg-white/95 p-3 shadow-lift backdrop-blur">
+      <div className="sticky bottom-4 mt-4 flex flex-wrap items-center gap-2 rounded-[18px] border border-ink/10 bg-[var(--panel2)] p-3 shadow-[var(--shadow)] backdrop-blur">
         <button type="button" className="btn-secondary" onClick={selectTopN}>
           Select top {Math.min(wanted, candidates.length)}
         </button>
@@ -904,6 +950,621 @@ function CandidatesPanel({
           {busy ? 'Starting…' : `Render selected (${picked.size})`}
         </button>
       </div>
+    </div>
+  )
+}
+
+/** Review Studio (prototype single-clip 3-column layout, real data):
+ * queue | phone stage + meta | AI reviewer, candidate strip below.
+ * Karaoke/transcript come from the clip's stored text (AI title /
+ * description); the backend stores no word timestamps, so word
+ * timing is spread across playback and labelled as such. Download
+ * is gated until approval, like publish (backend P0 gate). */
+
+function fmtClockS(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds))
+  const mm = Math.floor(s / 60)
+  const ss = String(s % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
+function StudioPlayer({ job, clip }: { job: Job; clip: Clip }) {
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const [playing, setPlaying] = useState(false)
+  const [time, setTime] = useState(0)
+  const [duration, setDuration] = useState(clip.duration || 0)
+  const [speed, setSpeed] = useState(1)
+
+  const karaokeText = clip.ai_text.title || clip.title
+  const words = karaokeText.split(/\s+/).filter(Boolean)
+  const progress = duration > 0 ? Math.min(1, time / duration) : 0
+  const nowWord = Math.min(words.length - 1, Math.floor(progress * words.length))
+
+  function toggle() {
+    const v = videoRef.current
+    if (!v) return
+    if (v.paused) void v.play().catch(() => {})
+    else v.pause()
+  }
+  function seek(fraction: number) {
+    const v = videoRef.current
+    if (!v || duration <= 0) return
+    v.currentTime = fraction * duration
+    setTime(v.currentTime)
+  }
+  function cycleSpeed() {
+    const next = speed === 1 ? 1.5 : speed === 1.5 ? 2 : speed === 2 ? 0.5 : 1
+    setSpeed(next)
+    if (videoRef.current) videoRef.current.playbackRate = next
+  }
+
+  return (
+    <div className="flex flex-col items-center gap-3.5">
+      <div
+        className="relative w-[272px] max-w-full overflow-hidden bg-black text-white"
+        style={{
+          aspectRatio: '9/16',
+          borderRadius: 38,
+          border: '1px solid rgba(255,255,255,.22)',
+          boxShadow:
+            '0 34px 70px rgba(0,0,0,.55), 0 0 0 9px #10161a, 0 0 0 10px rgba(255,255,255,.14), 0 0 90px rgba(18,217,140,.16)',
+        }}
+      >
+        <video
+          ref={videoRef}
+          className="absolute inset-0 h-full w-full object-cover"
+          src={clipFileUrl(job.id, clip.clip_id)}
+          poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
+          preload="metadata"
+          playsInline
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
+          onLoadedMetadata={(e) => {
+            if (e.currentTarget.duration > 0) setDuration(e.currentTarget.duration)
+          }}
+          onClick={toggle}
+        />
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-start justify-between gap-2 bg-[linear-gradient(180deg,rgba(0,0,0,.42),transparent)] p-4">
+          <span className="min-w-0 text-xs font-bold [text-shadow:0_2px_10px_rgba(0,0,0,.6)]">
+            <span className="block truncate">{job.source_channel || job.source_title || 'Clip'}</span>
+            <small className="block truncate font-medium opacity-80">{clip.title}</small>
+          </span>
+          <span className="num shrink-0 rounded-md border border-white/25 bg-black/50 px-1.5 py-0.5 text-[9.5px]">
+            1080×1920 · 30fps
+          </span>
+        </div>
+        {words.length > 0 && (
+          <div className="pointer-events-none absolute inset-x-4 bottom-16 z-10 text-center" aria-hidden>
+            <p className="text-[21px] font-extrabold leading-snug [text-shadow:0_3px_14px_rgba(0,0,0,.75)]">
+              {words.map((w, i) => (
+                <span
+                  key={i}
+                  className="inline-block rounded-md px-1 transition-all duration-150"
+                  style={
+                    playing && i === nowWord
+                      ? { background: 'var(--em)', color: '#04150c', textShadow: 'none', transform: 'scale(1.07)' }
+                      : playing && i < nowWord
+                        ? { color: '#b9f4d8' }
+                        : undefined
+                  }
+                >
+                  {w}{' '}
+                </span>
+              ))}
+            </p>
+          </div>
+        )}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-[linear-gradient(0deg,rgba(0,0,0,.55),transparent)] p-4 pt-8">
+          {clip.ai_text.hashtags.length > 0 && (
+            <p className="truncate text-[11px] opacity-85">
+              {clip.ai_text.hashtags.map((t) => `#${t}`).join(' ')}
+            </p>
+          )}
+        </div>
+        <div
+          className="absolute bottom-0 left-0 z-20 h-1"
+          style={{ width: `${progress * 100}%`, background: 'var(--em)', boxShadow: '0 0 12px rgba(18,217,140,.8)' }}
+          aria-hidden
+        />
+        {!playing && (
+          <button
+            type="button"
+            aria-label="Play clip preview"
+            onClick={toggle}
+            className="absolute inset-0 z-30 grid place-items-center bg-[rgba(4,10,8,.28)] text-white"
+          >
+            <span className="grid h-[76px] w-[76px] place-items-center rounded-full border border-white/50 bg-[rgba(10,18,14,.72)] backdrop-blur-sm transition hover:scale-105">
+              <svg viewBox="0 0 24 24" className="ml-1 h-7 w-7" fill="currentColor" aria-hidden>
+                <path d="M7 4.5v15l13-7.5z" />
+              </svg>
+            </span>
+          </button>
+        )}
+      </div>
+
+      <div className="flex w-[272px] max-w-full items-center gap-3">
+        <button
+          type="button"
+          aria-label={playing ? 'Pause' : 'Play'}
+          onClick={toggle}
+          className="grid h-[46px] w-[46px] shrink-0 place-items-center rounded-full shadow-lg transition hover:scale-105"
+          style={{ background: 'var(--ink)', color: 'var(--bg)' }}
+        >
+          {playing ? (
+            <svg viewBox="0 0 24 24" className="h-[18px] w-[18px]" fill="currentColor" aria-hidden>
+              <path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" className="ml-0.5 h-[18px] w-[18px]" fill="currentColor" aria-hidden>
+              <path d="M7 4.5v15l13-7.5z" />
+            </svg>
+          )}
+        </button>
+        <span className="num whitespace-nowrap text-[11.5px] text-ink-muted">
+          <b className="text-ink">{fmtClockS(time)}</b> / {fmtClockS(duration)}
+        </span>
+        <input
+          type="range"
+          min={0}
+          max={1000}
+          value={Math.round(progress * 1000)}
+          aria-label="Scrub clip preview"
+          className="min-w-0 flex-1 accent-[#12d98c]"
+          onChange={(e) => seek(Number(e.target.value) / 1000)}
+        />
+        <button
+          type="button"
+          title="Playback speed"
+          onClick={cycleSpeed}
+          className="num h-9 shrink-0 rounded-[9px] border border-ink/15 bg-[var(--panel2)] px-2.5 text-[11.5px] font-bold text-ink-muted transition hover:text-[var(--em)]"
+        >
+          {speed}×
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function ReviewStudio({
+  job,
+  queue,
+  index,
+  onIndex,
+  publishPending,
+  textBusy,
+  trimPending,
+  onTheater,
+  onSaveText,
+  onPublish,
+  onApproval,
+  onApproveAll,
+  onTrim,
+  sourceCard,
+  onOpenJob,
+}: {
+  job: Job
+  queue: Job[]
+  index: number
+  onIndex: (i: number) => void
+  publishPending: string | null
+  textBusy: boolean
+  trimPending: string | null
+  onTheater: (clipId: string) => void
+  onSaveText: (clipId: string, text: { title: string; description: string; hashtags: string[] }) => void
+  onPublish: (clipId: string, platform: PublishPlatform) => void
+  onApproval: (clipId: string, decision: ApprovalStatus) => void
+  onApproveAll: () => void
+  onTrim: (clipId: string, startDelta: number, endDelta: number) => void
+  sourceCard: ReactNode
+  onOpenJob?: (job: Job) => void
+}) {
+  const clip = job.clips[index]
+  if (!clip) return null
+  const approval = clip.approval?.status ?? 'pending'
+  const score100 = Math.round(clip.score * 100)
+  const pendingCount = job.clips.filter(
+    (c) => (c.approval?.status ?? 'pending') === 'pending',
+  ).length
+  const verdict =
+    score100 >= 80
+      ? { label: 'Strong approve', cls: 'ok' }
+      : score100 >= 60
+        ? { label: 'Worth your eye', cls: 'warn' }
+        : { label: 'Weak candidate', cls: 'bad' }
+  const ringC = 2 * Math.PI * 45
+  const transcriptLines = [
+    clip.ai_text.title,
+    ...(clip.ai_text.description ? clip.ai_text.description.split(/\n+/).filter(Boolean) : []),
+  ].filter((x): x is string => Boolean(x))
+
+  return (
+    <div id="clips-grid">
+      <div className="grid items-start gap-[18px] xl:grid-cols-[292px_minmax(0,1fr)_330px]">
+        {/* ── Left: job queue ── */}
+        <aside className="card p-4">
+          <div className="card-head">
+            <h2>Job Queue</h2>
+            <span className="sub">{queue.length || 1} source{(queue.length || 1) === 1 ? '' : 's'}</span>
+          </div>
+          <ul className="mt-3 space-y-2">
+            {(queue.length > 0 ? queue : [job]).slice(0, 8).map((q) => {
+              const current = q.id === job.id
+              return (
+                <li
+                  key={q.id}
+                  onClick={() => { if (!current) onOpenJob?.(q) }}
+                  className={`flex items-start gap-3 rounded-[14px] border p-2.5 ${!current && onOpenJob ? 'cursor-pointer' : ''}`}
+                  style={
+                    current
+                      ? { background: 'var(--panel3)', borderColor: 'var(--em-line)' }
+                      : { borderColor: 'transparent' }
+                  }
+                  aria-current={current ? 'true' : undefined}
+                >
+                  {q.thumbnail_url ? (
+                    <img
+                      src={q.thumbnail_url}
+                      alt=""
+                      loading="lazy"
+                      className="h-[52px] w-[86px] shrink-0 rounded-[9px] object-cover"
+                    />
+                  ) : (
+                    <span className="grid h-[52px] w-[86px] shrink-0 place-items-center rounded-[9px] bg-ink text-ink-faint" aria-hidden>
+                      <svg viewBox="0 0 24 24" className="h-5 w-5" fill="currentColor">
+                        <path d="M8 5.5v13l11-6.5z" />
+                      </svg>
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="line-clamp-2 text-[13px] font-semibold leading-snug">
+                      {q.source_title || q.source}
+                    </span>
+                    <span className="mt-0.5 block text-[11px] text-ink-muted">
+                      {q.source_channel || q.source_type}
+                    </span>
+                    <span className="mt-1.5 block">
+                      <StatusBadge status={q.status} step={q.step} />
+                    </span>
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+          <p className="mt-3 border-t border-dashed border-ink/10 pt-3 text-[11.5px] leading-relaxed text-ink-faint">
+            <b className="text-ink-muted">One GPU worker</b> by design — Whisper{' '}
+            <span className="num">{job.options.model}</span> on the RTX 3050,
+            never silently falling back to CPU.
+          </p>
+          <div className="mt-3">{sourceCard}</div>
+        </aside>
+
+        {/* ── Centre: stage ── */}
+        <section className="card overflow-hidden p-5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span
+              className="num rounded-full border px-2.5 py-1 text-[11px] font-semibold"
+              style={{ color: 'var(--em)', background: 'var(--em-soft)', borderColor: 'var(--em-line)' }}
+            >
+              CLIP {String(index + 1).padStart(2, '0')} / {String(job.clips.length).padStart(2, '0')}
+            </span>
+            <span className="min-w-0 truncate text-[12.5px] text-ink-muted">
+              from {job.source_title || job.source}
+            </span>
+            <span className="flex-1" />
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={index === 0}
+              onClick={() => onIndex(index - 1)}
+              aria-label="Previous clip"
+            >
+              ← Prev
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={index >= job.clips.length - 1}
+              onClick={() => onIndex(index + 1)}
+              aria-label="Next clip"
+            >
+              Next →
+            </button>
+            <button type="button" className="btn-secondary" onClick={() => onTheater(clip.clip_id)}>
+              Theater
+            </button>
+          </div>
+
+          <div className="mt-5 flex flex-col gap-6 lg:flex-row">
+            <StudioPlayer key={clip.clip_id} job={job} clip={clip} />
+
+            <div className="min-w-0 flex-1">
+              <h2 className="text-[25px] font-bold leading-tight tracking-tight">{clip.title}</h2>
+              <p className="mt-2.5 flex flex-wrap gap-1.5">
+                <span className={`pg-pill ${approval === 'approved' ? 'ok' : approval === 'rejected' ? 'bad' : 'warn'}`}>
+                  {approval === 'approved' ? 'Approved' : approval === 'rejected' ? 'Rejected' : 'Pending'}
+                </span>
+                <span className="pg-pill num">{clip.duration.toFixed(0)}s</span>
+                <span className="pg-pill num">score {score100}</span>
+                {clip.size_mb != null && <span className="pg-pill num">{clip.size_mb.toFixed(1)} MB</span>}
+                {clip.tracking_mode && <span className="pg-pill">{trackingLabel(clip.tracking_mode)}</span>}
+                {clip.tags && <TagChip tags={clip.tags} />}
+              </p>
+              <InteractiveBadges options={job.options} />
+              <Waveform src={clipFileUrl(job.id, clip.clip_id)} className="mt-3" />
+              {clip.stats && (
+                <p className="num mt-2 text-xs text-ink-muted">
+                  {clip.stats.views.toLocaleString()} views
+                  {clip.stats.likes != null ? ` · ${clip.stats.likes.toLocaleString()} likes` : ''}
+                  {clip.stats.comments != null ? ` · ${clip.stats.comments.toLocaleString()} comments` : ''}
+                </p>
+              )}
+
+              {clip.start != null && clip.end != null && (
+                <>
+                  <div className="mt-4 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2.5">
+                    {(
+                      [
+                        { label: 'Start', value: clip.start, earlier: () => onTrim(clip.clip_id, -1, 0), later: () => onTrim(clip.clip_id, 1, 0) },
+                        { label: 'End', value: clip.end, earlier: () => onTrim(clip.clip_id, 0, -1), later: () => onTrim(clip.clip_id, 0, 1) },
+                      ] as const
+                    ).map((bound) => (
+                      <div key={bound.label} className="rounded-[14px] border border-ink/10 bg-[var(--panel2)] p-2.5">
+                        <span className="block text-[10.5px] font-bold uppercase tracking-[.09em] text-ink-faint">
+                          {bound.label}
+                        </span>
+                        <span className="mt-1 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            className="btn-secondary px-2.5"
+                            aria-label={`${bound.label} one second earlier (re-renders)`}
+                            disabled={trimPending === clip.clip_id || clip.trim.status === 'rendering'}
+                            onClick={bound.earlier}
+                          >
+                            −
+                          </button>
+                          <span className="num min-w-0 flex-1 text-center text-[15px] font-bold">
+                            {fmtClockS(bound.value)}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-secondary px-2.5"
+                            aria-label={`${bound.label} one second later (re-renders)`}
+                            disabled={trimPending === clip.clip_id || clip.trim.status === 'rendering'}
+                            onClick={bound.later}
+                          >
+                            +
+                          </button>
+                        </span>
+                      </div>
+                    ))}
+                    <div
+                      className="flex flex-col items-center justify-center rounded-[14px] border px-3.5 py-2.5 text-center"
+                      style={{ background: 'var(--em-soft)', borderColor: 'var(--em-line)' }}
+                    >
+                      <span className="text-[10.5px] font-bold uppercase tracking-[.09em]" style={{ color: 'var(--em)' }}>
+                        Duration
+                      </span>
+                      <b className="num text-[19px]" style={{ color: 'var(--em)' }}>
+                        {clip.duration.toFixed(0)}s
+                      </b>
+                    </div>
+                  </div>
+                  <p className="mt-2 text-[11.5px] text-ink-faint">
+                    Trimming an approved clip resets it to <b>pending</b> — it
+                    must be approved again before publishing.
+                  </p>
+                </>
+              )}
+
+              <div className="mt-4 overflow-hidden rounded-[14px] border border-ink/10 bg-[var(--panel2)]">
+                <div className="flex items-center gap-2 border-b border-ink/10 px-4 py-2.5 text-xs font-bold tracking-wide">
+                  Transcript
+                  <span className="ml-auto font-medium text-ink-faint">
+                    {transcriptLines.length > 0
+                      ? 'stored clip text · no word timestamps'
+                      : 'no stored text yet'}
+                  </span>
+                </div>
+                {transcriptLines.length > 0 ? (
+                  <ul className="max-h-[220px] space-y-1 overflow-y-auto p-2">
+                    {transcriptLines.map((line, i) => (
+                      <li key={i} className="flex gap-3 rounded-[10px] px-2.5 py-2 text-sm leading-relaxed text-ink-muted">
+                        <span className="num shrink-0 pt-0.5 text-[11px] text-ink-faint">
+                          {i === 0 && clip.start != null ? fmtClockS(clip.start) : '·'}
+                        </span>
+                        <span>{line}</span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="px-4 py-3 text-sm text-ink-muted">
+                    No transcript text is stored for this clip yet — generate
+                    titles &amp; descriptions above, or write the publish text
+                    below. The phone karaoke uses the clip title meanwhile.
+                  </p>
+                )}
+              </div>
+
+              <KeyframeStrip
+                item={clip as Clip & WithP1}
+                fetchPath={`/api/jobs/${job.id}/clips/${clip.clip_id}/keyframes`}
+              />
+              <AiTextSection clip={clip} saving={textBusy} onSave={onSaveText} />
+              <TrimControls clip={clip} pending={trimPending === clip.clip_id} onTrim={onTrim} />
+              <a
+                className="btn-secondary mt-3 w-full"
+                href={apiUrl('/api/jobs/' + job.id + '/clips/' + clip.clip_id + '/render.log')}
+                download="render.log"
+              >
+                Download render.log
+              </a>
+              {clip.thumbnail_url && (
+                <a
+                  className="mt-2 block text-center text-xs font-medium text-brand-700 hover:underline"
+                  href={apiUrl(clip.thumbnail_url)}
+                  download
+                >
+                  Download thumbnail
+                </a>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* ── Right: AI reviewer ── */}
+        <aside className="card p-5">
+          <div className="card-head">
+            <h2>AI Reviewer</h2>
+            <span className="sub">assist mode</span>
+          </div>
+          <div className="mt-4 flex items-center gap-4">
+            <div className="relative h-[104px] w-[104px] shrink-0">
+              <svg viewBox="0 0 104 104" className="h-full w-full -rotate-90" aria-hidden>
+                <circle cx="52" cy="52" r="45" fill="none" strokeWidth="9" style={{ stroke: 'var(--line2)' }} />
+                <circle
+                  cx="52"
+                  cy="52"
+                  r="45"
+                  fill="none"
+                  strokeWidth="9"
+                  strokeLinecap="round"
+                  strokeDasharray={ringC}
+                  strokeDashoffset={ringC * (1 - Math.max(0, Math.min(100, score100)) / 100)}
+                  style={{ stroke: 'var(--em)', transition: 'stroke-dashoffset .8s cubic-bezier(.22,1,.36,1)' }}
+                />
+              </svg>
+              <div className="absolute inset-0 grid place-items-center text-center">
+                <span>
+                  <b className="stat-num block text-[30px] leading-none">{score100}</b>
+                  <span className="num text-[11px] text-ink-muted">/ 100</span>
+                </span>
+              </div>
+            </div>
+            <div className="min-w-0">
+              <span className={`pg-pill ${verdict.cls}`}>{verdict.label}</span>
+              <p className="mt-2 text-sm leading-relaxed text-ink-muted">
+                {clip.tags?.reason ||
+                  'Composite hook score from the scorer. Sub-scores below explain the ranking — the decision stays yours.'}
+              </p>
+            </div>
+          </div>
+
+          <SubScoreBars item={clip as Clip & WithP1} />
+          {clip.tags && <RubricBars tags={clip.tags} />}
+          {!clip.sub_scores && !clip.tags?.rubric && (
+            <p className="mt-3 text-xs text-ink-muted">
+              No sub-scores stored for this clip (scored before P1).
+            </p>
+          )}
+          <p className="mt-3 text-xs leading-relaxed text-ink-muted">
+            The reviewer only recommends. It can never approve or publish —
+            that decision is always yours.
+          </p>
+
+          <PublishControls
+            clip={clip}
+            pendingKey={publishPending}
+            onPublish={onPublish}
+            onApproval={onApproval}
+          />
+
+          {approval === 'approved' ? (
+            <a className="btn-primary mt-3 w-full" href={clipFileUrl(job.id, clip.clip_id)} download={clip.filename}>
+              Download MP4 · 1080×1920
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="Approve this clip first — download unlocks with approval"
+              className="btn-secondary mt-3 w-full cursor-not-allowed opacity-50"
+            >
+              Download MP4 · locked until approved
+            </button>
+          )}
+
+          {pendingCount > 0 && (
+            <button
+              type="button"
+              className="mt-3 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[13px] border px-5 font-bold transition hover:-translate-y-px"
+              style={{ borderColor: 'var(--em-line)', color: 'var(--em)', background: 'transparent' }}
+              onClick={onApproveAll}
+            >
+              Approve all pending
+              <span className="num rounded-full px-2 py-px text-[11px]" style={{ background: 'var(--em)', color: '#04150c' }}>
+                {pendingCount}
+              </span>
+            </button>
+          )}
+          <p className="num mt-3 text-center text-[11px] text-ink-faint">
+            <kbd>A</kbd> approve · <kbd>R</kbd> reject · <kbd>←</kbd>/<kbd>→</kbd> prev/next clip
+          </p>
+        </aside>
+      </div>
+
+      {/* ── Candidate strip ── */}
+      <section className="card mt-5 p-5">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="card-head">
+            <h2>Candidate clips</h2>
+          </div>
+          <span className="num text-[11.5px] text-ink-muted">
+            {job.clips.length} found · ranked by score
+          </span>
+          <span className="ml-auto flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-ink-muted">
+            <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--em)' }} />Approved</span>
+            <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--amber)' }} />Pending</span>
+            <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--rose)' }} />Rejected</span>
+          </span>
+        </div>
+        <div className="mt-4 flex gap-3 overflow-x-auto pb-2">
+          {job.clips.map((c, i) => {
+            const st = c.approval?.status ?? 'pending'
+            const border =
+              i === index
+                ? 'var(--em)'
+                : st === 'approved'
+                  ? 'var(--em-line)'
+                  : st === 'rejected'
+                    ? 'rgba(251,113,133,.5)'
+                    : 'rgba(245,184,76,.45)'
+            return (
+              <button
+                key={c.clip_id}
+                type="button"
+                onClick={() => onIndex(i)}
+                aria-current={i === index ? 'true' : undefined}
+                aria-label={`Clip ${i + 1}: ${c.title} (${st})`}
+                className="w-[118px] shrink-0 overflow-hidden rounded-[14px] border-2 text-left transition hover:-translate-y-0.5"
+                style={{ borderColor: border, background: 'var(--panel2)' }}
+              >
+                {c.thumbnail_url ? (
+                  <img
+                    src={apiUrl(c.thumbnail_url)}
+                    alt=""
+                    loading="lazy"
+                    className="aspect-[9/16] w-full object-cover"
+                  />
+                ) : (
+                  <span className="stage grid aspect-[9/16] w-full place-items-center" aria-hidden>
+                    <svg viewBox="0 0 24 24" className="h-6 w-6" fill="#3df0ab">
+                      <path d="M8 5.5v13l11-6.5z" />
+                    </svg>
+                  </span>
+                )}
+                <span className="block p-2">
+                  <span className="line-clamp-2 block text-[11.5px] font-semibold leading-snug">{c.title}</span>
+                  <span className="num mt-1 flex items-center justify-between text-[11px] text-ink-muted">
+                    <span className={scorePillClass(c.score * 100)}>{Math.round(c.score * 100)}</span>
+                    <span>{c.duration.toFixed(0)}s</span>
+                  </span>
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      </section>
     </div>
   )
 }
@@ -1045,13 +1706,24 @@ function TheaterOverlay({
             </p>
           )}
           <Waveform src={clipFileUrl(job.id, clip.clip_id)} className="mt-3" />
-          <a
-            className="btn-primary mt-3 w-full"
-            href={clipFileUrl(job.id, clip.clip_id)}
-            download={clip.filename}
-          >
-            Download clip
-          </a>
+          {(clip.approval?.status ?? 'pending') === 'approved' ? (
+            <a
+              className="btn-primary mt-3 w-full"
+              href={clipFileUrl(job.id, clip.clip_id)}
+              download={clip.filename}
+            >
+              Download MP4 · 1080×1920
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="Approve this clip first — download unlocks with approval"
+              className="btn-secondary mt-3 w-full cursor-not-allowed opacity-50"
+            >
+              Download MP4 · locked until approved
+            </button>
+          )}
           {clip.thumbnail_url && (
             <a
               className="mt-2 block text-center text-xs font-medium text-brand-700 hover:underline"
@@ -1070,181 +1742,10 @@ function TheaterOverlay({
   )
 }
 
-/** One finished-clip card in the Review Studio grid. Memoised so
- * polling/local state changes elsewhere don't re-render every card;
- * the video itself loads nothing until play/hover (preload="none",
- * poster carries the preview). */
-const ClipCard = memo(function ClipCard({
-  jobId,
-  options,
-  clip,
-  textBusy,
-  publishPending,
-  trimPending,
-  onTheater,
-  onSaveText,
-  onPublish,
-  onApproval,
-  onTrim,
-}: {
-  jobId: string
-  options: JobOptions
-  clip: Clip
-  textBusy: boolean
-  publishPending: string | null
-  trimPending: string | null
-  onTheater: (clipId: string) => void
-  onSaveText: (
-    clipId: string,
-    text: { title: string; description: string; hashtags: string[] },
-  ) => void
-  onPublish: (clipId: string, platform: PublishPlatform) => void
-  onApproval: (clipId: string, decision: ApprovalStatus) => void
-  onTrim: (clipId: string, startDelta: number, endDelta: number) => void
-}) {
-  return (
-    <article className="card card-hover group overflow-hidden">
-                    {/* Video-first media hero: the 9:16 preview IS the card.
-                        Score pill sits on the media; a gradient scrim at the
-                        bottom carries the hook title + duration (kept clear
-                        of the native control bar). Hovering starts a muted
-                        preview; leaving pauses only a hover-started preview,
-                        never a playback the user started themselves. */}
-                    <div className="stage relative overflow-hidden rounded-none shadow-none">
-                      <video
-                        className="aspect-[9/16] w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.02]"
-                        src={clipFileUrl(jobId, clip.clip_id)}
-                        poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
-                        controls
-                        preload="none"
-                        playsInline
-                        onMouseEnter={(e) => {
-                          const v = e.currentTarget
-                          if (v.paused) {
-                            v.dataset.hoverPlay = '1'
-                            v.muted = true
-                            void v.play().catch(() => {})
-                          }
-                        }}
-                        onMouseLeave={(e) => {
-                          const v = e.currentTarget
-                          if (v.dataset.hoverPlay) {
-                            delete v.dataset.hoverPlay
-                            v.pause()
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        aria-label="Open in theater mode"
-                        title="Theater mode"
-                        className="absolute left-3 top-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-black/55 px-3 font-mono text-[11px] font-medium text-white shadow-sm backdrop-blur-sm transition-[background-color,transform] duration-200 hover:scale-[1.04] hover:bg-black/70"
-                        onClick={() => onTheater(clip.clip_id)}
-                      >
-                        <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden>
-                          <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                        Theater
-                      </button>
-                      <span className={`${scorePillClass(clip.score * 100)} absolute right-3 top-3 z-10`}>
-                        {Math.round(clip.score * 100)}
-                      </span>
-                      <div className="media-scrim pointer-events-none absolute inset-x-0 bottom-0 z-10 p-4 pb-12">
-                        <h2 className="line-clamp-2 font-semibold leading-snug text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.45)]">
-                          {clip.title}
-                        </h2>
-                        <p className="num mt-1 text-xs text-white/75">
-                          {clip.duration.toFixed(0)}s
-                          {clip.size_mb != null ? ` · ${clip.size_mb.toFixed(1)} MB` : ''}
-                        </p>
-                      </div>
-                    </div>
-                    <div className="p-4">
-                      <Waveform src={clipFileUrl(jobId, clip.clip_id)} className="mb-2" />
-                      {clip.stats && (
-                        <p className="mt-1 font-mono text-xs text-ink-muted">
-                          {clip.stats.views.toLocaleString()} views
-                          {clip.stats.likes != null
-                            ? ` · ${clip.stats.likes.toLocaleString()} likes`
-                            : ''}
-                          {clip.stats.comments != null
-                            ? ` · ${clip.stats.comments.toLocaleString()} comments`
-                            : ''}
-                        </p>
-                      )}
-                      {clip.tracking_mode && (
-                        <p className="mt-2">
-                          <span
-                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11px] font-medium ${
-                              clip.tracking_mode.includes('Face Tracked')
-                                ? 'bg-brand-100 text-brand-800'
-                                : 'bg-ink/5 text-ink-muted'
-                            }`}
-                            title={clip.tracking_mode}
-                          >
-                            <span
-                              className={`h-1.5 w-1.5 rounded-full ${
-                                clip.tracking_mode.includes('Face Tracked') ? 'bg-brand-700' : 'bg-ink-faint'
-                              }`}
-                              aria-hidden
-                            />
-                            {trackingLabel(clip.tracking_mode)}
-                          </span>
-                        </p>
-                      )}
-                      <InteractiveBadges options={options} />
-                      {clip.tags && (
-                        <p className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <TagChip tags={clip.tags} />
-                          {clip.tags.reason && (
-                            <span className="text-xs italic text-ink-muted">
-                              {clip.tags.reason}
-                            </span>
-                          )}
-                        </p>
-                      )}
-                      <SubScoreBars item={clip as Clip & WithP1} />
-                      <KeyframeStrip
-                    item={clip as Clip & WithP1}
-                    fetchPath={`/api/jobs/${jobId}/clips/${clip.clip_id}/keyframes`}
-                  />
-                      <a className="btn-secondary mt-3 w-full" href={apiUrl('/api/jobs/' + jobId + '/clips/' + clip.clip_id + '/render.log')} download="render.log">Download render.log</a>
-                      <a className="btn-primary mt-3 w-full" href={clipFileUrl(jobId, clip.clip_id)} download={clip.filename}>
-                        Download clip
-                      </a>
-                      {clip.thumbnail_url && (
-                        <a
-                          className="mt-2 block text-center text-xs font-medium text-brand-700 hover:underline"
-                          href={apiUrl(clip.thumbnail_url)}
-                          download
-                        >
-                          Download thumbnail
-                        </a>
-                      )}
-                      <AiTextSection
-                        clip={clip}
-                        saving={textBusy}
-                        onSave={onSaveText}
-                      />
-                      <PublishControls
-                        clip={clip}
-                        pendingKey={publishPending}
-                        onPublish={onPublish}
-                        onApproval={onApproval}
-                      />
-                      <TrimControls
-                        clip={clip}
-                        pending={trimPending === clip.clip_id}
-                        onTrim={onTrim}
-                      />
-                    </div>
-                  </article>
-  )
-})
-
 interface Props {
   jobId: string
   onBack: () => void
+  onOpenJob?: (job: Job) => void
 }
 
 /** Source card: embedded YouTube player (click-to-load over the thumbnail)
@@ -1315,7 +1816,7 @@ function SourceCard({ job }: { job: Job }) {
   )
 }
 
-export default function JobDetail({ jobId, onBack }: Props) {
+export default function JobDetail({ jobId, onBack, onOpenJob }: Props) {
   const [job, setJob] = useState<Job | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [publishPending, setPublishPending] = useState<string | null>(null)
@@ -1328,6 +1829,8 @@ export default function JobDetail({ jobId, onBack }: Props) {
   // every render, so publish/AI/trim state stays live inside the
   // lightbox exactly as on the card.
   const [theaterClipId, setTheaterClipId] = useState<string | null>(null)
+  const [queue, setQueue] = useState<Job[]>([])
+  const [clipIndex, setClipIndex] = useState(0)
 
   const refresh = useCallback(async () => {
     try {
@@ -1340,6 +1843,7 @@ export default function JobDetail({ jobId, onBack }: Props) {
 
   useEffect(() => {
     void refresh()
+    listJobs().then(setQueue).catch(() => setQueue([]))
   }, [refresh])
 
   const handlePublish = useCallback(
@@ -1556,11 +2060,42 @@ export default function JobDetail({ jobId, onBack }: Props) {
     job && theaterClipId
       ? (job.clips.find((c) => c.clip_id === theaterClipId) ?? null)
       : null
+  const safeClipIndex = job
+    ? Math.max(0, Math.min(clipIndex, job.clips.length - 1))
+    : 0
+
+  // Review Studio keys: A approve / R reject (same backend approval
+  // call as the buttons), arrows move between clips. Never while
+  // typing or with modifiers; theater overlay keeps its own Escape.
+  useEffect(() => {
+    if (!job || job.status !== 'done' || job.clips.length === 0 || theaterClipId) return
+    function onKey(e: KeyboardEvent) {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+      if (
+        e.target instanceof Element &&
+        e.target.closest('input, textarea, select, [contenteditable]')
+      ) {
+        return
+      }
+      const clip = job?.clips[safeClipIndex]
+      if (!clip) return
+      const key = e.key.toLowerCase()
+      if (key === 'a') void handleApproval(clip.clip_id, 'approved')
+      else if (key === 'r') void handleApproval(clip.clip_id, 'rejected')
+      else if (e.key === 'ArrowLeft') setClipIndex(Math.max(0, safeClipIndex - 1))
+      else if (e.key === 'ArrowRight')
+        setClipIndex(Math.min((job?.clips.length ?? 1) - 1, safeClipIndex + 1))
+      else return
+      e.preventDefault()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [job, safeClipIndex, theaterClipId, handleApproval])
 
   return (
-    <section className="mx-auto max-w-6xl">
+    <section>
       <button type="button" className="btn-secondary" onClick={onBack}>
-        ← All jobs
+        ← Job Queue
       </button>
 
       {error && (
@@ -1583,16 +2118,33 @@ export default function JobDetail({ jobId, onBack }: Props) {
 
       {job && (
         <>
-          <div className="mt-5 flex flex-wrap items-center gap-3">
-            <h1 className="min-w-0 flex-1 truncate text-3xl font-bold tracking-tight" title={job.source}>
-              {job.source}
-            </h1>
-            <StatusBadge status={job.status} step={job.step} />
+          <div className="workspace-head mt-5">
+            <p className="pg-kicker">Review Studio</p>
+            <div className="flex flex-wrap items-center gap-3">
+              <h1
+                className="pg-title min-w-0 flex-1"
+                title={job.source_title || job.source}
+              >
+                {job.source_title || job.source}
+              </h1>
+              <StatusBadge status={job.status} step={job.step} />
+            </div>
+            <p className="num mt-2 text-xs text-ink-muted">
+              {job.source_channel ? `${job.source_channel} · ` : ''}
+              {job.source_type} · requested {job.options.num_clips} clips ·{' '}
+              {new Date(job.created_at * 1000).toLocaleString()}
+            </p>
+            {job.clips.length > 0 && (
+              <p className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-ink-muted">
+                <span className="num font-semibold">
+                  {job.clips.length} candidate clip{job.clips.length === 1 ? '' : 's'} · ranked by score
+                </span>
+                <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--em)' }} />Approved</span>
+                <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--amber)' }} />Pending</span>
+                <span><i className="mr-1.5 inline-block h-[9px] w-[9px] rounded-[3px]" style={{ background: 'var(--rose)' }} />Rejected</span>
+              </p>
+            )}
           </div>
-          <p className="mt-1 font-mono text-xs text-ink-muted">
-            {job.source_type} · requested {job.options.num_clips} clips ·{' '}
-            {new Date(job.created_at * 1000).toLocaleString()}
-          </p>
           {job.origin && (
             <p className="mt-2">
               <OriginBadge job={job} />
@@ -1612,12 +2164,14 @@ export default function JobDetail({ jobId, onBack }: Props) {
             </p>
           )}
 
-          <SourceCard job={job} />
+          {!(job.status === 'done' && job.clips.length > 0) && (
+            <SourceCard job={job} />
+          )}
 
           {(active || job.status === 'failed' || job.status === 'done') && (
             <div className="card mt-5 p-5">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <p className="eyebrow">Progress</p>
+                <div className="card-head"><h2>Job Queue</h2><span className="sub">one GPU worker</span></div>
                 <p className="font-mono text-xs text-ink-muted" role="status">
                   {job.status === 'queued' && 'Queued — waiting for the pipeline to free up'}
                   {job.status === 'running' && (
@@ -1726,28 +2280,6 @@ export default function JobDetail({ jobId, onBack }: Props) {
           )}
 
           {job.status === 'done' &&
-            job.clips.some((c) => (c.approval?.status ?? 'pending') === 'pending') && (
-              <div className="card surface-tint mt-4 flex flex-wrap items-center gap-3 p-4">
-                <div className="min-w-0 flex-1">
-                  <p className="font-medium">Review &amp; approve</p>
-                  <p className="text-sm text-ink-muted">
-                    Publishing needs your explicit approval for every clip.
-                    Approve clips one by one on their cards, or approve all
-                    pending clips here.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => void handleApproveAll()}
-                >
-                  Approve all pending (
-                  {job.clips.filter((c) => (c.approval?.status ?? 'pending') === 'pending').length})
-                </button>
-              </div>
-            )}
-
-          {job.status === 'done' &&
             job.clips.some((c) => c.publish.youtube.status === 'published') && (
               <div className="card mt-4 p-4">
                 <div className="flex flex-wrap items-center gap-3">
@@ -1787,24 +2319,27 @@ export default function JobDetail({ jobId, onBack }: Props) {
               </div>
             )}
 
-          <div id="clips-grid" className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-            {job.clips.map((clip) => (
-              <ClipCard
-                key={clip.clip_id}
-                jobId={job.id}
-                options={job.options}
-                clip={clip}
-                textBusy={textBusy}
+          {job.status === 'done' && job.clips.length > 0 && (
+            <div className="mt-6">
+              <ReviewStudio
+                job={job}
+                queue={queue}
+                index={safeClipIndex}
+                onIndex={setClipIndex}
                 publishPending={publishPending}
+                textBusy={textBusy}
                 trimPending={trimPending}
                 onTheater={setTheaterClipId}
                 onSaveText={handleSaveText}
                 onPublish={handlePublish}
                 onApproval={handleApproval}
+                onApproveAll={() => void handleApproveAll()}
                 onTrim={handleTrim}
+                sourceCard={<SourceCard job={job} />}
+                onOpenJob={onOpenJob}
               />
-            ))}
-          </div>
+            </div>
+          )}
 
           {theaterClip && (
             <TheaterOverlay

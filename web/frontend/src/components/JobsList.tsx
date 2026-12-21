@@ -1,25 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { diagnostics, type Diagnostic, apiUrl, deleteJob, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
+import { createYouTubeJob, diagnostics, type Diagnostic, apiUrl, deleteJob, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
 import type { Client, FeedbackSummary, Insights, Job, JobStatus, ReviewerReportCard } from '../api'
-import { ProgressBar } from './Progress'
+import { ProgressBar, progressFraction } from './Progress'
 import { celebrateJob } from './Celebration'
 
 /** Series 4: the workspace chip shown on job rows/headers. */
 export function ClientBadge({ job }: { job: Job }) {
   if (!job.client_name) return null
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-100 px-2.5 py-1 font-mono text-[11px] font-medium text-brand-800">
+    <span className="pg-pill ok">
       {job.client_name}
     </span>
   )
 }
 
+/* Prototype status colours: queued muted, running sky, review amber,
+   done emerald, needs-care rose (soft pill backgrounds). */
 const STATUS_STYLES: Record<JobStatus, string> = {
-  queued: 'bg-amber-100 text-amber-900',
+  queued: 'bg-ink/5 text-ink-muted',
   running: 'bg-sky-100 text-sky-900',
-  awaiting_selection: 'bg-violet-100 text-violet-900',
+  awaiting_selection: 'bg-amber-100 text-amber-900',
   done: 'bg-brand-100 text-brand-800',
   failed: 'bg-red-100 text-red-900',
+}
+const STATUS_LABELS: Record<JobStatus, string> = {
+  queued: 'Queued',
+  running: 'Running',
+  awaiting_selection: 'Awaiting review',
+  done: 'Done',
+  failed: 'Needs care',
 }
 
 export function StatusBadge({ status, step }: { status: JobStatus; step?: string | null }) {
@@ -28,7 +37,7 @@ export function StatusBadge({ status, step }: { status: JobStatus; step?: string
       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-xs font-medium ${STATUS_STYLES[status]}`}
     >
       {status === 'running' && <span className="status-dot" aria-hidden />}
-      {status === 'awaiting_selection' ? 'awaiting selection' : status}
+      {STATUS_LABELS[status]}
       {status === 'running' && step ? ` · ${step}` : ''}
     </span>
   )
@@ -45,7 +54,7 @@ export function OriginBadge({ job }: { job: Job }) {
       ? `Auto · ${origin.channel_name ?? 'channel'}`
       : `Live · window ${(origin.window_index ?? 0) + 1}`
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-100 px-2.5 py-1 font-mono text-[11px] font-medium text-violet-900">
+    <span className="pg-pill violet">
       {label}
     </span>
   )
@@ -119,7 +128,7 @@ function HealthPanel() {
     setError('')
     try { setChecks(await diagnostics()) } catch (err) { setError(String(err)) }
   }
-  return <details className="rounded-2xl border border-ink/10 bg-white p-4" onToggle={e => { if (e.currentTarget.open) void refresh() }}>
+  return <details className="rounded-[18px] border border-ink/10 bg-white p-4" onToggle={e => { if (e.currentTarget.open) void refresh() }}>
     <summary className="cursor-pointer font-semibold">System health</summary>
     <button type="button" className="btn-secondary my-3" onClick={refresh}>Check again</button>
     {error && <p role="alert">{error}</p>}
@@ -179,7 +188,7 @@ function InsightsCard() {
 
   return (
     <div className="card surface-tint mt-6 p-5">
-      <p className="eyebrow">Performance insights</p>
+      <div className="card-head"><h2>Openings that travel</h2><span className="sub">avg views</span></div>
       {insights.total_clips_with_stats === 0 ? (
         <p className="mt-2 text-sm text-ink-muted">
           No published-clip stats yet. Publish a clip, then use “Refresh
@@ -211,14 +220,14 @@ function InsightsCard() {
           </div>
           <p className="mt-3 text-sm text-ink-muted">
             {insights.boost_pattern
-              ? `“${PATTERN_LABELS[insights.boost_pattern]}” qualify for the scoring bias — tick “Use performance insights” on a new job to apply it (never on by default).`
+              ? `“${PATTERN_LABELS[insights.boost_pattern]}” qualify for the scoring bias — tick “Scoring boost” on a new job to apply it (never on by default).`
               : 'No pattern qualifies for the scoring bias yet (needs a bucket at 1.5× the overall average from at least 3 clips).'}
           </p>
         </>
       )}
       {reportCard && (
         <div className="mt-3 border-t border-ink/10 pt-3">
-          <p className="eyebrow">Reviewer agent report card</p>
+          <div className="card-head"><h2>Reviewer report card</h2><span className="sub">agent vs you</span></div>
           {reportCard.agreement_rate === null ? (
             <p className="mt-1.5 text-sm text-ink-muted">
               No agent-vs-you decisions yet. Run a Review job with the reviewer
@@ -268,6 +277,7 @@ export default function JobsList({ onOpen }: Props) {
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('all')
   const [loading, setLoading] = useState(true)
+  const [retryingId, setRetryingId] = useState<string | null>(null)
   const requestId = useRef(0)
 
   // Extras pack: remember the last-seen status per job so a poll that
@@ -332,6 +342,22 @@ export default function JobsList({ onOpen }: Props) {
     }
   }, [anyActive, refresh])
 
+  /* Retry = a fresh job from the same source + options (the backend
+     has no retry endpoint). YouTube only — an uploaded file is gone
+     from the browser, so those honestly need a re-upload. */
+  async function retry(job: Job) {
+    if (job.source_type !== 'youtube' || retryingId) return
+    setRetryingId(job.id)
+    setError(null)
+    try {
+      const fresh = await createYouTubeJob(job.source, job.options, job.client_id)
+      onOpen(fresh)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Retry failed')
+      setRetryingId(null)
+    }
+  }
+
   async function remove(id: string) {
     await deleteJob(id)
     await refresh()
@@ -352,19 +378,34 @@ export default function JobsList({ onOpen }: Props) {
   )
 
   return (
-    <section className="mx-auto max-w-4xl">
-      <p className="eyebrow">Jobs</p>
-      <h1 className="mt-2 text-4xl font-bold tracking-tight">Your clipping jobs</h1>
+    <section>
+      {/* Prototype head: title left, search right, chips below. */}
+      <div className="workspace-head flex flex-wrap items-end gap-5">
+        <div className="min-w-0 flex-1">
+          <p className="pg-kicker">Every source, one queue</p>
+          <h1 className="pg-title">Jobs that keep the factory fed.</h1>
+          <p className="pg-lede">
+            One GPU worker, honest progress, and every job one click from
+            review. Growth loves a full queue.
+          </p>
+        </div>
+        {jobs.length > 0 && (
+          <div className="flex items-center gap-3">
+            <input type="search" className="field w-72 max-w-full" aria-label="Search jobs" placeholder="Search title or channel…" value={query} onChange={event => setQuery(event.target.value)} />
+            <span role="status" className="num text-sm text-ink-muted">{visibleJobs.length} of {jobs.length}</span>
+          </div>
+        )}
+      </div>
       {jobs.length > 0 && (
-        <p className="mt-4 flex flex-wrap gap-2" aria-label="Totals">
-          <span className="inline-flex items-center gap-2 rounded-full border border-ink/10 bg-white px-3.5 py-1.5 text-sm shadow-card">
-            Jobs <span className="num font-semibold text-brand-800">{jobs.length}</span>
+        <p className="flex flex-wrap gap-2" aria-label="Totals">
+          <span className="pg-pill">
+            Jobs <span className="num font-semibold" style={{ color: 'var(--em)' }}>{jobs.length}</span>
           </span>
-          <span className="inline-flex items-center gap-2 rounded-full border border-ink/10 bg-white px-3.5 py-1.5 text-sm shadow-card">
-            Clips made <span className="num font-semibold text-brand-800">{totalClips}</span>
+          <span className="pg-pill">
+            Clips made <span className="num font-semibold" style={{ color: 'var(--em)' }}>{totalClips}</span>
           </span>
-          <span className="inline-flex items-center gap-2 rounded-full border border-ink/10 bg-white px-3.5 py-1.5 text-sm shadow-card">
-            Published <span className="num font-semibold text-brand-800">{totalPublished}</span>
+          <span className="pg-pill">
+            Published <span className="num font-semibold" style={{ color: 'var(--em)' }}>{totalPublished}</span>
           </span>
         </p>
       )}
@@ -375,60 +416,65 @@ export default function JobsList({ onOpen }: Props) {
         </p>
       )}
 
-      <HealthPanel />
-      <InsightsCard />
-
-      {clients.length > 0 && jobs.length > 0 && (
-        <div className="mt-6 flex items-center gap-3">
-          <label htmlFor="client_filter" className="font-medium">
-            Client
-          </label>
-          <select
-            id="client_filter"
-            className="field max-w-xs"
-            value={clientFilter}
-            onChange={(e) => setClientFilter(e.target.value)}
-          >
-            <option value="all">All clients</option>
-            <option value="none">Personal (no client)</option>
-            {clients.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
-
       {jobs.length > 0 && (
-        <div className="mt-5 grid items-center gap-3 sm:grid-cols-[1fr_12rem_auto]">
-          <input type="search" className="field" aria-label="Search jobs" placeholder="Search videos, clips or clients" value={query} onChange={event => setQuery(event.target.value)} />
-          <select className="field" aria-label="Job status" value={status} onChange={event => setStatus(event.target.value)}>
-            <option value="all">All statuses</option>
-            <option value="awaiting_selection">Needs review</option>
-            <option value="running">Running</option>
-            <option value="queued">Queued</option>
-            <option value="done">Completed</option>
-            <option value="failed">Failed</option>
-          </select>
-          <span role="status" className="num text-sm text-ink-muted">{visibleJobs.length} of {jobs.length}</span>
+        <div className="mt-4 flex flex-wrap items-center gap-2" role="group" aria-label="Filter jobs">
+          {([
+            ['all', 'All'],
+            ['awaiting_selection', 'Awaiting review'],
+            ['running', 'Running'],
+            ['queued', 'Queued'],
+            ['done', 'Done'],
+            ['failed', 'Needs care'],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={status === value}
+              className={`pg-chip${status === value ? ' active' : ''}`}
+              onClick={() => setStatus(value)}
+            >
+              {label}
+            </button>
+          ))}
+          {clients.length > 0 && (
+            <label className="ml-auto flex items-center gap-2 text-sm">
+              Client
+              <select
+                id="client_filter"
+                className="field w-auto py-1.5"
+                value={clientFilter}
+                onChange={(e) => setClientFilter(e.target.value)}
+              >
+                <option value="all">All clients</option>
+                <option value="none">Personal (no client)</option>
+                {clients.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
       )}
       {loading ? <p role="status" className="mt-6">Loading jobs…</p> : error && !jobs.length ? null : jobs.length === 0 ? (
         <div className="empty-state mt-6">
-          No jobs yet. Start one from the “New Job” tab.
+          No jobs yet. Start one from the “New Job” button — it joins the
+          queue behind the current GPU job.
         </div>
       ) : visibleJobs.length === 0 ? (
         <div className="empty-state mt-6">
-          No matching jobs.{' '}
+          No jobs match — clear the search and the queue is right there.{' '}
           <button className="font-semibold text-brand-800 underline" onClick={() => { setQuery(''); setStatus('all'); setClientFilter('all') }}>Clear filters</button>
         </div>
       ) : (
-        <ul className="mt-6 space-y-3">
-          {visibleJobs.map((job) => (
-            <li key={job.id} className="card card-hover group flex flex-wrap items-center gap-3 p-4">
+        <ul className="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {visibleJobs.map((job) => {
+            const pct = Math.round(progressFraction(job) * 100)
+            return (
+            <li key={job.id} className="card card-hover group flex flex-col gap-3 p-4">
               {job.thumbnail_url ? (
-                <span className="relative block w-full shrink-0 overflow-hidden rounded-xl shadow-[0_6px_16px_-8px_rgba(28,42,33,0.45)] ring-1 ring-ink/10 sm:w-48">
+                <span className="relative block w-full shrink-0 overflow-hidden rounded-[10px] ring-1 ring-ink/10">
                   <img
                     src={job.thumbnail_url}
                     alt=""
@@ -438,11 +484,12 @@ export default function JobsList({ onOpen }: Props) {
                   <span className="media-scrim pointer-events-none absolute inset-x-0 bottom-0 flex items-end px-2.5 pb-1.5 pt-8">
                     <span className="num text-[11px] font-medium text-white/95">
                       {job.clips.length} clip{job.clips.length === 1 ? '' : 's'}
+                      {job.source_duration ? ` · ${Math.floor(job.source_duration / 60)}:${String(Math.floor(job.source_duration % 60)).padStart(2, '0')}` : ''}
                     </span>
                   </span>
                 </span>
               ) : (
-                <span className="flex aspect-video w-full shrink-0 items-center justify-center rounded-xl bg-ink text-ink-faint ring-1 ring-ink/10 sm:w-48">
+                <span className="flex aspect-video w-full shrink-0 items-center justify-center rounded-[10px] bg-ink text-ink-faint ring-1 ring-ink/10">
                   <svg viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
                     <rect x="3" y="5" width="18" height="14" rx="2" />
                     <path d="M10 9.5v5l4.5-2.5z" fill="currentColor" stroke="none" />
@@ -450,42 +497,86 @@ export default function JobsList({ onOpen }: Props) {
                 </span>
               )}
               <div className="min-w-0 flex-1">
-                <p className="truncate font-medium" title={job.source_title ?? undefined}>
+                <p className="line-clamp-2 text-[15px] font-semibold leading-snug" title={job.source_title ?? undefined}>
                   {job.source_title || (job.source_type === 'youtube' ? 'YouTube video' : job.source)}
                 </p>
                 <p className="mt-0.5 font-mono text-xs text-ink-muted">
-                  {job.source_channel || job.source_type} · {job.source_duration ? Math.floor(job.source_duration / 60) + ':' + String(Math.floor(job.source_duration % 60)).padStart(2, '0') + ' · ' : ''}{new Date(job.created_at * 1000).toLocaleString()} ·{' '}
+                  {job.source_channel || job.source_type} · {new Date(job.created_at * 1000).toLocaleString()} ·{' '}
                   {job.clips.length} clip{job.clips.length === 1 ? '' : 's'}
                 </p>
-                {(job.origin || job.client_name) && (
-                  <p className="mt-1.5 flex flex-wrap gap-1.5">
-                    <OriginBadge job={job} />
-                    <ClientBadge job={job} />
-                  </p>
-                )}
+                <p className="mt-2 flex flex-wrap gap-1.5">
+                  <OriginBadge job={job} />
+                  <ClientBadge job={job} />
+                  {job.clips.length > 0 && (
+                    <span className="pg-pill">{job.clips.length} candidates</span>
+                  )}
+                  {job.clips.some((c) => c.approval?.status === 'approved') && (
+                    <span className="pg-pill ok">
+                      {job.clips.filter((c) => c.approval?.status === 'approved').length} approved
+                    </span>
+                  )}
+                  <span className="pg-pill">
+                    Whisper {job.options.model}
+                    {job.options.language ? ` · ${job.options.language === 'hi' ? 'Hindi' : job.options.language === 'en' ? 'English' : job.options.language}` : ' · Auto'}
+                  </span>
+                </p>
                 {(job.status === 'running' || job.status === 'queued') && (
-                  <ProgressBar job={job} className="mt-2 max-w-xs" />
+                  <div className="mt-2.5 flex items-center gap-2.5">
+                    <ProgressBar job={job} className="flex-1" />
+                    <span className="num text-xs font-semibold" aria-label={`Progress ${pct} percent`}>
+                      {job.status === 'queued' ? 'queued' : `${pct}%`}
+                    </span>
+                  </div>
                 )}
                 {job.status === 'failed' && job.error && (
                   <p className="mt-1 line-clamp-2 text-sm text-red-800">{job.error}</p>
                 )}
+                {job.status === 'failed' && job.source_type === 'upload' && (
+                  <p className="mt-1 text-xs text-ink-muted">
+                    Uploaded source — retry needs the file again via New Job.
+                  </p>
+                )}
               </div>
-              <StatusBadge status={job.status} step={job.step} />
-              <button type="button" className="btn-secondary" onClick={() => onOpen(job)}>
-                Open
-              </button>
-              <button
-                type="button"
-                className="btn-secondary hover:border-red-300 hover:text-red-700"
-                onClick={() => void remove(job.id)}
-              >
-                Delete
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge status={job.status} step={job.step} />
+                <span className="flex-1" />
+                {job.status === 'failed' && job.source_type === 'youtube' && (
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={retryingId === job.id}
+                    title="Start a fresh job from the same source and options"
+                    onClick={() => void retry(job)}
+                  >
+                    {retryingId === job.id ? 'Retrying…' : 'Retry'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={job.status === 'awaiting_selection' ? 'btn-primary' : 'btn-secondary'}
+                  onClick={() => onOpen(job)}
+                >
+                  {job.status === 'awaiting_selection' ? 'Review clips' : 'Details'}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary hover:border-red-300 hover:text-red-700"
+                  onClick={() => void remove(job.id)}
+                >
+                  Delete
+                </button>
+              </div>
               <ClipPreviewStrip job={job} onOpen={onOpen} />
             </li>
-          ))}
+            )
+          })}
         </ul>
       )}
+
+      <div className="mt-8 space-y-4">
+        <HealthPanel />
+        <InsightsCard />
+      </div>
     </section>
   )
 }
