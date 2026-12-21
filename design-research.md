@@ -77,3 +77,72 @@ it. It must look designed by a senior human product designer, not AI-generated.
 - Microinteraction principles (motion with intent, reduced motion):
   https://raw.githubusercontent.com/nexu-io/open-design/f5802718403f1d473ed7bf4acde4ab12b9e2a361/plugins/community/hallmark/references/microinteractions.md
 - Motion polish / restraint: https://www.skillopedia.ai/skills/motion-polish
+
+## Scroll-driven animation + black design (21 Dec 2026, voice-note follow-up)
+
+Brief: as the visitor scrolls, things design/change and new text/details
+arrive; black as the interactive design colour, shades inspired by top
+developer-designed sites.
+
+### Research findings
+
+- **CSS scroll-driven animations are Baseline Newly available (Oct 2026)** —
+  Chrome 115, Safari 26, Firefox 159. `animation-timeline: scroll()` maps
+  progress to a scroller (progress bars, parallax); `view()` maps to an
+  element crossing the viewport (reveals). They run off the main thread,
+  no scroll listeners. `animation-timeline` must come *after* the
+  `animation` shorthand (the shorthand resets it), and a tiny non-zero
+  duration keeps Firefox happy. Fallback discipline: visible resting state
+  first, scroll animation layered inside `@supports`, never `opacity:0`
+  outside it — unsupported browsers get final state, not invisible content.
+- **GSAP ScrollTrigger patterns** (implemented natively here, no CDN):
+  basic trigger (fire on enter ≈ IntersectionObserver), scrub (animation
+  progress = scroll progress, forward and back), pin + timeline (section
+  holds while sequenced reveals play). Apple-style pages are pinned scenes:
+  the visitor controls the projector, beats replace sections, one point
+  per scene. Native equivalent: tall section (340vh) + `position:sticky`
+  stage + scroll-progress → step index, with click scrolling to the
+  matching position so scroll remains the single source of truth.
+- **Black done right**: leading dark themes rarely use pure #000 as the
+  only surface — Linear/Vercel/Raycast layer near-blacks (#08090a canvas,
+  #141516 surface, #1d1e20 raised, white/8% hairlines, off-white text
+  #f7f8f8, muted grey that still passes AA). Pure black is reserved for
+  the page floor/deepest layer; elevation comes from layered greys, not
+  shadows. One accent, budgeted like a scarce resource. Here: #000 floor,
+  #0a0a0a/#0e100f/#161918 layers, emerald only.
+- **Motion discipline**: parallax speed differentials small (hero copy
+  −26px, stage +34px over one viewport), reveals 600ms ease-out with
+  stagger, ticker velocity responds to scroll delta then decays.
+  `prefers-reduced-motion` disables pin/parallax/ticker/reveals and shows
+  final state; pin only on wide+tall viewports so mobile never traps.
+
+### Applied in dashboard.html
+
+Scroll progress line (CSS `scroll()` timeline, JS fallback), hero
+parallax/fade, sticky pinned How-it-works driven by scroll (click scrolls
+to step, autoplay yields while pinned section is in view), staggered
+blur-rise reveals, heading word-reveal + kicker line-draw, stats/bars on
+enter, bento/board/calendar stagger, scroll-reactive ticker, black layered
+system. Browser-check tells fixed: richer CSS podcast scene instead of
+grey silhouette, dead-space fills, wrap fixes, calendar today computed by
+JS (Monday-first), approve button checkmark/disabled state, factory tile
+labelled 6 of 10 clips with separate week dots, micro-label contrast up.
+
+### Sources
+
+- CSS scroll-driven animations, Baseline Oct 2026, support + fallback:
+  https://flaviocopes.com/css-scroll-driven-animations/
+  https://www.tamingui.com/guides/scroll-driven-animations-replace-listeners/
+  https://www.equero.dev/posts/css-scroll-driven-animations-guide/
+  https://syedtasavour.com/journal/css-scroll-driven-animations-scroll-view-timelines
+  https://dev.to/richicodes/scroll-driven-animations-are-baseline-at-last-3c8g
+- ScrollTrigger pin/scrub/trigger patterns, Apple-style scroll stories:
+  https://kinepage.app/guides/gsap-scroll-stories-without-webgl
+  https://code-and-design.org/tutorials/gsap-scrolltrigger-tutorial/
+  https://lobehub.com/skills/scanady-nexus-agents-design-scroll-storytelling
+  https://vulk.dev/blog/how-to-build-an-apple-style-scroll-website-with-ai
+- Black/near-black layered design systems:
+  https://www.colormixed.com/fashion/black-in-web-design-dark-mode-done-right-in-2026
+  https://claude-design-skills.convoke.software/styles/linear-dark-saas
+  https://www.bonniexu.com/blogs/blog-ui-style-cheatsheet
+  https://kevinchamplin.com/blog/distinctive-web-ui-design-field-guide

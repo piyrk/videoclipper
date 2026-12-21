@@ -11,9 +11,9 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=Host+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0a0d0c;--bg2:#0e1211;--panel:#111614;--panel2:#151b19;
+:root{--bg:#000;--bg2:#0a0a0a;--panel:#0e100f;--panel2:#161918;
 --line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.15);
---ink:#edf2ee;--muted:#9db0a4;--faint:#6b7d72;
+--ink:#f4f7f5;--muted:#a9bab0;--faint:#84968b;
 --em:#14d98c;--em-ink:#04150c;--em-soft:rgba(20,217,140,.1);
 --amber:#e8b34b;--rose:#f0718a;--r-card:14px;--r-btn:8px;
 --ease:cubic-bezier(.22,.8,.3,1)}
@@ -34,7 +34,7 @@ h2{font-size:clamp(28px,3.6vw,40px);line-height:1.12;font-weight:700}
 section{padding:88px 0}
 .sec-head{margin-bottom:40px}
 .sec-head .kicker{font-size:13px;font-weight:600;color:var(--em);margin:0 0 10px}
-.nav{position:sticky;top:0;z-index:50;background:rgba(10,13,12,.86);
+.nav{position:sticky;top:0;z-index:50;background:rgba(0,0,0,.88);
 backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
 .nav-in{display:flex;align-items:center;gap:28px;height:60px}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;text-decoration:none;font-size:15px}
@@ -248,6 +248,66 @@ section{padding:60px 0}
 .cal{grid-template-columns:repeat(4,1fr)}
 .bar-row{grid-template-columns:92px 1fr 28px}
 .step-panel{padding:24px 20px}}
+
+/* scroll-driven layer */
+.scroll-progress{position:fixed;top:0;left:0;height:2px;width:100%;background:var(--em);transform-origin:0 50%;transform:scaleX(0);z-index:80}
+@supports (animation-timeline:scroll()){
+.scroll-progress{animation:scrollGrow 1ms linear both;animation-timeline:scroll(root block)}
+@keyframes scrollGrow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+}
+.hero-copy,.stage{will-change:transform,opacity}
+.ticker{overflow:hidden;border-bottom:1px solid var(--line);background:#050505;padding:14px 0;white-space:nowrap}
+.ticker-track{display:inline-flex;gap:44px;padding-right:44px;will-change:transform;font-family:"JetBrains Mono",monospace;font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
+.ticker-track b{color:var(--em);font-weight:600}
+.reveal{filter:blur(6px);transition:opacity .6s var(--ease),transform .6s var(--ease),filter .6s var(--ease)}
+.reveal.in{filter:blur(0)}
+.sec-head .kicker{display:flex;align-items:center;gap:14px}
+.sec-head .kicker::after{content:"";height:1px;flex:0 0 72px;background:var(--em);transform-origin:0 50%;transform:scaleX(0);transition:transform .7s var(--ease) .15s}
+.sec-head.in .kicker::after{transform:scaleX(1)}
+h2 .word{display:inline-block;opacity:0;transform:translateY(14px);transition:opacity .5s var(--ease),transform .5s var(--ease)}
+.sec-head.in h2 .word,.cta .reveal.in h2 .word{opacity:1;transform:none}
+.phone-scene{position:absolute;inset:0;z-index:1;overflow:hidden;background:radial-gradient(90% 55% at 72% 22%,rgba(20,217,140,.28),transparent 58%),linear-gradient(165deg,#1c2b22,#0b1711 58%,#050b08)}
+.phone-scene::before{content:"";position:absolute;inset:18% -20% auto;height:42%;background:repeating-linear-gradient(90deg,rgba(255,255,255,.055) 0 1px,transparent 1px 18px);transform:skewY(-4deg)}
+.scene-light{position:absolute;right:18px;top:96px;width:54px;height:54px;border-radius:50%;background:radial-gradient(circle,rgba(255,255,255,.9),rgba(20,217,140,.25) 42%,transparent 70%);filter:blur(2px)}
+.scene-figure{position:absolute;left:50%;top:31%;width:118px;height:150px;transform:translateX(-58%)}
+.scene-head{position:absolute;left:34px;top:0;width:52px;height:62px;border-radius:46% 46% 42% 42%;background:linear-gradient(145deg,#3a2b22,#17100c 72%);box-shadow:inset -10px 0 18px rgba(20,217,140,.28)}
+.scene-hair{position:absolute;left:30px;top:-4px;width:60px;height:34px;border-radius:50% 50% 38% 38%;background:#090909}
+.scene-body{position:absolute;left:8px;bottom:0;width:104px;height:92px;border-radius:52px 52px 18px 18px;background:linear-gradient(150deg,#202b26,#0c1210 75%);box-shadow:inset -14px 0 24px rgba(20,217,140,.16)}
+.scene-phones{position:absolute;left:25px;top:18px;width:70px;height:44px;border:5px solid #111;border-bottom:0;border-radius:40px 40px 0 0}
+.scene-phones::before,.scene-phones::after{content:"";position:absolute;top:30px;width:14px;height:28px;border-radius:7px;background:#161616;border:1px solid rgba(255,255,255,.18)}
+.scene-phones::before{left:-12px}.scene-phones::after{right:-12px}
+.scene-mic{position:absolute;right:12px;top:150px;width:72px;height:90px;transform:rotate(-18deg)}
+.scene-mic::before{content:"";position:absolute;right:0;top:0;width:24px;height:58px;border-radius:14px;background:repeating-linear-gradient(0deg,#222 0 3px,#101010 3px 6px);border:1px solid rgba(255,255,255,.22);box-shadow:0 10px 24px rgba(0,0,0,.5)}
+.scene-mic::after{content:"";position:absolute;right:28px;top:48px;width:58px;height:5px;border-radius:3px;background:#222;transform:rotate(38deg);transform-origin:right}
+.scene-wave{position:absolute;left:16px;right:16px;bottom:118px;height:28px;display:flex;align-items:center;gap:3px;opacity:.75}
+.scene-wave i{flex:1;background:rgba(20,217,140,.65);border-radius:2px}
+.phone-top span:first-child{white-space:nowrap;font-weight:600}
+.phone-top .mono{font-size:9px;white-space:nowrap;color:rgba(255,255,255,.78)}
+.caption{z-index:4;background:linear-gradient(90deg,rgba(0,0,0,.55),rgba(0,0,0,.18));border-radius:8px;padding:6px 8px}
+.tile{padding:24px}
+.tile .demo{padding-top:18px}
+.mini-chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.mini-chips span{font-size:12px;color:var(--muted);border:1px solid var(--line2);border-radius:999px;padding:4px 10px}
+.board-grid{align-items:stretch}
+.board{display:flex;flex-direction:column}
+.cal{flex:1;align-content:center}
+.cal .day .dl{font-size:11px;white-space:nowrap}
+.step-panel{min-height:348px}
+@media (min-width:1021px) and (min-height:720px){
+.scroll-story{height:340vh;padding:0}
+.scroll-pin{position:sticky;top:60px;min-height:calc(100vh - 60px);display:flex;flex-direction:column;justify-content:center;padding-top:36px;padding-bottom:36px}
+.scroll-story .sec-head{margin-bottom:26px}
+.scroll-story .step button{padding:8px 10px 8px 0}
+.scroll-story .step-panel{position:static;min-height:330px;padding:28px}
+.scroll-story .panel-demo{margin-top:20px;padding:16px}
+}
+@media (prefers-reduced-motion:reduce){
+.scroll-progress{display:none}
+.reveal{filter:none}
+h2 .word{opacity:1;transform:none}
+.scroll-story{height:auto;padding:88px 0}
+.scroll-pin{position:static;min-height:0;display:block}
+}
 @media (prefers-reduced-motion:reduce){
 html{scroll-behavior:auto}
 *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
@@ -255,6 +315,7 @@ html{scroll-behavior:auto}
 </style>
 </head>
 <body>
+<div class="scroll-progress" id="scrollProgress" aria-hidden="true"></div>
 <header class="nav">
 <div class="wrap nav-in">
 <a class="brand" href="#top" aria-label="Universal Clipper home">
@@ -269,7 +330,7 @@ Universal Clipper</a>
 <main id="top">
 <div class="hero">
 <div class="wrap hero-grid">
-<div>
+<div class="hero-copy">
 <h1>Long podcasts in.<br><span class="accent">Approved Shorts</span> out.</h1>
 <p class="hero-sub">Universal Clipper watches a two-hour podcast, finds the moments worth clipping, scores them, and renders vertical Shorts — but nothing publishes until you approve it. Five to ten Shorts a day, from your own RTX 3050.</p>
 <div class="hero-actions">
@@ -288,10 +349,7 @@ Universal Clipper</a>
 <div class="phone-top"><span>Founder's Table</span><span class="mono">1080×1920 · 30fps</span></div>
 <div class="phone-show"><div class="show">Building a D2C brand<br>from Indore</div>
 <span class="hook">HOOK IN 2 SECONDS</span></div>
-<svg class="speaker" width="86" height="86" viewBox="0 0 86 86" fill="none" aria-hidden="true">
-<circle cx="43" cy="32" r="17" fill="rgba(255,255,255,.16)"/>
-<path d="M14 82c4-17 15-25 29-25s25 8 29 25" fill="rgba(255,255,255,.16)"/>
-<rect x="58" y="44" width="7" height="22" rx="3.5" fill="#14d98c"/></svg>
+<div class="phone-scene" aria-hidden="true"><span class="scene-light"></span><span class="scene-figure"><span class="scene-body"></span><span class="scene-head"></span><span class="scene-hair"></span><span class="scene-phones"></span></span><span class="scene-mic"></span><span class="scene-wave"><i style="height:30%"></i><i style="height:62%"></i><i style="height:44%"></i><i style="height:88%"></i><i style="height:54%"></i><i style="height:76%"></i><i style="height:38%"></i><i style="height:66%"></i><i style="height:48%"></i><i style="height:82%"></i><i style="height:36%"></i><i style="height:58%"></i></span></div>
 <p class="caption" id="heroCaption"></p>
 <div class="phone-foot"><span>@yourshortsfactory</span><span class="mono" id="heroTime">0:00 / 0:48</span></div>
 <div class="progress" id="heroProgress"></div>
@@ -326,8 +384,9 @@ Universal Clipper</a>
 <div class="stat reveal"><div class="num"><span data-count="0">0</span></div><div class="lab">Clips published without your explicit approval. Ever.</div></div>
 </div>
 </div>
-<section id="how">
-<div class="wrap">
+<div class="ticker" aria-hidden="true"><div class="ticker-track" id="tickerTrack"><span>Podcast in</span><b>AI scores</b><span>You approve</span><b>9:16 render</b><span>Publish</span><b>5–10 / day</b><span>RTX 3050</span><b>Nothing auto-publishes</b><span>Podcast in</span><b>AI scores</b><span>You approve</span><b>9:16 render</b><span>Publish</span><b>5–10 / day</b><span>RTX 3050</span><b>Nothing auto-publishes</b></div></div>
+<section id="how" class="scroll-story">
+<div class="wrap scroll-pin">
 <div class="sec-head reveal">
 <p class="kicker">How it works</p>
 <h2>From a podcast link to a published Short</h2>
@@ -369,11 +428,11 @@ Universal Clipper</a>
 </article>
 <article class="tile tile-narrow reveal">
 <h3>Today's factory</h3>
-<p>Approved clips against the daily target.</p>
+<p>Clips approved today against the daily target.</p>
 <div class="demo">
 <div class="factory-num"><span data-count="6">0</span><span class="of"> / 10</span></div>
-<div class="week-dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i class="today"></i><i class="ahead"></i></div>
-<p style="margin-top:12px;font-size:12.5px;color:var(--faint)">Mon–Sun · today highlighted</p>
+<div class="week-dots" aria-hidden="true"><i class="today"></i><i class="ahead"></i><i class="ahead"></i><i class="ahead"></i><i class="ahead"></i><i class="ahead"></i><i class="ahead"></i></div>
+<p style="margin-top:12px;font-size:12.5px;color:var(--muted)">6 of 10 clips today · week: Mon today</p>
 </div>
 </article>
 <article class="tile tile-half reveal">
@@ -388,7 +447,7 @@ Universal Clipper</a>
 <article class="tile tile-half reveal">
 <h3>Captions that keep up</h3>
 <p>Word-level karaoke highlighting in Devanagari or English, timed to the voice. Hindi stays Hindi — language is set explicitly, never guessed into the wrong script.</p>
-<div class="demo"><p class="karaoke-demo" id="karaokeDemo"></p></div>
+<div class="demo"><p class="karaoke-demo" id="karaokeDemo"></p><div class="mini-chips"><span>Devanagari</span><span>English</span><span>Safe-zone placed</span></div></div>
 </article>
 <article class="tile tile-half reveal">
 <h3>Review ten clips in minutes</h3>
@@ -408,6 +467,7 @@ Universal Clipper</a>
 <div class="demo"><div class="queue-rows">
 <div class="qrow"><span>Channel monitor</span><span class="st st-done">Notify only</span></div>
 <div class="qrow"><span>Scoring boost</span><span class="st st-wait">Off</span></div>
+<div class="qrow"><span>Reviewer</span><span class="st st-done">Assist mode</span></div>
 <div class="qrow"><span>Auto-publish</span><span class="st st-wait">Permanently off</span></div>
 </div></div>
 </article>
@@ -515,16 +575,25 @@ var io = ('IntersectionObserver' in window) ? new IntersectionObserver(function(
     io.unobserve(en.target);
   });
 },{threshold:.25}) : null;
+document.querySelectorAll('h2').forEach(function(h){
+  h.innerHTML = h.textContent.trim().split(/\s+/).map(function(w,i){
+    return '<span class="word" style="transition-delay:'+(i*55)+'ms">'+w+'</span>';
+  }).join(' ');
+});
 document.querySelectorAll('.reveal').forEach(function(el){
+  var sibs = el.parentElement ? Array.prototype.indexOf.call(el.parentElement.children, el) : 0;
+  el.style.transitionDelay = Math.min(sibs,6)*70+'ms';
   if(io) io.observe(el); else el.classList.add('in');
 });
 /* hero counters + bars run on load */
 document.querySelectorAll('.hero [data-count]').forEach(countUp);
-setTimeout(function(){
-  document.querySelectorAll('#heroBars .bar-fill').forEach(function(b){
-    b.style.width = b.getAttribute('data-w')+'%';
-  });
-}, reduced ? 0 : 350);
+(function(){
+  var bars=$('heroBars'); if(!bars) return;
+  function fill(){ bars.querySelectorAll('.bar-fill').forEach(function(b){ b.style.width=b.getAttribute('data-w')+'%'; }); }
+  if(reduced || !('IntersectionObserver' in window)){ fill(); return; }
+  var bo=new IntersectionObserver(function(es){ es.forEach(function(en){ if(en.isIntersecting){ setTimeout(fill,250); bo.disconnect(); } }); },{threshold:.35});
+  bo.observe(bars);
+})();
 
 /* ---------- how it works flow ---------- */
 var waveBars = '';
@@ -566,7 +635,7 @@ STEPS.forEach(function(s,i){
   var li = document.createElement('li');
   li.className = 'step';
   li.innerHTML = '<button type="button" aria-label="Step '+(i+1)+': '+s.t+'"><span class="n">'+(i+1)+'</span><span><span class="t">'+s.t+'</span><span class="d">'+s.d+'</span></span></button>';
-  li.querySelector('button').addEventListener('click', function(){ stopAuto(); show(i); });
+  li.querySelector('button').addEventListener('click', function(){ stopAuto(); if(!(window.__clipperScrollToStep && window.__clipperScrollToStep(i))) show(i); });
   stepsEl.appendChild(li);
 });
 function show(i){
@@ -587,15 +656,17 @@ function stopAuto(){
   if(autoTimer) clearInterval(autoTimer);
   $('autoNote').textContent = 'You are in control — step through at your pace';
 }
-$('stepPrev').addEventListener('click', function(){ stopAuto(); show(current-1); });
+$('stepPrev').addEventListener('click', function(){ stopAuto(); var t=Math.max(0,current-1); if(!(window.__clipperScrollToStep && window.__clipperScrollToStep(t))) show(t); });
 $('stepNext').addEventListener('click', function(){
   stopAuto();
-  show(current===STEPS.length-1 ? 0 : current+1);
+  var t=current===STEPS.length-1 ? 0 : current+1;
+  if(!(window.__clipperScrollToStep && window.__clipperScrollToStep(t))) show(t);
 });
 show(0);
 if(auto){
   autoTimer = setInterval(function(){
     if(document.hidden) return;
+    var st=$('how'); if(st && window.innerWidth>1020){ var r=st.getBoundingClientRect(); if(r.top<window.innerHeight && r.bottom>0) return; }
     show(current===STEPS.length-1 ? 0 : current+1);
   }, 4200);
 } else {
@@ -605,13 +676,17 @@ if(auto){
 /* ---------- approval gate demo ---------- */
 var gateState = $('gateState'), gatePublish = $('gatePublish');
 function setGate(state){
+  var ap=$('gateApprove');
   if(state==='approved'){
+    ap.disabled=true; ap.innerHTML='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5 9.5 18 20 6.5"/></svg> Approved';
     gateState.innerHTML = 'State: <b>approved</b> — publishing unlocked.';
     gatePublish.disabled = false;
   } else if(state==='rejected'){
+    ap.disabled=false; ap.textContent='Approve clip';
     gateState.innerHTML = 'State: <b>rejected</b> — this clip can never publish.';
     gatePublish.disabled = true;
   } else {
+    ap.disabled=false; ap.textContent='Approve clip';
     gateState.innerHTML = 'State: <b>pending</b> — publishing is locked.';
     gatePublish.disabled = true;
   }
@@ -655,7 +730,9 @@ var JOBS = [
 var jobList = $('jobList');
 JOBS.forEach(function(j){
   var d = document.createElement('div');
-  d.className = 'job';
+  d.className = 'job reveal';
+  d.style.transitionDelay = (jobList.children.length*70)+'ms';
+  if(io) io.observe(d); else d.classList.add('in');
   d.innerHTML = '<span><span class="jt">'+j.t+'</span><br><span class="jm">'+j.m+'</span></span>'+
     '<span class="jst '+j.cls+'">'+j.st+'</span>'+
     '<span class="qbar"><i data-pct="'+j.pct+'"'+(j.live?' data-live="1"':'')+'></i></span>';
@@ -674,14 +751,82 @@ if(!reduced){
     if(st) st.textContent = pct+'%';
   }, 900);
 }
-var DAYS = [['Mon',8],['Tue',10],['Wed',7],['Thu',9],['Fri',10],['Sat',6],['Sun',0]];
+var DAYS = [['Mon',6],['Tue',10],['Wed',8],['Thu',9],['Fri',10],['Sat',7],['Sun',5]];
+var todayIdx = (new Date().getDay()+6)%7;
 var cal = $('cal');
 DAYS.forEach(function(d,i){
   var el = document.createElement('div');
-  el.className = 'day' + (i===5 ? ' today' : '');
-  el.innerHTML = '<div class="dn">'+d[0]+'</div><div class="dc">'+d[1]+'</div><div class="dl">'+(i===5?'today · of 10':(i===6?'planned':'clips'))+'</div>';
+  el.className = 'day reveal' + (i===todayIdx ? ' today' : '');
+  el.style.transitionDelay = (i*60)+'ms';
+  if(io) io.observe(el); else el.classList.add('in');
+  el.innerHTML = '<div class="dn">'+d[0]+'</div><div class="dc">'+d[1]+'</div><div class="dl">'+(i===todayIdx?'today':(i<todayIdx?'clips':'planned'))+'</div>';
   cal.appendChild(el);
 });
+/* ---------- scroll-driven engine (native, no GSAP) ---------- */
+(function(){
+  var progress=$('scrollProgress'), heroCopy=document.querySelector('.hero-copy'),
+      stage=document.querySelector('.stage'), ticker=$('tickerTrack'),
+      story=$('how'), ticking=false, lastY=window.scrollY||0, tickerX=0, tickerV=0;
+  var cssTimeline = window.CSS && CSS.supports && CSS.supports('animation-timeline: scroll()');
+  function pinned(){
+    return !reduced && window.innerWidth>1020 && window.innerHeight>=720;
+  }
+  function storyProgress(){
+    if(!story) return null;
+    var r=story.getBoundingClientRect(), total=story.offsetHeight-window.innerHeight;
+    if(total<=0) return null;
+    return Math.max(0,Math.min(1,-r.top/total));
+  }
+  window.__clipperScrollToStep=function(i){
+    if(!pinned() || !story) return false;
+    var total=story.offsetHeight-window.innerHeight;
+    var y=story.offsetTop + total*(i/(STEPS.length-1));
+    window.scrollTo({top:y,behavior:reduced?'auto':'smooth'});
+    return true;
+  };
+  function update(){
+    ticking=false;
+    var y=window.scrollY||0, max=document.documentElement.scrollHeight-window.innerHeight;
+    if(progress && !cssTimeline) progress.style.transform='scaleX('+(max>0?y/max:0)+')';
+    if(!reduced){
+      var hp=Math.max(0,Math.min(1,y/Math.max(1,window.innerHeight)));
+      if(heroCopy){ heroCopy.style.transform='translateY('+(hp*-26)+'px)'; heroCopy.style.opacity=String(1-hp*.35); }
+      if(stage){ stage.style.transform='translateY('+(hp*34)+'px) scale('+(1-hp*.025)+')'; }
+      tickerV += Math.max(-14,Math.min(14,(y-lastY)*.08));
+    }
+    lastY=y;
+    if(pinned()){
+      var p=storyProgress();
+      if(p!==null){
+        var r=story.getBoundingClientRect();
+        if(r.top<=80 && r.bottom>=window.innerHeight-80){
+          var idx=Math.round(p*(STEPS.length-1));
+          if(idx!==current) show(idx);
+        }
+      }
+    }
+  }
+  function onScroll(){ if(!ticking){ ticking=true; requestAnimationFrame(update); } }
+  window.addEventListener('scroll',onScroll,{passive:true});
+  window.addEventListener('resize',onScroll);
+  update();
+  if(ticker && !reduced){
+    (function loop(){
+      tickerV*=.94;
+      tickerX -= .45 + tickerV;
+      var half=ticker.scrollWidth/2;
+      if(half>0){ if(-tickerX>=half) tickerX+=half; if(tickerX>0) tickerX-=half; }
+      ticker.style.transform='translateX('+tickerX+'px)';
+      requestAnimationFrame(loop);
+    })();
+  }
+  /* autoplay yields while the pinned story is being scrolled */
+  if(autoTimer){
+    var origNote=$('autoNote');
+    if(origNote && pinned()) origNote.textContent='Scroll to move through the steps — or click any step';
+  }
+})();
+
 })();
 </script>
 </body>
