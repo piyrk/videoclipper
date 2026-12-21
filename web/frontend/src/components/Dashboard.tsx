@@ -641,7 +641,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
 
   const isPinned = () =>
     !reduced &&
-    ((window.innerWidth > 1020 && window.innerHeight >= 720) ||
+    ((window.innerWidth > 1020 && window.innerHeight >= 560) ||
       (window.innerWidth <= 1020 && window.innerHeight >= 620))
 
   /* Scroll engine: progress bar, hero parallax, ticker velocity and
@@ -1335,17 +1335,17 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
         className={
           reduced
             ? 'dash-story py-[60px]'
-            : 'py-[88px] max-[640px]:py-[60px] min-[1021px]:[@media(min-height:720px)]:h-[320vh] min-[1021px]:[@media(min-height:720px)]:py-0 max-[1020px]:[@media(min-height:620px)]:h-[460vh] max-[1020px]:[@media(min-height:620px)]:py-0'
+            : 'py-[88px] max-[640px]:py-[60px] min-[1021px]:[@media(min-height:560px)]:h-[320vh] min-[1021px]:[@media(min-height:560px)]:py-0 max-[1020px]:[@media(min-height:620px)]:h-[460vh] max-[1020px]:[@media(min-height:620px)]:py-0'
         }
       >
         <div
           className={
             reduced
               ? `${WRAP} dash-pin`
-              : `${WRAP} min-[1021px]:[@media(min-height:720px)]:sticky min-[1021px]:[@media(min-height:720px)]:top-[var(--dash-nav)] min-[1021px]:[@media(min-height:720px)]:flex min-[1021px]:[@media(min-height:720px)]:min-h-[calc(100dvh_-_var(--dash-nav))] min-[1021px]:[@media(min-height:720px)]:flex-col min-[1021px]:[@media(min-height:720px)]:justify-center min-[1021px]:[@media(min-height:720px)]:pb-[18px] min-[1021px]:[@media(min-height:720px)]:pt-[18px] max-[1020px]:[@media(min-height:620px)]:sticky max-[1020px]:[@media(min-height:620px)]:top-[var(--dash-nav)] max-[1020px]:[@media(min-height:620px)]:flex max-[1020px]:[@media(min-height:620px)]:h-[calc(100dvh_-_var(--dash-nav))] max-[1020px]:[@media(min-height:620px)]:flex-col max-[1020px]:[@media(min-height:620px)]:overflow-hidden max-[1020px]:[@media(min-height:620px)]:pb-3.5 max-[1020px]:[@media(min-height:620px)]:pt-3.5`
+              : `${WRAP} min-[1021px]:[@media(min-height:560px)]:sticky min-[1021px]:[@media(min-height:560px)]:top-[var(--dash-nav)] min-[1021px]:[@media(min-height:560px)]:flex min-[1021px]:[@media(min-height:560px)]:min-h-[calc(100dvh_-_var(--dash-nav))] min-[1021px]:[@media(min-height:560px)]:flex-col min-[1021px]:[@media(min-height:560px)]:justify-center min-[1021px]:[@media(min-height:560px)]:pb-[18px] min-[1021px]:[@media(min-height:560px)]:pt-[18px] max-[1020px]:[@media(min-height:620px)]:sticky max-[1020px]:[@media(min-height:620px)]:top-[var(--dash-nav)] max-[1020px]:[@media(min-height:620px)]:flex max-[1020px]:[@media(min-height:620px)]:h-[calc(100dvh_-_var(--dash-nav))] max-[1020px]:[@media(min-height:620px)]:flex-col max-[1020px]:[@media(min-height:620px)]:overflow-hidden max-[1020px]:[@media(min-height:620px)]:pb-3.5 max-[1020px]:[@media(min-height:620px)]:pt-3.5`
           }
         >
-          <div className="dash-sechead-wrap min-[1021px]:[@media(min-height:720px)]:[&>div]:mb-[18px] max-[1020px]:[@media(min-height:620px)]:[&>div]:mb-2.5 max-[1020px]:[@media(min-height:620px)]:[&_h2]:text-[clamp(23px,6vw,32px)] max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:mt-1.5 max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:line-clamp-2 max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:text-[13.5px] max-[1020px]:[@media(max-height:740px)]:[&_p:last-child]:hidden">
+          <div className="dash-sechead-wrap min-[1021px]:[@media(min-height:560px)]:[&>div]:mb-[18px] min-[1021px]:[@media(max-height:719px)]:[&_p:last-child]:hidden min-[1021px]:[@media(max-height:719px)]:[&_h2]:text-[30px] max-[1020px]:[@media(min-height:620px)]:[&>div]:mb-2.5 max-[1020px]:[@media(min-height:620px)]:[&_h2]:text-[clamp(23px,6vw,32px)] max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:mt-1.5 max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:line-clamp-2 max-[1020px]:[@media(min-height:620px)]:[&_p:last-child]:text-[13.5px] max-[1020px]:[@media(max-height:740px)]:[&_p:last-child]:hidden">
             <SecHead
               kicker="How it works"
               title="From one podcast link to a week of Shorts"
@@ -1381,7 +1381,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
                       aria-label={`Step ${i + 1}: ${s.t}`}
                       aria-current={active ? 'step' : undefined}
                       onClick={() => goStep(i)}
-                      className="dash-step-btn flex w-full items-start gap-4 rounded-[10px] border-none bg-transparent py-[13px] pl-0 pr-2.5 text-left text-[#bcc9b8] min-[1021px]:[@media(min-height:720px)]:py-2 max-[1020px]:[@media(min-height:620px)]:flex-col max-[1020px]:[@media(min-height:620px)]:items-center max-[1020px]:[@media(min-height:620px)]:gap-[5px] max-[1020px]:[@media(min-height:620px)]:px-px max-[1020px]:[@media(min-height:620px)]:py-0"
+                      className="dash-step-btn flex w-full items-start gap-4 rounded-[10px] border-none bg-transparent py-[13px] pl-0 pr-2.5 text-left text-[#bcc9b8] min-[1021px]:[@media(min-height:560px)]:py-2 max-[1020px]:[@media(min-height:620px)]:flex-col max-[1020px]:[@media(min-height:620px)]:items-center max-[1020px]:[@media(min-height:620px)]:gap-[5px] max-[1020px]:[@media(min-height:620px)]:px-px max-[1020px]:[@media(min-height:620px)]:py-0"
                     >
                       <span
                         className={`relative z-[1] grid h-[31px] w-[31px] flex-none place-items-center rounded-full border text-[12.5px] font-semibold transition-all duration-300 ${
@@ -1415,7 +1415,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
             <div className="dash-panel-wrap max-[1020px]:[@media(min-height:620px)]:flex max-[1020px]:[@media(min-height:620px)]:min-h-0 max-[1020px]:[@media(min-height:620px)]:flex-1 max-[1020px]:[@media(min-height:620px)]:flex-col">
               <div
                 aria-live="polite"
-                className={`dash-panel ${PANEL} sticky top-[92px] min-h-[348px] p-8 max-[1020px]:static max-[640px]:px-5 max-[640px]:py-6 min-[1021px]:[@media(min-height:720px)]:static min-[1021px]:[@media(min-height:720px)]:min-h-[330px] min-[1021px]:[@media(min-height:720px)]:p-7 max-[1020px]:[@media(min-height:620px)]:min-h-0 max-[1020px]:[@media(min-height:620px)]:flex-1 max-[1020px]:[@media(min-height:620px)]:overflow-hidden max-[1020px]:[@media(min-height:620px)]:p-5 max-[1020px]:[@media(max-height:740px)]:p-4`}
+                className={`dash-panel ${PANEL} sticky top-[92px] min-h-[348px] p-8 max-[1020px]:static max-[640px]:px-5 max-[640px]:py-6 min-[1021px]:[@media(min-height:560px)]:static min-[1021px]:[@media(min-height:560px)]:min-h-[330px] min-[1021px]:[@media(min-height:560px)]:p-7 max-[1020px]:[@media(min-height:620px)]:min-h-0 max-[1020px]:[@media(min-height:620px)]:flex-1 max-[1020px]:[@media(min-height:620px)]:overflow-hidden max-[1020px]:[@media(min-height:620px)]:p-5 max-[1020px]:[@media(max-height:740px)]:p-4`}
               >
                 <div key={step} className={reduced ? '' : 'dash-panel-fade'}>
                   <p className="dash-panel-kicker mb-2 mt-0 text-[12.5px] font-semibold text-[#14d98c]">
@@ -1430,7 +1430,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
                   <p className="mb-0 mt-3 max-w-[56ch] text-[#bcc9b8] max-[1020px]:[@media(min-height:620px)]:mt-2 max-[1020px]:[@media(min-height:620px)]:text-sm max-[1020px]:[@media(min-height:620px)]:leading-[1.48]">
                     {STEPS[step].p}
                   </p>
-                  <div className="dash-panel-demo mt-[26px] rounded-[10px] border border-[rgba(255,255,255,0.08)] bg-[#0a0a0a] p-5 min-[1021px]:[@media(min-height:720px)]:mt-5 min-[1021px]:[@media(min-height:720px)]:p-4 max-[1020px]:[@media(min-height:620px)]:mt-4 max-[1020px]:[@media(min-height:620px)]:p-3.5 max-[1020px]:[@media(max-height:740px)]:mt-3 max-[1020px]:[@media(max-height:740px)]:p-3">
+                  <div className="dash-panel-demo mt-[26px] rounded-[10px] border border-[rgba(255,255,255,0.08)] bg-[#0a0a0a] p-5 min-[1021px]:[@media(min-height:560px)]:mt-5 min-[1021px]:[@media(min-height:560px)]:p-4 max-[1020px]:[@media(min-height:620px)]:mt-4 max-[1020px]:[@media(min-height:620px)]:p-3.5 max-[1020px]:[@media(max-height:740px)]:mt-3 max-[1020px]:[@media(max-height:740px)]:p-3">
                     {STEPS[step].demo}
                   </div>
                 </div>
