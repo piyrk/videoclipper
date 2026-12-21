@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark" />
 <link rel="icon" href="data:," />
 <title>Universal Clipper — Personal Shorts Factory</title>
-<meta name="description" content="Long podcasts in. Approved vertical Shorts out. AI finds and scores the moments; you approve every clip before anything publishes." />
+<meta name="description" content="Long podcasts in. Approved vertical Shorts out. Every approved clip moves your channel forward — AI finds and scores, you approve, consistency compounds." />
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700;12..96,800&family=Host+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -317,6 +317,22 @@ h2 .word{opacity:1;transform:none}
 html{scroll-behavior:auto}
 *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 .reveal{opacity:1;transform:none}}
+
+/* optimistic sunrise layer */
+:root{--panel:#10130f;--panel2:#191d16;--ink:#fbfbf4;--muted:#bcc9b8;--faint:#97a892;--gold:#f2c14e}
+.hero{background:radial-gradient(760px 420px at 80% -10%,rgba(242,193,78,.14),transparent 60%),radial-gradient(720px 380px at 15% 0%,rgba(20,217,140,.10),transparent 62%)}
+.hero-sub b{color:var(--ink)}
+.scroll-progress{background:linear-gradient(90deg,var(--em),var(--gold))!important}
+.stat .num{color:#fff}.stat .num .unit{color:var(--gold)}
+.stage-tag{border-color:rgba(242,193,78,.35)}.stage-tag b{color:var(--gold)}
+.clip-slots i.filled{background:linear-gradient(180deg,#2fe39c,var(--em))}
+.slot-label b{color:var(--gold)}
+.cal .day.today{border-color:rgba(242,193,78,.65);box-shadow:0 0 0 1px rgba(242,193,78,.25),0 10px 28px rgba(242,193,78,.08)}
+.cal .day.today .dc{color:var(--gold)}
+.factory-spark{display:block;margin-top:14px}
+.gate-state b{color:var(--gold)}
+.btn-primary{box-shadow:0 8px 24px rgba(20,217,140,.18)}
+.sec-head .kicker{color:var(--gold)}
 </style>
 </head>
 <body>
@@ -336,14 +352,14 @@ Universal Clipper</a>
 <div class="hero">
 <div class="wrap hero-grid">
 <div class="hero-copy">
-<h1>Long podcasts in.<br><span class="accent">Approved Shorts</span> out.</h1>
-<p class="hero-sub">Universal Clipper watches a two-hour podcast, finds the moments worth clipping, scores them, and renders vertical Shorts — but nothing publishes until you approve it. Five to ten Shorts a day, from your own RTX 3050.</p>
+<h1>Long podcasts in.<br><span class="accent">Approved Shorts</span> out.<br>Growth, every day.</h1>
+<p class="hero-sub">Universal Clipper watches a two-hour podcast, finds the moments worth clipping, scores them, and renders vertical Shorts. <b>Every clip you approve moves your channel forward</b> — five to ten Shorts a day from your own RTX 3050, and consistency starts compounding.</p>
 <div class="hero-actions">
 <a class="btn btn-primary" href="index.html">Open the Review Studio</a>
 <a class="btn btn-ghost" href="#how">See how it works</a>
 </div>
 <div class="hero-meta">
-<span class="chip"><span class="dot"></span>Today <b>6 / 10 approved</b></span>
+<span class="chip"><span class="dot"></span>Today <b>6 / 10 approved · on pace</b></span>
 <span class="chip"><span class="dot"></span>RTX 3050 · <b>2.8 / 4.0 GB VRAM</b></span>
 <span class="chip"><span class="dot amber"></span>1 GPU worker · <b>2 queued</b></span>
 </div>
@@ -373,29 +389,29 @@ Universal Clipper</a>
 </div>
 <div class="gate-note">
 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#14d98c" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-<span>Reviewer recommends. <b style="color:var(--ink)">You decide.</b> Publishing stays locked until you approve — enforced by the backend, not just this screen.</span>
+<span>Reviewer recommends. <b style="color:var(--ink)">You decide — that is your power.</b> Publishing unlocks only with your approval, enforced by the backend.</span>
 </div>
 </div>
 </div>
-<div class="stage-tag">Awaiting your approval · <b>4 clips</b></div>
+<div class="stage-tag">4 clips ready for your yes · <b>almost there</b></div>
 </div>
 </div>
 </div>
 <div class="stats">
 <div class="wrap stats-grid">
-<div class="stat reveal"><div class="num"><span data-count="10">0</span><span class="unit"> / day</span></div><div class="lab">Shorts target, reviewed by you in minutes</div></div>
-<div class="stat reveal"><div class="num"><span data-count="48">0</span><span class="unit"> sec</span></div><div class="lab">Typical clip length, inside the 35–75s sweet spot</div></div>
-<div class="stat reveal"><div class="num"><span data-count="4">0</span><span class="unit"> GB</span></div><div class="lab">VRAM is enough — Whisper medium, one GPU worker</div></div>
-<div class="stat reveal"><div class="num"><span data-count="0">0</span></div><div class="lab">Clips published without your explicit approval. Ever.</div></div>
+<div class="stat reveal"><div class="num"><span data-count="10">0</span><span class="unit"> / day</span></div><div class="lab">Shorts a day, reviewed by you in minutes — a week of content, every week</div></div>
+<div class="stat reveal"><div class="num"><span data-count="48">0</span><span class="unit"> sec</span></div><div class="lab">Typical clip length, right in the 35–75s sweet spot viewers finish</div></div>
+<div class="stat reveal"><div class="num"><span data-count="4">0</span><span class="unit"> GB</span></div><div class="lab">VRAM is plenty — Whisper medium runs happily on your card</div></div>
+<div class="stat reveal"><div class="num"><span data-count="0">0</span></div><div class="lab">Clips published without your approval. Your channel, your call — always.</div></div>
 </div>
 </div>
-<div class="ticker" aria-hidden="true"><div class="ticker-track" id="tickerTrack"><span>Podcast in</span><b>AI scores</b><span>You approve</span><b>9:16 render</b><span>Publish</span><b>5–10 / day</b><span>RTX 3050</span><b>Nothing auto-publishes</b><span>Podcast in</span><b>AI scores</b><span>You approve</span><b>9:16 render</b><span>Publish</span><b>5–10 / day</b><span>RTX 3050</span><b>Nothing auto-publishes</b></div></div>
+<div class="ticker" aria-hidden="true"><div class="ticker-track" id="tickerTrack"><span>Podcast in</span><b>AI scores</b><span>You approve</span><b>9:16 render</b><span>Publish</span><b>5–10 / day</b><span>RTX 3050</span><b>You approve, it grows</b><span>Podcast in</span><b>AI scores</b><span>You approve</span><b>9:16 render</b><span>Publish</span><b>5–10 / day</b><span>RTX 3050</span><b>You approve, it grows</b></div></div>
 <section id="how" class="scroll-story">
 <div class="wrap scroll-pin">
 <div class="sec-head reveal">
 <p class="kicker">How it works</p>
-<h2>From a podcast link to a published Short</h2>
-<p class="lede">Seven steps. The machine does the watching, scoring and rendering. You do the one thing that matters — deciding what carries your name.</p>
+<h2>From one podcast link to a week of Shorts</h2>
+<p class="lede">Seven steps, one good habit. The machine does the watching, scoring and rendering. You do the part that builds the channel — choosing what carries your name.</p>
 </div>
 <div class="flow">
 <ol class="steps" id="steps"></ol>
@@ -415,35 +431,35 @@ Universal Clipper</a>
 <div class="wrap">
 <div class="sec-head reveal">
 <p class="kicker">Inside the factory</p>
-<h2>Every feature, working in front of you</h2>
-<p class="lede">No screenshots of promises. Each panel below is a small live demo of the real behaviour — try the approval gate.</p>
+<h2>Built to keep you posting</h2>
+<p class="lede">Each panel below is a small live demo of the real behaviour. Try the approval gate — that one yes is where growth starts.</p>
 </div>
 <div class="bento">
 <article class="tile tile-wide reveal">
-<h3>The approval gate is the product</h3>
-<p>AI can recommend, score and render — it can never publish. Every clip sits pending until you approve it, the decision is stored with a timestamp, and trimming a clip resets its approval. Rejected clips cannot publish, even through the API.</p>
+<h3>Your yes is the product</h3>
+<p>AI does the heavy lifting — recommending, scoring, rendering — and your approval turns it into growth. Every decision is stored with a timestamp, trimming resets approval for a fresh look, and rejected clips can never publish, even through the API. Control stays with you, momentum stays with the channel.</p>
 <div class="demo">
 <div class="gate-demo">
 <button class="btn btn-primary" id="gateApprove" type="button">Approve clip</button>
 <button class="btn btn-ghost" id="gateReject" type="button">Reject</button>
 <button class="btn btn-ghost" id="gatePublish" type="button" disabled>Publish to YouTube</button>
-<span class="gate-state" id="gateState">State: <b>pending</b> — publishing is locked.</span>
+<span class="gate-state" id="gateState">State: <b>pending</b> — one yes away from publishing.</span>
 </div>
 </div>
 </article>
 <article class="tile tile-narrow reveal">
 <h3>Today's factory</h3>
-<p>Clips approved today against the daily target.</p>
+<p>Approved today — four more and the day is won.</p>
 <div class="demo">
 <div class="factory-num"><span data-count="6">0</span><span class="of"> / 10</span></div>
 <div class="clip-slots" role="img" aria-label="6 of 10 clip slots filled today"><i class="filled"></i><i class="filled"></i><i class="filled"></i><i class="filled"></i><i class="filled"></i><i class="filled"></i><i></i><i></i><i></i><i></i></div>
-<p class="slot-label">6 of 10 clips today</p>
+<p class="slot-label"><b>6 of 10</b> clips today — 4 to go, you are on pace</p><svg class="factory-spark" width="100%" height="34" viewBox="0 0 220 34" preserveAspectRatio="none" aria-hidden="true"><polyline points="0,30 36,26 72,27 108,18 144,15 180,8 220,3" fill="none" stroke="#f2c14e" stroke-width="2.5" stroke-linecap="round"/><circle cx="220" cy="3" r="3.5" fill="#f2c14e"/></svg>
 <div class="week-line"><span>Week</span><span class="wdots" aria-hidden="true"><i class="today"></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span>Mon today</span></div>
 </div>
 </article>
 <article class="tile tile-half reveal">
 <h3>One GPU worker, on purpose</h3>
-<p>Your RTX 3050 has 4 GB of VRAM. Clipper runs one GPU-heavy job at a time, shows name and VRAM use, and never silently falls back to CPU. The queue waits its turn.</p>
+<p>Your RTX 3050 is enough. Clipper runs one GPU-heavy job at a time, shows name and VRAM use, and never silently falls back to CPU — steady progress, job after job.</p>
 <div class="demo"><div class="queue-rows">
 <div class="qrow"><span>Mindset Matters Ep. 18</span><span class="st st-run">Transcribing · 62%</span></div>
 <div class="qrow"><span>Tech Talks India</span><span class="st st-wait">Queued</span></div>
@@ -456,13 +472,13 @@ Universal Clipper</a>
 <div class="demo"><p class="karaoke-demo" id="karaokeDemo"></p><div class="mini-chips"><span>Devanagari</span><span>English</span><span>Safe-zone placed</span></div></div>
 </article>
 <article class="tile tile-half reveal">
-<h3>Review ten clips in minutes</h3>
-<p>The Review Studio is built for speed: one clip at a time, score and reason beside it, keyboard-first decisions. Try it — press the keys.</p>
+<h3>Ten clips reviewed before your chai cools</h3>
+<p>The Review Studio is built for momentum: one clip at a time, score and reason beside it, keyboard-first decisions. Try it — press the keys.</p>
 <div class="demo">
 <div class="kbd-clip">
 <div class="kt" id="kbdTitle">“Strangers se aate hain, doston se nahi”</div>
 <div class="ks" id="kbdMeta">Clip 02 · score 88 · 41s</div>
-<div class="kstate" id="kbdState">Pending — your call.</div>
+<div class="kstate" id="kbdState">Pending — your call, your channel.</div>
 </div>
 <div class="kbd-row"><kbd>A</kbd> approve <kbd>R</kbd> reject <kbd>→</kbd> next clip</div>
 </div>
@@ -485,8 +501,8 @@ Universal Clipper</a>
 <div class="wrap">
 <div class="sec-head reveal">
 <p class="kicker">Factory board</p>
-<h2>The day's production, at a glance</h2>
-<p class="lede">Sources in, clips out, a calendar that fills as you approve. Jobs survive restarts; a crashed job re-queues once instead of vanishing.</p>
+<h2>Today is already moving</h2>
+<p class="lede">Sources in, clips out, a calendar filling up as you approve. Jobs survive restarts and re-queue after a crash — progress is never lost.</p>
 </div>
 <div class="board-grid">
 <div class="board reveal">
@@ -496,7 +512,7 @@ Universal Clipper</a>
 <div class="board reveal">
 <div class="board-head"><h3>Publishing week</h3><span class="sub">approved clips</span></div>
 <div class="cal" id="cal"></div>
-<p class="cal-note">Scheduled publishing only ever uses clips you already approved. The calendar shows intent, not automation.</p>
+<p class="cal-note">Every planned day is a day your channel shows up. Scheduled publishing only uses clips you already approved.</p>
 </div>
 </div>
 </div>
@@ -505,8 +521,8 @@ Universal Clipper</a>
 <section class="cta">
 <div class="wrap cta-in">
 <div class="reveal">
-<h2>See it decide nothing without you.</h2>
-<p class="lede">Open the Review Studio prototype: ten scored clips, the approval gate, the reviewer explaining itself. That is the whole product in one screen.</p>
+<h2>Your next ten Shorts are waiting.</h2>
+<p class="lede">Open the Review Studio prototype: ten scored clips, your approval gate, the reviewer explaining itself. Approve a few, and the week starts filling itself.</p>
 </div>
 <div class="reveal">
 <a class="btn btn-primary" href="index.html" style="padding:14px 26px;font-size:15px">Open Review Studio</a>
@@ -519,7 +535,7 @@ Universal Clipper</a>
 <footer>
 <div class="wrap foot-in">
 <span><b style="color:var(--muted)">Universal Clipper</b> — personal Shorts factory</span>
-<span>Podcasts in · approved Shorts out</span>
+<span>Podcasts in · approved Shorts out · growth every day</span>
 <span class="right">Mock data · human approval always</span>
 </div>
 </footer>
@@ -685,15 +701,15 @@ function setGate(state){
   var ap=$('gateApprove');
   if(state==='approved'){
     ap.disabled=true; ap.innerHTML='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12.5 9.5 18 20 6.5"/></svg> Approved';
-    gateState.innerHTML = 'State: <b>approved</b> — publishing unlocked.';
+    gateState.innerHTML = 'State: <b>approved</b> — publishing unlocked — nice, one more step forward.';
     gatePublish.disabled = false;
   } else if(state==='rejected'){
     ap.disabled=false; ap.textContent='Approve clip';
-    gateState.innerHTML = 'State: <b>rejected</b> — this clip can never publish.';
+    gateState.innerHTML = 'State: <b>rejected</b> — this clip stays unpublished. The next one may be the winner.';
     gatePublish.disabled = true;
   } else {
     ap.disabled=false; ap.textContent='Approve clip';
-    gateState.innerHTML = 'State: <b>pending</b> — publishing is locked.';
+    gateState.innerHTML = 'State: <b>pending</b> — one yes away from publishing.';
     gatePublish.disabled = true;
   }
 }
@@ -714,15 +730,15 @@ var ci = 0;
 function paintClip(msg){
   $('kbdTitle').textContent = CLIPS[ci].t;
   $('kbdMeta').textContent = CLIPS[ci].m;
-  $('kbdState').textContent = msg || 'Pending — your call.';
+  $('kbdState').textContent = msg || 'Pending — your call, your channel.';
 }
 document.addEventListener('keydown', function(e){
   if(e.metaKey || e.ctrlKey || e.altKey) return;
   var tag = (e.target && e.target.tagName) || '';
   if(tag==='INPUT' || tag==='TEXTAREA' || tag==='SELECT') return;
   var k = e.key.toLowerCase();
-  if(k==='a'){ paintClip('Approved. Publish unlocked for this clip.'); }
-  else if(k==='r'){ paintClip('Rejected. It will never publish.'); }
+  if(k==='a'){ paintClip('Approved — publish unlocked. Momentum building.'); }
+  else if(k==='r'){ paintClip('Rejected — good eye. Next clip could be the one.'); }
   else if(e.key==='ArrowRight'){ ci = (ci+1)%CLIPS.length; paintClip(); }
 });
 
