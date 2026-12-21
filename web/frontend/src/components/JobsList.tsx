@@ -437,11 +437,13 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
 
   return (
     <section>
-      {/* Prototype head: title left, search right, chips below. */}
-      <div className="workspace-head flex flex-wrap items-end gap-5">
+      {/* Prototype head: title left, search right, chips below.
+          Compact (330px rail): stack title above a full-width search —
+          side-by-side squeezed the title to one word per line. */}
+      <div className={`workspace-head flex flex-wrap gap-5 ${compact ? 'flex-col items-stretch gap-4' : 'items-end'}`}>
         <div className="min-w-0 flex-1">
           <p className="pg-kicker">{compact ? 'Jobs & Review' : 'Every source, one queue'}</p>
-          <h1 className="pg-title">{compact ? 'Pick a job, review its clips.' : 'Jobs that keep the factory fed.'}</h1>
+          <h1 className={`pg-title ${compact ? 'pg-title-compact' : ''}`}>{compact ? 'Pick a job, review its clips.' : 'Jobs that keep the factory fed.'}</h1>
           {!compact && (
             <p className="pg-lede">
               One GPU worker, honest progress, and every job one click from
@@ -450,9 +452,9 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
           )}
         </div>
         {jobs.length > 0 && (
-          <div className="flex items-center gap-3">
-            <input type="search" className={`field max-w-full ${compact ? "w-full" : "w-72"}`} aria-label="Search jobs" placeholder="Search title or channel…" value={query} onChange={event => setQuery(event.target.value)} />
-            <span role="status" className="num text-sm text-ink-muted">{visibleJobs.length} of {jobs.length}</span>
+          <div className={`flex min-w-0 items-center gap-3 ${compact ? 'w-full' : ''}`}>
+            <input type="search" className={`field min-w-0 max-w-full ${compact ? "flex-1" : "w-72"}`} aria-label="Search jobs" placeholder="Search title or channel…" value={query} onChange={event => setQuery(event.target.value)} />
+            <span role="status" className="num shrink-0 whitespace-nowrap text-sm text-ink-muted">{visibleJobs.length} of {jobs.length}</span>
           </div>
         )}
       </div>

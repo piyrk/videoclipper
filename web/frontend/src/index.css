@@ -192,7 +192,11 @@
     letter-spacing: -.03em;
     margin: 0;
     line-height: 1.05;
+    overflow-wrap: break-word;
   }
+  /* Rail-width heading (Jobs & Review): page-size type in a 330px
+     column wrapped one word per line and clipped. */
+  .pg-title-compact { font-size: clamp(22px, 2vw, 28px); line-height: 1.12; }
   .pg-lede { color: var(--muted); max-width: 62ch; margin: 10px 0 0; line-height: 1.55; }
   .pg-lede b { color: var(--ink); }
   .pg-chip {
