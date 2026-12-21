@@ -38,7 +38,7 @@ export default function JobsReview({ initialJobId, onGoPublish }: { initialJobId
   }, [])
 
   return (
-    <div className="grid items-start gap-6 xl:grid-cols-[400px_minmax(0,1fr)]">
+    <div className="grid items-start gap-5 xl:grid-cols-[330px_minmax(0,1fr)] 2xl:grid-cols-[370px_minmax(0,1fr)]">
       <div className="min-w-0 xl:sticky xl:top-24 xl:max-h-[calc(100vh-7rem)] xl:overflow-y-auto xl:pr-1">
         <JobsList compact selectedId={selectedId} onOpen={open} onJobs={onJobs} />
       </div>

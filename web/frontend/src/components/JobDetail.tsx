@@ -1001,7 +1001,7 @@ function StudioPlayer({ job, clip }: { job: Job; clip: Clip }) {
   return (
     <div className="flex flex-col items-center gap-3.5">
       <div
-        className="relative w-[272px] max-w-full overflow-hidden bg-black text-white"
+        className="relative w-[248px] max-w-full overflow-hidden bg-black text-white 2xl:w-[272px]"
         style={{
           aspectRatio: '9/16',
           borderRadius: 38,
@@ -1083,7 +1083,7 @@ function StudioPlayer({ job, clip }: { job: Job; clip: Clip }) {
         )}
       </div>
 
-      <div className="flex w-[272px] max-w-full items-center gap-3">
+      <div className="flex w-[248px] max-w-full items-center gap-3 2xl:w-[272px]">
         <button
           type="button"
           aria-label={playing ? 'Pause' : 'Play'}
@@ -1143,6 +1143,7 @@ function ReviewStudio({
   sourceCard,
   onOpenJob,
   onGoPublish,
+  embedded = false,
 }: {
   job: Job
   queue: Job[]
@@ -1160,6 +1161,7 @@ function ReviewStudio({
   sourceCard: ReactNode
   onOpenJob?: (job: Job) => void
   onGoPublish?: () => void
+  embedded?: boolean
 }) {
   const clip = job.clips[index]
   if (!clip) return null
@@ -1195,7 +1197,7 @@ function ReviewStudio({
         onClick={() => onIndex(i)}
         aria-current={i === index ? 'true' : undefined}
         aria-label={`Clip ${i + 1}: ${c.title} (${st})`}
-        className="w-[118px] shrink-0 overflow-hidden rounded-[14px] border-2 text-left transition hover:-translate-y-0.5"
+        className="w-[132px] shrink-0 overflow-hidden rounded-[14px] border-2 text-left transition hover:-translate-y-0.5"
         style={{ borderColor: border, background: 'var(--panel2)' }}
       >
         {c.thumbnail_url ? (
@@ -1229,9 +1231,9 @@ function ReviewStudio({
 
   return (
     <div id="clips-grid">
-      <div className="grid items-start gap-[18px] xl:grid-cols-[292px_minmax(0,1fr)_330px]">
-        {/* ── Left: job queue ── */}
-        <aside className="card p-4">
+      <div className={`grid items-start gap-[18px] ${embedded ? 'xl:grid-cols-[minmax(0,1fr)_320px] 2xl:grid-cols-[minmax(0,1fr)_340px]' : 'xl:grid-cols-[260px_minmax(0,1fr)_320px] 2xl:grid-cols-[292px_minmax(0,1fr)_340px]'}`}>
+        {/* ── Left: job queue (hidden when embedded — the Jobs rail beside the studio already lists every job; showing both squeezed the page into 4 narrow columns) ── */}
+        {!embedded && (<aside className="card p-4">
           <div className="card-head">
             <h2>Job Queue</h2>
             <span className="sub">{queue.length || 1} source{(queue.length || 1) === 1 ? '' : 's'}</span>
@@ -1286,7 +1288,7 @@ function ReviewStudio({
             never silently falling back to CPU.
           </p>
           <div className="mt-3">{sourceCard}</div>
-        </aside>
+        </aside>)}
 
         {/* ── Centre: stage ── */}
         <section className="card overflow-hidden p-5">
@@ -1553,7 +1555,7 @@ function ReviewStudio({
       </div>
 
       {/* ── Pending queue (primary) + Approved side + Rejected ── */}
-      <div className="mt-5 grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+      <div className="mt-5 grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_320px] 2xl:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0 space-y-5">
           <section className="card p-5" aria-label="Pending review">
             <div className="flex flex-wrap items-center gap-3">
@@ -2469,6 +2471,7 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false, 
                 sourceCard={<SourceCard job={job} />}
                 onOpenJob={onOpenJob}
                 onGoPublish={onGoPublish}
+                embedded={embedded}
               />
             </div>
           )}
