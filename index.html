@@ -366,7 +366,9 @@ body{text-rendering:optimizeLegibility}
   .stat .ic{width:40px;height:40px;border-radius:12px;display:grid;place-items:center;margin-bottom:14px}
   .stat .ic svg{width:19px;height:19px}
   .stat b{font-size:32px;letter-spacing:-.03em;display:block;line-height:1;white-space:nowrap}
-  .stat b small{font-size:16px;color:var(--faint);font-weight:600}
+  .stat b span{display:inline;margin:0;font:inherit;color:inherit;vertical-align:baseline}
+  .stat b small{font-size:16px;color:var(--faint);font-weight:600;vertical-align:baseline}
+  .stat b small span{font:inherit;color:inherit}
   .stat span{font-size:12.5px;color:var(--muted);display:block;margin-top:6px}
   .stat .delta{font-size:11.5px;font-weight:700;color:var(--em);margin-top:8px;display:block}
   .factory-grid{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:18px;align-items:start}
@@ -2040,11 +2042,14 @@ setTimeout(function(){toast("Welcome to the factory — 4 clips are waiting for 
   .pg-chip{border:1px solid var(--line);background:var(--panel2);color:var(--muted);border-radius:999px;padding:8px 15px;font-weight:600;font-size:13px;transition:.25s}
   .pg-chip:hover{color:var(--ink);transform:translateY(-1px)}
   .pg-chip.active{background:linear-gradient(140deg,#3df0ab,var(--em2));color:#04150c;border-color:transparent}
-  .pg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:16px}
+  .pg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));gap:16px}
+  .pg-grid>*{min-width:0}
   .pg-split{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.85fr);gap:18px;align-items:start}
   .pg-card{padding-bottom:16px;margin-bottom:18px}
   .pg-list{display:flex;flex-direction:column;gap:10px;padding:2px 16px 8px}
-  .pg-item{display:flex;gap:13px;align-items:flex-start;background:var(--panel2);border:1px solid var(--line);border-radius:15px;padding:14px;transition:.25s}
+  .pg-item{display:flex;gap:13px;align-items:flex-start;flex-wrap:wrap;min-width:0;max-width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:15px;padding:14px;transition:.25s}
+  .pg-item>*{min-width:0}
+  .pg-item>div[style*="flex:1"]{flex:1 1 150px!important;min-width:0!important}
   .pg-item:hover{transform:translateY(-2px);border-color:var(--em-line)}
   .pg-thumb{width:86px;height:54px;border-radius:10px;flex:none;position:relative;overflow:hidden}
   .pg-thumb::after{content:"";position:absolute;inset:auto 8px 7px 8px;height:4px;border-radius:99px;background:rgba(255,255,255,.75)}
@@ -2056,12 +2061,12 @@ setTimeout(function(){toast("Welcome to the factory — 4 clips are waiting for 
   .pg-pill.ok{color:var(--em);border-color:var(--em-line);background:var(--em-soft)}
   .pg-pill.warn{color:var(--amber);border-color:rgba(245,184,76,.45);background:var(--amber-soft)}
   .pg-pill.bad{color:var(--rose);border-color:rgba(251,113,133,.4);background:var(--rose-soft)}
-  .pg-btn{border:1px solid var(--line);background:var(--panel3);color:var(--ink);border-radius:12px;padding:0 16px;min-height:42px;font-weight:700;font-size:13.5px;transition:.22s}
+  .pg-btn{border:1px solid var(--line);background:var(--panel3);color:var(--ink);border-radius:12px;padding:0 16px;min-height:42px;font-weight:700;font-size:13.5px;transition:.22s;white-space:nowrap;max-width:100%}
   .pg-btn:hover:not(:disabled){transform:translateY(-1px);border-color:var(--em-line)}
   .pg-btn.primary{background:linear-gradient(140deg,#3df0ab,var(--em2));color:#04150c;border:0;box-shadow:0 10px 24px rgba(18,217,140,.28)}
   .pg-btn:disabled{opacity:.45;cursor:not-allowed}
   .pg-btn.small{min-height:34px;padding:0 12px;font-size:12.5px}
-  .pg-actions{margin-left:auto;display:flex;gap:8px;flex:none;flex-wrap:wrap;justify-content:flex-end}
+  .pg-actions{margin-left:auto;display:flex;gap:8px;flex:0 1 auto;min-width:0;max-width:100%;flex-wrap:wrap;justify-content:flex-end}
   .pg-progress{height:7px;border-radius:99px;background:var(--line2);overflow:hidden;margin-top:10px}
   .pg-progress i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--em2),#3df0ab,var(--amber));transition:width 1s var(--ease-out)}
   .pg-form{display:flex;gap:10px;flex-wrap:wrap;padding:4px 16px 6px}
@@ -2070,8 +2075,9 @@ setTimeout(function(){toast("Welcome to the factory — 4 clips are waiting for 
   .pg-card .pg-note{margin:8px 16px 2px}
   .pg-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-bottom:18px}
   .pg-stat{padding:20px}
-  .pg-stat b{font-family:var(--font-display);font-size:36px;font-weight:800;letter-spacing:-.03em;display:block}
-  .pg-stat span{color:var(--muted);font-size:13.5px;display:block;margin:4px 0}
+  .pg-stat b{font-family:var(--font-display);font-size:36px;font-weight:800;letter-spacing:-.03em;display:block;line-height:1;white-space:nowrap}
+  .pg-stat b span{display:inline;margin:0;font:inherit;color:inherit;vertical-align:baseline}
+  .pg-stat>span{color:var(--muted);font-size:13.5px;display:block;margin:4px 0}
   .pg-stat small{color:var(--faint);font-size:12px}.pg-stat small.up{color:var(--em);font-weight:700}
   .pg-line{width:100%;height:auto;padding:6px 16px 0}
   .pg-stroke{stroke-dasharray:900;stroke-dashoffset:900}
@@ -2099,7 +2105,7 @@ setTimeout(function(){toast("Welcome to the factory — 4 clips are waiting for 
   @media(max-width:1020px){.pg-split{grid-template-columns:1fr}}
   @media(max-width:640px){
     .pg-grid{grid-template-columns:1fr}.pg-tools{margin-left:0;width:100%}.pg-tools .pg-input{width:100%}
-    .pg-item{flex-wrap:wrap}.pg-actions{margin-left:0}.pg-week{grid-template-columns:repeat(4,minmax(0,1fr))}
+    .pg-item{flex-wrap:wrap}.pg-actions{margin-left:0;flex:1 1 100%;justify-content:flex-start}.pg-week{grid-template-columns:repeat(4,minmax(0,1fr))}
     .pg-bar-row{grid-template-columns:96px 1fr 46px;padding:7px 14px}
     .topbar-in{padding:10px 14px}.tabs{order:3;width:100%}
   }
@@ -2272,27 +2278,27 @@ setTimeout(function(){toast("Welcome to the factory — 4 clips are waiting for 
   renderPublish();
 
   /* ---------- LIVE MODE ---------- */
-  var liveOn=false,liveSec=0,liveTimer=null,chunks=0;
+  var liveOn=false,liveSec=0,liveTimer=null,chunks=0,liveEnded=false;
   function fmt(s){var m=Math.floor(s/60),x=s%60;return (m<10?"0":"")+m+":"+(x<10?"0":"")+x}
   function renderLive(){
     $("#pgLiveState").textContent=liveOn?"Live · clipping chunks as they land":"Idle · ready when you are";
     $("#pgLiveState").className="pg-pill"+(liveOn?" warn":"");
     $("#pgLiveToggle").textContent=liveOn?"Stop live session":"Start live session";
-    $("#pgLiveClock").textContent=fmt(liveSec)+" elapsed";
+    $("#pgLiveClock").textContent=fmt(liveSec)+(liveEnded&&!liveOn?" last session":" elapsed");
     $("#pgLiveChunks").textContent=chunks+" chunks clipped";
     $("#pgLiveBar").style.width=(liveSec%600)/6+"%";
   }
   $("#pgLiveToggle").addEventListener("click",function(){
     if(!liveOn&&!$("#pgLiveUrl").value.trim()){toastPg("Paste the livestream URL first — then we catch moments together.");return;}
     liveOn=!liveOn;
-    if(liveOn){toastPg("Live session started by you. Chunks become child jobs; approvals stay yours.");
+    if(liveOn){liveSec=0;chunks=0;liveEnded=false;$("#pgLiveGrid").innerHTML="";toastPg("Live session started by you. Chunks become child jobs; approvals stay yours.");
       liveTimer=setInterval(function(){liveSec+=5;
         if(liveSec%60===0){chunks++;
           var card=document.createElement("article");card.className="card pg-item pg-reveal";
           card.innerHTML='<div style="flex:1"><h3>Chunk '+chunks+' · '+fmt(liveSec-60)+'–'+fmt(liveSec)+'</h3><p>Child job queued behind the GPU worker</p><div class="pg-meta"><span class="pg-pill warn">Awaiting review soon</span></div></div>';
           $("#pgLiveGrid").prepend(card);}
         renderLive();},1000);
-    }else{clearInterval(liveTimer);toastPg("Live session stopped. "+chunks+" chunk job(s) remain in the queue for your approval.");}
+    }else{clearInterval(liveTimer);liveEnded=true;toastPg("Live session stopped. "+chunks+" chunk job(s) remain in the queue for your approval.");}
     renderLive();
   });
   renderLive();
