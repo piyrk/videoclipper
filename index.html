@@ -1773,6 +1773,38 @@ setTimeout(function(){toast("Welcome to the factory — 4 clips are waiting for 
     .v2-in,.view.active,.toast,.modal{animation:none!important}
     #v2-particles{display:none}
   }
+
+  /* --- V2.1 fixes: caption clear of play disc + roomier Job Queue --- */
+  /* Play disc: smaller, lifted above the caption zone, lighter veil;
+     caption paints above it so karaoke text is always fully readable. */
+  .big-play{background:linear-gradient(180deg,rgba(4,10,8,.16),transparent 46%,transparent)}
+  .big-play .disc{width:58px;height:58px;transform:translateY(-54px);background:rgba(10,18,14,.58)}
+  .big-play:hover .disc{transform:translateY(-54px) scale(1.08)}
+  .big-play svg{width:22px;height:22px}
+  .caption-zone{z-index:9;pointer-events:none}
+  /* Job Queue: wider left column, slimmer thumbs, no wrapped heading/VRAM */
+  .studio-grid{grid-template-columns:332px minmax(0,1fr) 322px;gap:16px}
+  .card-head h2{white-space:nowrap;flex:none}
+  .card-head .sub{white-space:nowrap}
+  .job{gap:10px;padding:10px}
+  .job-thumb{width:78px;height:50px}
+  .job-body h3{font-size:13.5px}
+  .gpu{flex:none}
+  .vram{width:96px;flex:none}
+  .vram small{display:block;margin-top:3px;white-space:nowrap}
+  @media(max-width:1280px){
+    .studio-grid{grid-template-columns:302px minmax(0,1fr) 302px}
+  }
+  @media(max-width:1080px){
+    .studio-grid{grid-template-columns:minmax(0,1fr) 322px}
+  }
+  @media(max-width:760px){
+    .studio-grid{grid-template-columns:minmax(0,1fr)}
+    .gpu{flex:1 1 auto;min-width:0}
+    .gpu .vram{width:78px}
+    .gpu span{font-size:10px}
+    .vram small{font-size:9.5px}
+  }
 </style>
 <script>
 (function(){
