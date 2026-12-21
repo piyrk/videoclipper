@@ -967,7 +967,7 @@ export function SettingsPage({
             <div className="mt-2 divide-y divide-ink/10">
               <SetRow
                 title="Clips per job"
-                note="Candidates a new job looks for. Saved on this device and pre-filled on New Job (prototype default 10)."
+                note="Candidates a new job looks for. Saved on this device and pre-filled on New Job (default 10)."
               >
                 <div className="flex items-center gap-2">
                   <button

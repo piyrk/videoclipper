@@ -115,8 +115,8 @@ function DashReveal({
       className={`${inView ? 'in' : ''} ${className}`}
       style={{
         opacity: inView ? 1 : 0,
-        transform: inView ? 'none' : 'translateY(16px)',
-        filter: reduced ? 'none' : inView ? 'blur(0)' : 'blur(6px)',
+        transform: inView ? 'none' : 'translateY(10px)',
+        filter: 'none',
         transition: `opacity .6s ${EASE} ${delayMs}ms, transform .6s ${EASE} ${delayMs}ms, filter .6s ${EASE} ${delayMs}ms`,
       }}
     >
@@ -243,7 +243,7 @@ function Words({ text }: { text: string }) {
             className={
               reduced
                 ? 'inline-block'
-                : 'inline-block opacity-0 [transform:translateY(14px)] [.in_&]:opacity-100 [.in_&]:[transform:none]'
+                : 'inline-block opacity-0 [transform:translateY(8px)] [.in_&]:opacity-100 [.in_&]:[transform:none]'
             }
             style={{
               transition: `opacity .5s ${EASE} ${i * 55}ms, transform .5s ${EASE} ${i * 55}ms`,
@@ -806,7 +806,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
           .sort((a, b) => b.c.final_score - a.c.final_score)[0] ?? null
       : null
   const heroScore = best
-    ? Math.round(best.clip.score)
+    ? Math.round(best.clip.score * 100)
     : bestCandidate
       ? Math.round(bestCandidate.c.final_score)
       : null
@@ -829,7 +829,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
           { label: 'Payoff', value: bestCandidate.c.tags.rubric.payoff },
           { label: 'Replay', value: bestCandidate.c.tags.rubric.replay },
         ]
-      : ['Hook', 'Context', 'Interesting', 'Emotion', 'Delivery'].map((label) => ({
+      : ['Hook', 'Emotion', 'Clarity', 'Shareability'].map((label) => ({
           label,
           value: null,
         }))
@@ -868,7 +868,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
     allClips.length > 0
       ? allClips.slice(0, 4).map(({ clip }, i) => ({
           t: `“${clip.title}”`,
-          m: `Clip ${String(i + 1).padStart(2, '0')} · score ${Math.round(clip.score)} · ${Math.round(clip.duration)}s`,
+          m: `Clip ${String(i + 1).padStart(2, '0')} · score ${Math.round(clip.score * 100)} · ${Math.round(clip.duration)}s`,
         }))
       : DEMO_KBD_CLIPS
   useEffect(() => {
@@ -1215,6 +1215,11 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
                     <BarRow key={b.label} label={b.label} value={b.value} />
                   ))}
                 </div>
+                {heroBars.every((b) => b.value === null) && best && (
+                  <div className="mt-2 text-[12px] text-[#97a892]">
+                    Sub-scores naye jobs par aayenge — ye clip purana hai.
+                  </div>
+                )}
                 <div className="mt-[18px] flex items-start gap-2.5 border-t pt-3.5 text-[13px] text-[#bcc9b8]" style={{ borderColor: LINE }}>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#14d98c" strokeWidth="2" strokeLinecap="round" aria-hidden className="mt-0.5 flex-none">
                     <rect x="4" y="11" width="16" height="10" rx="2" />
@@ -1892,7 +1897,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
               <Words text="Your next ten Shorts are waiting." />
             </h2>
             <p className="mb-0 mt-3.5 max-w-[62ch] text-[#bcc9b8]">
-              Open the Review Studio prototype: ten scored clips, your approval
+              Open the Review Studio: ten scored clips, your approval
               gate, the reviewer explaining itself. Approve a few, and the week
               starts filling itself.
             </p>

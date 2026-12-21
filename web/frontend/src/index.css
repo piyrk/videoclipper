@@ -80,8 +80,8 @@
   :focus-visible { outline: 2px solid var(--em); outline-offset: 2px; }
   :focus:not(:focus-visible) { outline: none; }
   ::selection { background: var(--em); color: #04150c; }
-  main > section { animation: viewIn .55s var(--ease-out); }
-  @keyframes viewIn { from { opacity: 0; transform: translateY(14px) scale(.996); filter: blur(3px); } to { opacity: 1; transform: none; filter: none; } }
+  main > section { animation: viewIn .35s var(--ease-out); }
+  @keyframes viewIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: .01ms !important;
