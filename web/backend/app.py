@@ -214,6 +214,16 @@ class BulkApprovalRequest(BaseModel):
     decision: str = Field(pattern="^(approved|rejected|pending)$")
 
 
+class RejectDeleteAllOut(BaseModel):
+    """Result of the explicit per-job 'reject & delete all clips' call.
+    Published clips are never deleted (their history/URLs stay);
+    clips mid-publish are skipped too. Both counts are reported."""
+    job: "JobOut"
+    deleted: int
+    skipped_published: int
+    skipped_publishing: int
+
+
 class ClipStats(BaseModel):
     """Series 3: YouTube performance of a published clip, fetched via
     pipeline/fetch_stats.py's mechanism (stored OAuth token + Data API)."""
@@ -410,6 +420,9 @@ class JobOut(BaseModel):
     # ok | not_configured | error | off, or null when it never ran
     # (auto/monitor/live jobs, pre-Series-7 records).
     agent_status: Optional[str] = None
+
+
+RejectDeleteAllOut.model_rebuild()
 
 
 # ── YouTube helpers ──────────────────────────────────────────────────────────
@@ -3643,6 +3656,72 @@ def bulk_set_clip_approval(job_id: str,
     if job is None:
         raise HTTPException(404, "Job or clip not found")
     return _job_out(job)
+
+
+def _clip_publish_statuses(clip: dict) -> set:
+    return {(state or {}).get("status")
+            for state in (clip.get("publish") or {}).values()}
+
+
+@app.post("/api/jobs/{job_id}/clips/reject-delete-all",
+          response_model=RejectDeleteAllOut)
+def reject_delete_all_clips(job_id: str) -> RejectDeleteAllOut:
+    """Reject AND delete every clip of one job — only ever this
+    explicit user call (UI confirms with count + job name first).
+
+    Safety: a clip already published on any platform is KEPT (its
+    publish history and URL must not vanish), and a clip whose
+    publish is in flight is kept too; both are counted in the
+    response so the UI can report them. Deleted clips are recorded
+    on the job (clip_deletions) with the rejected decision, and
+    their rendered file, thumbnail and cached keyframes are removed.
+    The job itself, its source and its log stay."""
+    now = time.time()
+    with _store_lock:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        kept, doomed = [], []
+        skipped_published = skipped_publishing = 0
+        for clip in job.get("clips", []):
+            statuses = _clip_publish_statuses(clip)
+            if "published" in statuses:
+                kept.append(clip)
+                skipped_published += 1
+            elif "publishing" in statuses:
+                kept.append(clip)
+                skipped_publishing += 1
+            else:
+                doomed.append(clip)
+        history = job.setdefault("clip_deletions", [])
+        for clip in doomed:
+            history.append({
+                "clip_id": clip.get("clip_id"),
+                "title": clip.get("title"),
+                "decision": "rejected",
+                "deleted_at": now,
+            })
+        job["clips"] = kept
+        _save_jobs(jobs)
+    # Files go after the store is saved, outside the lock. A file
+    # that cannot be removed (Windows lock) must not resurrect the
+    # clip record — it is already gone from the job.
+    out_dir = OUTPUTS_DIR / job_id
+    for clip in doomed:
+        names = [clip.get("filename"), clip.get("thumbnail_file")]
+        paths = [out_dir / n for n in names if n]
+        paths += _keyframe_paths(job_id, "clips",
+                                 str(clip.get("clip_id")), clip)
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return RejectDeleteAllOut(
+        job=_job_out(job), deleted=len(doomed),
+        skipped_published=skipped_published,
+        skipped_publishing=skipped_publishing)
 
 
 @app.post("/api/jobs/{job_id}/clips/{clip_id}/publish",

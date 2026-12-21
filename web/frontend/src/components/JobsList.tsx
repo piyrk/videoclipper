@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { createYouTubeJob, diagnostics, type Diagnostic, apiUrl, deleteJob, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
+import { createYouTubeJob, diagnostics, type Diagnostic, apiUrl, deleteJob, rejectDeleteAllClips, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
 import type { Client, FeedbackSummary, Insights, Job, JobStatus, ReviewerReportCard } from '../api'
 import { ProgressBar, progressFraction } from './Progress'
 import { celebrateJob } from './Celebration'
@@ -368,6 +368,44 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
     await refresh()
   }
 
+  /* One click: reject + delete ALL clips of this job (Piyush,
+     2026-12-21). Destructive, so confirm with count + job name;
+     published clips are kept by the backend and reported back. */
+  const [purgingId, setPurgingId] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  async function rejectDeleteAll(job: Job) {
+    const name = job.source_title || job.source
+    const published = job.clips.filter(
+      (c) =>
+        c.publish.youtube.status === 'published' ||
+        c.publish.instagram.status === 'published',
+    ).length
+    const ok = window.confirm(
+      `Reject and delete all ${job.clips.length} clip(s) from "${name}"?\n\n` +
+        'The clip files will be removed. This cannot be undone.' +
+        (published
+          ? `\n\n${published} published clip(s) will be KEPT so their publish history stays.`
+          : ''),
+    )
+    if (!ok) return
+    setPurgingId(job.id)
+    setError(null)
+    setNotice(null)
+    try {
+      const r = await rejectDeleteAllClips(job.id)
+      const kept = r.skipped_published + r.skipped_publishing
+      setNotice(
+        `Deleted ${r.deleted} clip(s) from "${name}".` +
+          (kept ? ` Kept ${kept} published/publishing clip(s).` : ''),
+      )
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Reject & delete failed')
+    } finally {
+      setPurgingId(null)
+    }
+  }
+
   // Header stats — derived only from the jobs this component already
   // fetched; no extra requests.
   const totalClips = jobs.reduce((n, j) => n + j.clips.length, 0)
@@ -420,6 +458,12 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
       {error && (
         <p role="alert" className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-red-800">
           Backend unreachable — is it running on port 8000? ({error})
+        </p>
+      )}
+
+      {notice && (
+        <p role="status" className="mt-4 rounded-lg bg-emerald-50 px-4 py-3 text-emerald-900">
+          {notice}
         </p>
       )}
 
@@ -565,6 +609,17 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
                 >
                   {selectedId === job.id ? 'In studio' : job.status === 'awaiting_selection' ? 'Review clips' : compact ? 'Open in studio' : 'Details'}
                 </button>
+                {job.clips.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-secondary hover:border-red-300 hover:text-red-700"
+                    disabled={purgingId === job.id}
+                    title="Reject and delete every clip from this video (published clips are kept)"
+                    onClick={() => void rejectDeleteAll(job)}
+                  >
+                    {purgingId === job.id ? 'Deleting…' : 'Reject & delete all clips'}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn-secondary hover:border-red-300 hover:text-red-700"

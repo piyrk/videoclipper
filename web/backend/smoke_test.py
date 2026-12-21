@@ -193,6 +193,56 @@ _h = client.get("/api/health").json()
 assert "gpu" in _h and _h["workers"]["limit"] >= 1 and "queued" in _h["workers"]
 print("FACTORY P0 APPROVAL CHECKS PASSED")
 
+# Reject & delete ALL clips of a job (explicit user call): unpublished
+# clips are rejected+deleted with their files; published and
+# mid-publish clips are KEPT and counted, history preserved.
+_purge_id = "smokepurge1"
+_purge_dir = backend.OUTPUTS_DIR / _purge_id
+_purge_dir.mkdir(parents=True, exist_ok=True)
+for _n in ("a.mp4", "b.mp4", "c.mp4", "a_thumb.jpg"):
+    (_purge_dir / _n).write_bytes(b"x")
+_purge_job = {
+    "id": _purge_id, "source_type": "youtube",
+    "source": "https://www.youtube.com/watch?v=INVALID0000",
+    "status": "done", "step": "Complete", "error": None,
+    "created_at": 1700000000.0, "started_at": 1700000000.0,
+    "finished_at": 1700000060.0,
+    "options": {"num_clips": 3, "language": None, "model": "base"},
+    "clips": [
+        {"clip_id": "1", "title": "Drop me", "score": 0.4,
+         "duration": 10.0, "filename": "a.mp4",
+         "thumbnail_file": "a_thumb.jpg"},
+        {"clip_id": "2", "title": "Published", "score": 0.9,
+         "duration": 10.0, "filename": "b.mp4",
+         "publish": {"youtube": {"status": "published",
+                                 "url": "https://youtu.be/x"}}},
+        {"clip_id": "3", "title": "Publishing", "score": 0.8,
+         "duration": 10.0, "filename": "c.mp4",
+         "publish": {"instagram": {"status": "publishing"}}},
+    ],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs[_purge_id] = _purge_job
+    backend._save_jobs(_jobs)
+r = client.post(f"/api/jobs/{_purge_id}/clips/reject-delete-all")
+assert r.status_code == 200, r.text
+_body = r.json()
+assert _body["deleted"] == 1, _body
+assert _body["skipped_published"] == 1, _body
+assert _body["skipped_publishing"] == 1, _body
+assert [c["clip_id"] for c in _body["job"]["clips"]] == ["2", "3"]
+assert not (_purge_dir / "a.mp4").exists()
+assert not (_purge_dir / "a_thumb.jpg").exists()
+assert (_purge_dir / "b.mp4").exists() and (_purge_dir / "c.mp4").exists()
+with backend._store_lock:
+    _stored = backend._load_jobs()[_purge_id]
+assert _stored["clip_deletions"][0]["decision"] == "rejected"
+assert _stored["clip_deletions"][0]["clip_id"] == "1"
+r = client.post("/api/jobs/nope/clips/reject-delete-all")
+assert r.status_code == 404
+print("REJECT-DELETE-ALL CHECKS PASSED")
+
 # Publish with NO uploader config in the repo root -> not_configured state
 # with a setup hint, never a 500, and the uploader is never run.
 assert not (backend.REPO_ROOT / "client_secrets.json").exists()

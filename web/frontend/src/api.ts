@@ -507,6 +507,25 @@ export function setClipApproval(
   })
 }
 
+export interface RejectDeleteAllResult {
+  job: Job
+  deleted: number
+  skipped_published: number
+  skipped_publishing: number
+}
+
+/** Reject AND delete every clip of one job — explicit user click
+ * only (UI confirms first). Published / mid-publish clips are kept
+ * by the backend and reported in the skipped counts. */
+export function rejectDeleteAllClips(
+  jobId: string,
+): Promise<RejectDeleteAllResult> {
+  return request<RejectDeleteAllResult>(
+    `/api/jobs/${jobId}/clips/reject-delete-all`,
+    { method: 'POST' },
+  )
+}
+
 /** Bulk approve/reject — only ever an explicit user click. */
 export function bulkSetClipApproval(
   jobId: string,
