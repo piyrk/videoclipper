@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { createYouTubeJob, diagnostics, type Diagnostic, apiUrl, deleteJob, rejectDeleteAllClips, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
+import { createYouTubeJob, diagnostics, type Diagnostic, apiUrl, deleteJob, pauseJob, resumeJob, rejectDeleteAllClips, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
 import type { Client, FeedbackSummary, Insights, Job, JobStatus, ReviewerReportCard } from '../api'
 import { ProgressBar, progressFraction } from './Progress'
 import { celebrateJob } from './Celebration'
@@ -368,6 +368,21 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
     await refresh()
   }
 
+  const [pauseBusyId, setPauseBusyId] = useState<string | null>(null)
+  async function togglePause(job: Job) {
+    if (pauseBusyId) return
+    setPauseBusyId(job.id)
+    setError(null)
+    try {
+      await (job.pause_requested ? resumeJob(job.id) : pauseJob(job.id))
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Pause/resume failed')
+    } finally {
+      setPauseBusyId(null)
+    }
+  }
+
   /* One click: reject + delete ALL clips of this job (Piyush,
      2026-12-21). Destructive, so confirm with count + job name;
      published clips are kept by the backend and reported back. */
@@ -590,7 +605,25 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <StatusBadge status={job.status} step={job.step} />
+                {job.paused ? (
+                  <span className="pg-pill">Paused</span>
+                ) : job.pause_requested ? (
+                  <span className="pg-pill">Pausing after this stage…</span>
+                ) : null}
                 <span className="flex-1" />
+                {(job.status === 'queued' || job.status === 'running') && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={pauseBusyId === job.id}
+                    title={job.pause_requested
+                      ? 'Resume this job'
+                      : 'Pause: the current stage finishes, then the job holds with the GPU free'}
+                    onClick={() => void togglePause(job)}
+                  >
+                    {pauseBusyId === job.id ? '…' : job.pause_requested ? 'Resume' : 'Pause'}
+                  </button>
+                )}
                 {job.status === 'failed' && job.source_type === 'youtube' && (
                   <button
                     type="button"

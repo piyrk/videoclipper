@@ -1243,6 +1243,88 @@ finally:
     os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
 print("CANCEL-KILL CHECKS PASSED")
 
+# B3) Pause/resume: a fake two-stage pipeline honouring the pause flag
+# file exactly like run_pipeline.wait_if_paused (between stages only).
+_FAKE_PAUSABLE = """
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+out_dir = Path(args[args.index("--output-dir") + 1])
+out_dir.mkdir(parents=True, exist_ok=True)
+job_id = out_dir.name
+workdir = Path(os.environ["CLIPPER_JOB_WORKDIR"])
+state_file = Path(os.environ["CLIPPER_STATE_FILE"])
+pause_file = Path(os.environ["CLIPPER_PAUSE_FILE"])
+temp = workdir / "temp_work"; temp.mkdir(parents=True, exist_ok=True)
+stem = "fake" + job_id
+def state(**kw):
+    base = {"status": "running", "current_step": 2, "step_name": "Stage1",
+            "video_id": stem, "video_title": "Fake " + job_id,
+            "source_channel": "Channel", "source_duration": 70,
+            "clips": [], "paused": False}
+    base.update(kw); state_file.write_text(json.dumps(base), encoding="utf-8")
+state()
+(workdir / "stage1.done").write_text("1", encoding="utf-8")
+time.sleep(2)  # stage 1 running: a pause click now must NOT freeze it
+if pause_file.exists():
+    state(paused=True, step_name="Paused — next: Stage2")
+    while pause_file.exists():
+        time.sleep(0.2)
+    state(step_name="Stage2")
+(workdir / "stage2.done").write_text("1", encoding="utf-8")
+clip_name = stem + "_clip01_score50.mp4"
+(out_dir / clip_name).write_bytes(b"fake mp4")
+(out_dir / "render_summary.json").write_text(json.dumps({"clips": [
+    {"clip_idx": 1, "filename": clip_name, "score": 0.5,
+     "duration": 5.0, "size_mb": 0.1, "tracking_mode": "Fake"}]}),
+    encoding="utf-8")
+(temp / (stem + "_clips.json")).write_text(json.dumps([
+    {"start": 0.0, "end": 5.0, "score": 0.5,
+     "hook_text": "Fake hook " + job_id}]), encoding="utf-8")
+state(status="complete", current_step=5, step_name="Complete")
+"""
+_pausable_path = os.path.join(_fake_dir, "fake_pausable_pipeline.py")
+with open(_pausable_path, "w", encoding="utf-8") as _fh:
+    _fh.write(_FAKE_PAUSABLE)
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = _pausable_path
+try:
+    _pause_id = _post_fake_job()
+    _deadline = time.time() + 30
+    while time.time() < _deadline and not (
+            backend._job_workdir(_pause_id) / "stage1.done").exists():
+        time.sleep(0.2)
+    r = client.post(f"/api/jobs/{_pause_id}/pause")
+    assert r.status_code == 200, r.text
+    assert r.json()["pause_requested"] is True
+    # Stage boundary: paused flips true, stage 2 must not start.
+    _deadline = time.time() + 30
+    _seen_paused = False
+    while time.time() < _deadline:
+        _j = client.get(f"/api/jobs/{_pause_id}").json()
+        if _j["paused"]:
+            _seen_paused = True
+            break
+        time.sleep(0.25)
+    assert _seen_paused, _j
+    time.sleep(2)
+    assert not (backend._job_workdir(_pause_id) / "stage2.done").exists(), \
+        "stage 2 started while paused"
+    assert client.get(f"/api/jobs/{_pause_id}").json()["status"] == "running"
+    r = client.post(f"/api/jobs/{_pause_id}/resume")
+    assert r.status_code == 200 and r.json()["pause_requested"] is False
+    _states = _wait_done([_pause_id])
+    assert _states[_pause_id]["status"] == "done", _states[_pause_id]
+    assert _states[_pause_id]["paused"] is False
+    # Guards: done job cannot pause; non-paused cannot resume; 404s.
+    assert client.post(f"/api/jobs/{_pause_id}/pause").status_code == 409
+    assert client.post(f"/api/jobs/{_pause_id}/resume").status_code == 409
+    assert client.post("/api/jobs/nope123/pause").status_code == 404
+    client.delete(f"/api/jobs/{_pause_id}")
+    print("pause/resume OK (held at stage boundary, resumed to done)")
+finally:
+    os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
+print("PAUSE CHECKS PASSED")
+
 # C) Optional admin login — BOTH modes. The ONLY switch is the
 # CLIPPER_ADMIN_PASSWORD env var: unset (the default, and the state for
 # every check above) means no gate anywhere.

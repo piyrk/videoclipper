@@ -370,6 +370,12 @@ class JobOut(BaseModel):
     source_type: str
     source: str
     status: str  # queued | running | awaiting_selection | done | failed
+    # Pause/resume: pause_requested is the user's click; paused is True
+    # only once work has actually stopped (queued jobs stop at once,
+    # running jobs stop at the next stage boundary — a Whisper/FFmpeg
+    # stage already running finishes first).
+    pause_requested: bool = False
+    paused: bool = False
     step: Optional[str] = None
     error: Optional[str] = None
     created_at: float
@@ -882,10 +888,28 @@ def _set_pool_limit(n: int) -> None:
 
 def _run_job_gated(job_id: str) -> None:
     global _pool_active
-    with _pool_cond:
-        while _pool_active >= _pool_limit:
-            _pool_cond.wait()
-        _pool_active += 1
+    # A job paused while queued waits BEFORE taking a pool slot, so the
+    # GPU worker stays free for other jobs until the user resumes it.
+    # The pause click can land while this thread waits for a slot, so
+    # re-check after acquiring and hand the slot back if paused.
+    while True:
+        if not _wait_while_paused(job_id):
+            return
+        with _pool_cond:
+            while _pool_active >= _pool_limit:
+                _pool_cond.wait()
+            _pool_active += 1
+        job = _get_job(job_id)
+        if job is None:
+            with _pool_cond:
+                _pool_active -= 1
+                _pool_cond.notify_all()
+            return
+        if not job.get("pause_requested"):
+            break
+        with _pool_cond:
+            _pool_active -= 1
+            _pool_cond.notify_all()
     try:
         _run_job(job_id)
     finally:
@@ -941,8 +965,14 @@ def _job_pipeline_script(job_id: str, workdir: Path) -> Path:
         return Path(override)
     dest = workdir / "pipeline"
     script = dest / "run_pipeline.py"
-    if not script.exists():
-        shutil.copytree(REPO_ROOT / "pipeline", dest,
+    # Refresh a stale private copy when the repo pipeline changed
+    # (e.g. pause support): an old copy would silently ignore new
+    # backend/pipeline contracts for this job forever.
+    stale = script.exists() and (
+        script.read_bytes()
+        != (REPO_ROOT / "pipeline" / "run_pipeline.py").read_bytes())
+    if not script.exists() or stale:
+        shutil.copytree(REPO_ROOT / "pipeline", dest, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("__pycache__"))
         # yt-dlp's optional cookies live at the workspace root.
         cookies = REPO_ROOT / "cookies.txt"
@@ -964,6 +994,52 @@ _render_locks_guard = threading.Lock()
 def _render_lock_for(job_id: str) -> threading.Lock:
     with _render_locks_guard:
         return _render_locks.setdefault(job_id, threading.Lock())
+
+
+# ── Pause / resume (user request 2026-12-21) ────────────────────────────────
+# The user's Pause click sets pause_requested on the record AND drops a
+# flag file in the job workspace. The pipeline honours the flag only
+# between stages (before ingest / transcribe / score / render), so a
+# Whisper or FFmpeg stage already running finishes first — freezing it
+# mid-flight is not safe. While paused no stage subprocess exists, so
+# GPU/VRAM is free; a running-but-paused job keeps its pool slot (the
+# next job waits — two GPU jobs must never overlap), while a job paused
+# in the queue holds before taking a slot at all.
+def _pause_flag_path(job_id: str) -> Path:
+    return _job_workdir(job_id) / "pause.flag"
+
+
+def _set_pause_flag(job_id: str, on: bool) -> None:
+    path = _pause_flag_path(job_id)
+    try:
+        if on:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("paused\n", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass  # the record flag still drives queued/selection waits
+
+
+def _wait_while_paused(job_id: str) -> bool:
+    """Block while the user has this job paused. False if it was
+    deleted meanwhile. Used for queued jobs (before the pool slot) and
+    between selection-render clips; the main pipeline waits itself via
+    the flag file."""
+    announced = False
+    while True:
+        job = _get_job(job_id)
+        if job is None:
+            return False
+        if not job.get("pause_requested"):
+            if announced:
+                _update_job(job_id, paused=False)
+            return True
+        if not announced:
+            _update_job(job_id, paused=True,
+                        step="Paused — resume when ready")
+            announced = True
+        time.sleep(1)
 
 # ── Running-process registry: Delete/Cancel must stop the work ─────────────
 # Incident (2026-12-15): deleting a running job removed its record and
@@ -1798,6 +1874,10 @@ def _run_job(job_id: str) -> None:
     # test's fake — can find its state file and temp dir.
     env["CLIPPER_JOB_WORKDIR"] = str(workdir)
     env["CLIPPER_STATE_FILE"] = str(_job_state_file(job_id))
+    # Pause flag: sync the file with the record (the click may have
+    # landed while queued) and tell the pipeline where to look.
+    _set_pause_flag(job_id, bool(job.get("pause_requested")))
+    env["CLIPPER_PAUSE_FILE"] = str(_pause_flag_path(job_id))
     # This job's render lock serialises us against Series 2 trim
     # re-renders OF THIS JOB (same workdir → same ASS temp path).
     # Other jobs hold their own locks and run in parallel.
@@ -1863,6 +1943,20 @@ def _run_job(job_id: str) -> None:
                         return_code = proc.wait(timeout=5)
                         break
                     except subprocess.TimeoutExpired:
+                        # Reflect an actual stage-boundary pause (the
+                        # pipeline sets paused in its state file) so
+                        # the UI can tell "pausing after this stage"
+                        # apart from "paused".
+                        try:
+                            _st = json.loads(_job_state_file(job_id)
+                                             .read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            _st = {}
+                        _cur = _get_job(job_id) or {}
+                        if bool(_st.get("paused")) != bool(_cur.get("paused")):
+                            _update_job(
+                                job_id, paused=bool(_st.get("paused")),
+                                step=_st.get("step_name") or _cur.get("step"))
                         if not review_split:
                             continue
                         _cand = out_dir / "candidates.json"
@@ -1960,7 +2054,9 @@ def _run_job(job_id: str) -> None:
         # machine's picks in the feedback dataset.
         _record_auto_outcomes(job_id)
         _update_job(job_id, status="done", finished_at=time.time(),
-                    step="Complete", error=None)
+                    step="Complete", error=None,
+                    pause_requested=False, paused=False)
+        _set_pause_flag(job_id, False)
         _notify_job_finished(_get_job(job_id) or {})
         # Series 5: scene-tag the finished clips in the background
         # (auto mode's counterpart of the review-mode tagging).
@@ -1976,7 +2072,9 @@ def _run_job(job_id: str) -> None:
             pass
         # Keep the last live step so the stepper can mark where it failed.
         _update_job(job_id, status="failed", finished_at=time.time(),
+                    pause_requested=False, paused=False,
                     error=f"Pipeline exited with code {return_code}. {tail}")
+        _set_pause_flag(job_id, False)
         _notify_job_finished(_get_job(job_id) or {})
 
 
@@ -2227,9 +2325,13 @@ def _enter_review(job_id: str) -> None:
     for cand in candidates:
         cand.pop("_excerpt_full", None)
     candidates.sort(key=lambda c: c["final_score"], reverse=True)
+    # The review pause supersedes a processing pause: clear it so the
+    # user's Render click later is not held by a stale flag.
+    _set_pause_flag(job_id, False)
     _update_job(job_id, status="awaiting_selection", step="Awaiting selection",
                 candidates=candidates, ai_status=ai_status,
                 agent_status=agent_status, error=None,
+                pause_requested=False, paused=False,
                 finished_at=None)
 
 
@@ -2416,6 +2518,9 @@ def _run_selection_render(job_id: str, selected: list) -> None:
         for pos, cand in enumerate(selected, start=1):
             if _get_job(job_id) is None:
                 return  # deleted mid-render; its processes were killed
+            # Pause honoured between clips (a clip mid-render finishes).
+            if not _wait_while_paused(job_id):
+                return
             work = work_root / f"cand{cand['candidate_id']}"
             work.mkdir(parents=True, exist_ok=True)
             clips_file = work / "clips.json"
@@ -4169,6 +4274,39 @@ def select_candidates(job_id: str, payload: SelectRequest) -> JobOut:
     threading.Thread(target=_run_selection_render, args=(job_id, selected),
                      daemon=True, name=f"select-{job_id}").start()
     return _job_out(_get_job(job_id) or job)
+
+
+@app.post("/api/jobs/{job_id}/pause", response_model=JobOut)
+def pause_job(job_id: str) -> JobOut:
+    """Pause a queued or running job. Queued: it will not start until
+    resumed (and does not block the GPU worker). Running: the current
+    stage (download/transcribe/score/render) finishes, then the
+    pipeline holds before the next stage with the GPU free."""
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if job.get("status") not in ("queued", "running"):
+        raise HTTPException(
+            409, "Only a queued or running job can be paused.")
+    _set_pause_flag(job_id, True)
+    # A queued job is stopped the moment the flag lands; a running one
+    # reports paused=True only when it reaches the stage boundary.
+    updated = _update_job(
+        job_id, pause_requested=True,
+        paused=job.get("status") == "queued" or bool(job.get("paused")))
+    return _job_out(updated or job)
+
+
+@app.post("/api/jobs/{job_id}/resume", response_model=JobOut)
+def resume_job(job_id: str) -> JobOut:
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    if not job.get("pause_requested"):
+        raise HTTPException(409, "This job is not paused.")
+    _set_pause_flag(job_id, False)
+    updated = _update_job(job_id, pause_requested=False, paused=False)
+    return _job_out(updated or job)
 
 
 @app.delete("/api/jobs/{job_id}", status_code=204)

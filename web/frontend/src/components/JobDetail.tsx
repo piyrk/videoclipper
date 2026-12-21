@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { apiUrl, bulkSetClipApproval, clipFileUrl, deleteJob, generateText, getJob, listJobs, publishClip, refreshStats, selectCandidates, setClipApproval, trimClip, updateClipText } from '../api'
+import { apiUrl, bulkSetClipApproval, clipFileUrl, deleteJob, generateText, getJob, listJobs, pauseJob, publishClip, refreshStats, resumeJob, selectCandidates, setClipApproval, trimClip, updateClipText } from '../api'
 import type { AgentVerdict, ApprovalStatus, Candidate, CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
 import { ProgressBar, Stepper, formatElapsed } from './Progress'
@@ -2041,8 +2041,24 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false }
   }, [job])
   const looksStuck =
     job?.status === 'running' &&
+    !job.paused && !job.pause_requested &&
     job.step_progress != null &&
     Date.now() - progressMark.current.since >= 10 * 60 * 1000
+  const [pauseBusy, setPauseBusy] = useState(false)
+  async function togglePause() {
+    if (!job || pauseBusy) return
+    setPauseBusy(true)
+    try {
+      const updated = job.pause_requested
+        ? await resumeJob(job.id)
+        : await pauseJob(job.id)
+      setJob(updated)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Pause/resume failed')
+    } finally {
+      setPauseBusy(false)
+    }
+  }
   async function cancelStuckJob() {
     if (!job || cancelBusy) return
     if (!window.confirm('Cancel this job? It will be deleted. Retry with a smaller Whisper model (medium or small).')) return
@@ -2195,6 +2211,25 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false }
                 <Stepper job={job} />
               </div>
               <ProgressBar job={job} className="mt-4" />
+              {(job.status === 'queued' || job.status === 'running') && (
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={pauseBusy}
+                    onClick={() => void togglePause()}
+                  >
+                    {pauseBusy ? '…' : job.pause_requested ? 'Resume job' : 'Pause job'}
+                  </button>
+                  <p className="text-xs text-ink-muted">
+                    {job.paused
+                      ? 'Paused — GPU is free. Resume continues from the next stage.'
+                      : job.pause_requested
+                        ? 'Pausing — the current stage finishes first, then the job holds.'
+                        : 'Pause holds the job between stages (download → transcribe → score → render).'}
+                  </p>
+                </div>
+              )}
               {looksStuck && (
                 <div role="alert" className="mt-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
                   <p className="font-medium">Looks stuck — progress has not moved for 10 minutes.</p>

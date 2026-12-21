@@ -242,6 +242,11 @@ export interface Job {
   source_channel?: string | null
   source_duration?: number | null
   status: JobStatus
+  /** Pause/resume: pause_requested is the click; paused is true only
+   * once work actually stopped (running jobs stop at the next stage
+   * boundary — the current Whisper/FFmpeg stage finishes first). */
+  pause_requested?: boolean
+  paused?: boolean
   step: string | null
   error: string | null
   created_at: number
@@ -418,6 +423,15 @@ export function selectCandidates(jobId: string, candidateIds: string[]): Promise
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ candidate_ids: candidateIds }),
   })
+}
+
+/** Pause a queued/running job (stage-boundary stop; see Job.paused). */
+export function pauseJob(id: string): Promise<Job> {
+  return request<Job>(`/api/jobs/${id}/pause`, { method: 'POST' })
+}
+
+export function resumeJob(id: string): Promise<Job> {
+  return request<Job>(`/api/jobs/${id}/resume`, { method: 'POST' })
 }
 
 export async function deleteJob(id: string): Promise<void> {

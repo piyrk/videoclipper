@@ -25,7 +25,29 @@ _pipeline_state = {
     "step_name": "Idle",
     "status": "idle",
     "clips": [],
+    "paused": False,
 }
+
+# Pause/resume (user request 2026-12-21): the backend drops a flag file
+# in this job's workspace; the pipeline honours it only BETWEEN stages
+# (before ingest and before every run_step subprocess). A stage already
+# running — Whisper mid-transcribe, FFmpeg mid-render — finishes first:
+# freezing those mid-flight is not safe. While paused no stage
+# subprocess exists, so the GPU/VRAM is genuinely free.
+PAUSE_FILE = Path(os.environ.get("CLIPPER_PAUSE_FILE")
+                  or (WORKSPACE_DIR / "pause.flag"))
+
+
+def wait_if_paused(next_label: str) -> None:
+    if not PAUSE_FILE.exists():
+        return
+    print(f"[Pipeline] Paused by user — will continue with: {next_label}")
+    write_state(status="running", paused=True,
+                step_name=f"Paused — next: {next_label}")
+    while PAUSE_FILE.exists():
+        time.sleep(1)
+    write_state(status="running", paused=False)
+    print("[Pipeline] Resumed by user.")
 
 def write_state(**updates):
     """Persist live progress to pipeline_state.json for the dashboard.
@@ -42,6 +64,7 @@ def write_state(**updates):
         pass
 
 def run_step(label: str, cmd: list) -> bool:
+    wait_if_paused(label)
     print(f"\n{'='*60}")
     print(f"[Pipeline] ► {label}")
     print(f"{'='*60}")
@@ -645,6 +668,7 @@ Examples:
 """)
 
     # ── Step 1: Ingest ────────────────────────────────────────────────────────
+    wait_if_paused("Ingesting")
     write_state(status="running", current_step=1, step_name="Ingesting")
     two_pass = bool(args.two_pass and args.url)
     if args.two_pass and args.file:
