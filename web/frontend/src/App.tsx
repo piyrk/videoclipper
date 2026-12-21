@@ -380,6 +380,7 @@ export default function App() {
                 onNewJob={() => setView({ name: 'new' })}
                 onOpenJob={openJob}
                 onOpenReview={() => setView({ name: 'review' })}
+                onNavigate={(page) => setView({ name: page } as View)}
               />
             )}
             {view.name === 'new' && <NewJob onCreated={openJob} />}
