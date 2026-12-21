@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import NewJob from './components/NewJob'
-import JobsList from './components/JobsList'
-import JobDetail from './components/JobDetail'
+import JobsReview from './components/JobsReview'
 import Monitors from './components/Monitors'
 import Clients from './components/Clients'
 import Dashboard from './components/Dashboard'
@@ -13,11 +12,9 @@ import { diagnostics, fetchMe, listJobs, logout, setUnauthorizedHandler } from '
 import type { AuthState, Job } from './api'
 
 type View =
-  | { name: 'review' }
+  | { name: 'review'; jobId?: string }
   | { name: 'dashboard' }
   | { name: 'new' }
-  | { name: 'jobs' }
-  | { name: 'job'; id: string }
   | { name: 'monitors' }
   | { name: 'insights' }
   | { name: 'clients' }
@@ -25,13 +22,13 @@ type View =
   | { name: 'live' }
   | { name: 'settings' }
 
-/* Prototype tab order/labels. Review Studio is the per-job studio
-   (JobDetail); with no job open it lands on the Job Queue to pick a
-   source. New Job is the top-right button, as in the prototype. */
+/* Jobs & Review is ONE page (jobs rail + Review Studio) — Jobs and
+   Review Studio used to render the same list twice. New Job is the
+   top-right button, as in the prototype. */
 const NAV: { name: View['name']; label: string; icon: ReactNode }[] = [
   {
     name: 'review',
-    label: 'Review Studio',
+    label: 'Jobs & Review',
     icon: (
       <>
         <rect x="7" y="2.5" width="10" height="19" rx="2.5" />
@@ -46,16 +43,6 @@ const NAV: { name: View['name']; label: string; icon: ReactNode }[] = [
       <>
         <path d="M3 21V10l6 4v-4l6 4V6h6v15z" />
         <path d="M3 21h18" />
-      </>
-    ),
-  },
-  {
-    name: 'jobs',
-    label: 'Jobs',
-    icon: (
-      <>
-        <rect x="3" y="4" width="18" height="16" rx="2.5" />
-        <path d="M3 9h18M8 4v5" />
       </>
     ),
   },
@@ -211,7 +198,7 @@ export default function App() {
   }, [refreshAuth])
 
   function openJob(job: Job) {
-    setView({ name: 'job', id: job.id })
+    setView({ name: 'review', jobId: job.id })
   }
 
   async function doLogout() {
@@ -253,9 +240,7 @@ export default function App() {
           {!gated && (
             <nav className="proto-tabs" role="tablist" aria-label="Views">
               {NAV.map((item) => {
-                const active =
-                  view.name === item.name ||
-                  (item.name === 'review' && view.name === 'job')
+                const active = view.name === item.name
                 return (
                   <button
                     key={item.name}
@@ -392,9 +377,8 @@ export default function App() {
               />
             )}
             {view.name === 'new' && <NewJob onCreated={openJob} />}
-            {(view.name === 'jobs' || view.name === 'review') && <JobsList onOpen={openJob} />}
-            {view.name === 'job' && (
-              <JobDetail jobId={view.id} onBack={() => setView({ name: 'jobs' })} onOpenJob={openJob} />
+            {view.name === 'review' && (
+              <JobsReview key={view.jobId ?? 'queue'} initialJobId={view.jobId} />
             )}
             {view.name === 'monitors' && <Monitors onOpen={openJob} />}
             {view.name === 'insights' && <InsightsPage />}

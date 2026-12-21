@@ -265,9 +265,13 @@ function InsightsCard() {
 
 interface Props {
   onOpen: (job: Job) => void
+  /** Merged Jobs & Review page: rail layout, selected highlight. */
+  compact?: boolean
+  selectedId?: string | null
+  onJobs?: (jobs: Job[]) => void
 }
 
-export default function JobsList({ onOpen }: Props) {
+export default function JobsList({ onOpen, compact = false, selectedId, onJobs }: Props) {
   const [jobs, setJobs] = useState<Job[]>([])
   const [error, setError] = useState<string | null>(null)
   // Series 4: filter by workspace — 'all', 'none' (personal), or a
@@ -302,13 +306,14 @@ export default function JobsList({ onOpen }: Props) {
         }
       }
       setJobs(data)
+      onJobs?.(data)
       setError(null)
     } catch (err) {
       if (current === requestId.current) setError(err instanceof Error ? err.message : 'Could not reach the backend')
     } finally {
       if (current === requestId.current) setLoading(false)
     }
-  }, [onOpen])
+  }, [onOpen, onJobs])
 
   useEffect(() => {
     listClients()
@@ -382,16 +387,18 @@ export default function JobsList({ onOpen }: Props) {
       {/* Prototype head: title left, search right, chips below. */}
       <div className="workspace-head flex flex-wrap items-end gap-5">
         <div className="min-w-0 flex-1">
-          <p className="pg-kicker">Every source, one queue</p>
-          <h1 className="pg-title">Jobs that keep the factory fed.</h1>
-          <p className="pg-lede">
-            One GPU worker, honest progress, and every job one click from
-            review. Growth loves a full queue.
-          </p>
+          <p className="pg-kicker">{compact ? 'Jobs & Review' : 'Every source, one queue'}</p>
+          <h1 className="pg-title">{compact ? 'Pick a job, review its clips.' : 'Jobs that keep the factory fed.'}</h1>
+          {!compact && (
+            <p className="pg-lede">
+              One GPU worker, honest progress, and every job one click from
+              review. Growth loves a full queue.
+            </p>
+          )}
         </div>
         {jobs.length > 0 && (
           <div className="flex items-center gap-3">
-            <input type="search" className="field w-72 max-w-full" aria-label="Search jobs" placeholder="Search title or channel…" value={query} onChange={event => setQuery(event.target.value)} />
+            <input type="search" className={`field max-w-full ${compact ? "w-full" : "w-72"}`} aria-label="Search jobs" placeholder="Search title or channel…" value={query} onChange={event => setQuery(event.target.value)} />
             <span role="status" className="num text-sm text-ink-muted">{visibleJobs.length} of {jobs.length}</span>
           </div>
         )}
@@ -468,11 +475,11 @@ export default function JobsList({ onOpen }: Props) {
           <button className="font-semibold text-brand-800 underline" onClick={() => { setQuery(''); setStatus('all'); setClientFilter('all') }}>Clear filters</button>
         </div>
       ) : (
-        <ul className="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <ul className={`mt-6 grid gap-4 ${compact ? "" : "md:grid-cols-2 xl:grid-cols-3"}`}>
           {visibleJobs.map((job) => {
             const pct = Math.round(progressFraction(job) * 100)
             return (
-            <li key={job.id} className="card card-hover group flex flex-col gap-3 p-4">
+            <li key={job.id} aria-current={selectedId === job.id ? "true" : undefined} className={`card card-hover group flex flex-col gap-3 p-4 ${selectedId === job.id ? "ring-2 ring-emerald-400" : ""}`}>
               {job.thumbnail_url ? (
                 <span className="relative block w-full shrink-0 overflow-hidden rounded-[10px] ring-1 ring-ink/10">
                   <img
@@ -556,7 +563,7 @@ export default function JobsList({ onOpen }: Props) {
                   className={job.status === 'awaiting_selection' ? 'btn-primary' : 'btn-secondary'}
                   onClick={() => onOpen(job)}
                 >
-                  {job.status === 'awaiting_selection' ? 'Review clips' : 'Details'}
+                  {selectedId === job.id ? 'In studio' : job.status === 'awaiting_selection' ? 'Review clips' : compact ? 'Open in studio' : 'Details'}
                 </button>
                 <button
                   type="button"
@@ -573,10 +580,12 @@ export default function JobsList({ onOpen }: Props) {
         </ul>
       )}
 
-      <div className="mt-8 space-y-4">
-        <HealthPanel />
-        <InsightsCard />
-      </div>
+      {!compact && (
+        <div className="mt-8 space-y-4">
+          <HealthPanel />
+          <InsightsCard />
+        </div>
+      )}
     </section>
   )
 }

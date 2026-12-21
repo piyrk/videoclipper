@@ -1746,6 +1746,8 @@ interface Props {
   jobId: string
   onBack: () => void
   onOpenJob?: (job: Job) => void
+  /** Merged Jobs & Review page: no back button, studio sits beside rail. */
+  embedded?: boolean
 }
 
 /** Source card: embedded YouTube player (click-to-load over the thumbnail)
@@ -1816,7 +1818,7 @@ function SourceCard({ job }: { job: Job }) {
   )
 }
 
-export default function JobDetail({ jobId, onBack, onOpenJob }: Props) {
+export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false }: Props) {
   const [job, setJob] = useState<Job | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [publishPending, setPublishPending] = useState<string | null>(null)
@@ -2094,9 +2096,11 @@ export default function JobDetail({ jobId, onBack, onOpenJob }: Props) {
 
   return (
     <section>
-      <button type="button" className="btn-secondary" onClick={onBack}>
-        ← Job Queue
-      </button>
+      {!embedded && (
+        <button type="button" className="btn-secondary" onClick={onBack}>
+          ← Job Queue
+        </button>
+      )}
 
       {error && (
         <p role="alert" className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-red-800">
@@ -2118,7 +2122,7 @@ export default function JobDetail({ jobId, onBack, onOpenJob }: Props) {
 
       {job && (
         <>
-          <div className="workspace-head mt-5">
+          <div className={`workspace-head ${embedded ? "" : "mt-5"}`}>
             <p className="pg-kicker">Review Studio</p>
             <div className="flex flex-wrap items-center gap-3">
               <h1
