@@ -36,6 +36,14 @@ FrameSampler frames are not persisted per candidate and llm.py's
 generateContent helper is text-only; wiring vision would need source
 frame extraction + a multimodal payload path. The visual signals
 (expression energy, scene cuts) already ride along as numbers.
+
+Factory P1: candidates now carry deterministic sub_scores
+(hook/emotion/clarity/shareability) and start/mid/end keyframes are
+available from the backend keyframes endpoints (cached on disk).
+The sub-scores ride along in the prompt below; keyframe paths are
+included when a candidate already carries them, but the frames
+themselves are still NOT sent to the model (text-only helper) —
+they serve the human review screen until a vision path exists.
 """
 from __future__ import annotations
 
@@ -293,6 +301,20 @@ def _candidate_block(cand: dict) -> str:
         sig.append(f"expression_energy={signals['expression']}")
     if sig:
         bits.append("Signals: " + ", ".join(sig))
+    sub = cand.get("sub_scores") or {}
+    graded_sub = {k: sub[k] for k in
+                  ("hook", "emotion", "clarity", "shareability")
+                  if sub.get(k) is not None}
+    if graded_sub:
+        bits.append("Sub-scores 0-100 (deterministic scorer): " + ", ".join(
+            f"{k}={v}" for k, v in graded_sub.items()))
+    keyframes = cand.get("keyframes") or []
+    if keyframes:
+        # Paths only — the model cannot see the frames (text-only
+        # helper); recorded so the context is complete for a future
+        # vision path. Never affects the gate by itself.
+        bits.append("Keyframes (start/mid/end, not visible to you): "
+                    + ", ".join(str(k) for k in keyframes[:3]))
     excerpt = cand.get("_excerpt_full") or cand.get("excerpt") or ""
     bits.append(f"Said: {excerpt[:600]}")
     return "\n".join(bits)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { apiUrl, bulkSetClipApproval, clipFileUrl, deleteJob, generateText, getJob, publishClip, refreshStats, selectCandidates, setClipApproval, trimClip, updateClipText } from '../api'
 import type { AgentVerdict, ApprovalStatus, Candidate, CandidateTags, Clip, Job, JobOptions, PublishPlatform } from '../api'
 import { ClientBadge, OriginBadge, StatusBadge } from './JobsList'
@@ -136,6 +136,129 @@ function RubricBars({ tags }: { tags: CandidateTags }) {
           </span>
         )
       })}
+    </span>
+  )
+}
+
+/** P1 (backend in flight): candidates/clips may gain sub_scores and
+ * keyframe thumbnail URLs. Typed locally as an intersection so the UI
+ * builds and renders with or without them — api.ts is untouched.
+ * Values may arrive 0-1 or 0-100; normalise for display. */
+export interface SubScores {
+  hook?: number | null
+  emotion?: number | null
+  clarity?: number | null
+  shareability?: number | null
+}
+type WithP1 = { sub_scores?: SubScores | null; keyframes?: string[] | null }
+
+const SUB_SCORE_AXES: { key: keyof SubScores; label: string; hint: string }[] = [
+  { key: 'hook', label: 'Hook', hint: 'Pull of the opening seconds' },
+  { key: 'emotion', label: 'Emotion', hint: 'Emotional charge of the moment' },
+  { key: 'clarity', label: 'Clarity', hint: 'How cleanly it lands standalone' },
+  { key: 'shareability', label: 'Share', hint: 'Likelihood viewers pass it on' },
+]
+
+function SubScoreBars({ item }: { item: WithP1 }) {
+  const scores = item.sub_scores
+  if (!scores) return null
+  const axes = SUB_SCORE_AXES.filter((a) => scores[a.key] != null)
+  if (axes.length === 0) return null
+  const unitScale = axes.every((a) => (scores[a.key] as number) <= 1)
+  return (
+    <span className="mt-2.5 block max-w-sm space-y-1" aria-label="Sub-scores">
+      {axes.map(({ key, label, hint }) => {
+        const raw = scores[key] as number
+        const value = unitScale ? raw * 100 : raw
+        return (
+          <span key={key} className="flex items-center gap-2" title={hint}>
+            <span className="w-[4.7rem] shrink-0 font-mono text-[10px] uppercase tracking-wide text-ink-muted">
+              {label}
+            </span>
+            <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-ink/10">
+              <span
+                className="block h-full rounded-full bg-[linear-gradient(90deg,#14d98c,#2fe39c)]"
+                style={{ width: `${Math.max(0, Math.min(100, value))}%` }}
+              />
+            </span>
+            <span className="w-6 shrink-0 text-right font-mono text-[11px] text-ink-muted">
+              {Math.round(value)}
+            </span>
+          </span>
+        )
+      })}
+    </span>
+  )
+}
+
+/** P1 keyframe thumbnails (lazy): a small filmstrip so the moment can
+ * be judged without loading the video. Frames already on the record
+ * render at once; otherwise they are fetched once, only when the
+ * strip nears the viewport, from the P1 keyframes endpoint (soft-fail
+ * to nothing on older backends). Path-only URLs go through apiUrl(). */
+const keyframeCache = new Map<string, Promise<string[]>>()
+
+function fetchKeyframes(path: string): Promise<string[]> {
+  let cached = keyframeCache.get(path)
+  if (!cached) {
+    cached = fetch(apiUrl(path), { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) =>
+        Array.isArray(d?.keyframes) ? (d.keyframes as string[]).filter(Boolean) : [],
+      )
+      .catch(() => [])
+    keyframeCache.set(path, cached)
+  }
+  return cached
+}
+
+function KeyframeStrip({ item, fetchPath }: { item: WithP1; fetchPath?: string }) {
+  const [fetched, setFetched] = useState<string[]>([])
+  const frames = item.keyframes?.filter(Boolean).length
+    ? (item.keyframes.filter(Boolean) as string[])
+    : fetched
+  const ref = useRef<HTMLSpanElement>(null)
+  const wanted = frames.length === 0 && !!fetchPath
+
+  useEffect(() => {
+    if (!wanted || !fetchPath) return
+    const el = ref.current
+    if (!el || typeof IntersectionObserver === 'undefined') return
+    let live = true
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          io.disconnect()
+          void fetchKeyframes(fetchPath).then((f) => {
+            if (live && f.length > 0) setFetched(f)
+          })
+        }
+      },
+      { rootMargin: '240px' },
+    )
+    io.observe(el)
+    return () => {
+      live = false
+      io.disconnect()
+    }
+  }, [wanted, fetchPath])
+
+  if (frames.length === 0) {
+    // Placeholder anchor so the lazy fetch can trigger; invisible.
+    return wanted ? <span ref={ref} className="block h-px" aria-hidden /> : null
+  }
+  return (
+    <span className="mt-2.5 flex gap-1.5 overflow-x-auto pb-1" aria-label="Keyframes">
+      {frames.slice(0, 6).map((src, i) => (
+        <img
+          key={`${src}-${i}`}
+          src={src.startsWith('http') ? src : apiUrl(src)}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          className="aspect-[9/16] w-12 shrink-0 rounded-md object-cover ring-1 ring-ink/10"
+        />
+      ))}
     </span>
   )
 }
@@ -736,6 +859,11 @@ function CandidatesPanel({
                     </span>
                   )}
                   {cand.tags && <RubricBars tags={cand.tags} />}
+                  <SubScoreBars item={cand as Candidate & WithP1} />
+                  <KeyframeStrip
+                    item={cand as Candidate & WithP1}
+                    fetchPath={`/api/jobs/${job.id}/candidates/${cand.candidate_id}/keyframes`}
+                  />
                 </span>
               </label>
             </li>
@@ -942,6 +1070,178 @@ function TheaterOverlay({
   )
 }
 
+/** One finished-clip card in the Review Studio grid. Memoised so
+ * polling/local state changes elsewhere don't re-render every card;
+ * the video itself loads nothing until play/hover (preload="none",
+ * poster carries the preview). */
+const ClipCard = memo(function ClipCard({
+  jobId,
+  options,
+  clip,
+  textBusy,
+  publishPending,
+  trimPending,
+  onTheater,
+  onSaveText,
+  onPublish,
+  onApproval,
+  onTrim,
+}: {
+  jobId: string
+  options: JobOptions
+  clip: Clip
+  textBusy: boolean
+  publishPending: string | null
+  trimPending: string | null
+  onTheater: (clipId: string) => void
+  onSaveText: (
+    clipId: string,
+    text: { title: string; description: string; hashtags: string[] },
+  ) => void
+  onPublish: (clipId: string, platform: PublishPlatform) => void
+  onApproval: (clipId: string, decision: ApprovalStatus) => void
+  onTrim: (clipId: string, startDelta: number, endDelta: number) => void
+}) {
+  return (
+    <article className="card card-hover group overflow-hidden">
+                    {/* Video-first media hero: the 9:16 preview IS the card.
+                        Score pill sits on the media; a gradient scrim at the
+                        bottom carries the hook title + duration (kept clear
+                        of the native control bar). Hovering starts a muted
+                        preview; leaving pauses only a hover-started preview,
+                        never a playback the user started themselves. */}
+                    <div className="stage relative overflow-hidden rounded-none shadow-none">
+                      <video
+                        className="aspect-[9/16] w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.02]"
+                        src={clipFileUrl(jobId, clip.clip_id)}
+                        poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
+                        controls
+                        preload="none"
+                        playsInline
+                        onMouseEnter={(e) => {
+                          const v = e.currentTarget
+                          if (v.paused) {
+                            v.dataset.hoverPlay = '1'
+                            v.muted = true
+                            void v.play().catch(() => {})
+                          }
+                        }}
+                        onMouseLeave={(e) => {
+                          const v = e.currentTarget
+                          if (v.dataset.hoverPlay) {
+                            delete v.dataset.hoverPlay
+                            v.pause()
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        aria-label="Open in theater mode"
+                        title="Theater mode"
+                        className="absolute left-3 top-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-black/55 px-3 font-mono text-[11px] font-medium text-white shadow-sm backdrop-blur-sm transition-[background-color,transform] duration-200 hover:scale-[1.04] hover:bg-black/70"
+                        onClick={() => onTheater(clip.clip_id)}
+                      >
+                        <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden>
+                          <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                        Theater
+                      </button>
+                      <span className={`${scorePillClass(clip.score * 100)} absolute right-3 top-3 z-10`}>
+                        {Math.round(clip.score * 100)}
+                      </span>
+                      <div className="media-scrim pointer-events-none absolute inset-x-0 bottom-0 z-10 p-4 pb-12">
+                        <h2 className="line-clamp-2 font-semibold leading-snug text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.45)]">
+                          {clip.title}
+                        </h2>
+                        <p className="num mt-1 text-xs text-white/75">
+                          {clip.duration.toFixed(0)}s
+                          {clip.size_mb != null ? ` · ${clip.size_mb.toFixed(1)} MB` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="p-4">
+                      <Waveform src={clipFileUrl(jobId, clip.clip_id)} className="mb-2" />
+                      {clip.stats && (
+                        <p className="mt-1 font-mono text-xs text-ink-muted">
+                          {clip.stats.views.toLocaleString()} views
+                          {clip.stats.likes != null
+                            ? ` · ${clip.stats.likes.toLocaleString()} likes`
+                            : ''}
+                          {clip.stats.comments != null
+                            ? ` · ${clip.stats.comments.toLocaleString()} comments`
+                            : ''}
+                        </p>
+                      )}
+                      {clip.tracking_mode && (
+                        <p className="mt-2">
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11px] font-medium ${
+                              clip.tracking_mode.includes('Face Tracked')
+                                ? 'bg-brand-100 text-brand-800'
+                                : 'bg-ink/5 text-ink-muted'
+                            }`}
+                            title={clip.tracking_mode}
+                          >
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                clip.tracking_mode.includes('Face Tracked') ? 'bg-brand-700' : 'bg-ink-faint'
+                              }`}
+                              aria-hidden
+                            />
+                            {trackingLabel(clip.tracking_mode)}
+                          </span>
+                        </p>
+                      )}
+                      <InteractiveBadges options={options} />
+                      {clip.tags && (
+                        <p className="mt-2 flex flex-wrap items-center gap-1.5">
+                          <TagChip tags={clip.tags} />
+                          {clip.tags.reason && (
+                            <span className="text-xs italic text-ink-muted">
+                              {clip.tags.reason}
+                            </span>
+                          )}
+                        </p>
+                      )}
+                      <SubScoreBars item={clip as Clip & WithP1} />
+                      <KeyframeStrip
+                    item={clip as Clip & WithP1}
+                    fetchPath={`/api/jobs/${jobId}/clips/${clip.clip_id}/keyframes`}
+                  />
+                      <a className="btn-secondary mt-3 w-full" href={apiUrl('/api/jobs/' + jobId + '/clips/' + clip.clip_id + '/render.log')} download="render.log">Download render.log</a>
+                      <a className="btn-primary mt-3 w-full" href={clipFileUrl(jobId, clip.clip_id)} download={clip.filename}>
+                        Download clip
+                      </a>
+                      {clip.thumbnail_url && (
+                        <a
+                          className="mt-2 block text-center text-xs font-medium text-brand-700 hover:underline"
+                          href={apiUrl(clip.thumbnail_url)}
+                          download
+                        >
+                          Download thumbnail
+                        </a>
+                      )}
+                      <AiTextSection
+                        clip={clip}
+                        saving={textBusy}
+                        onSave={onSaveText}
+                      />
+                      <PublishControls
+                        clip={clip}
+                        pendingKey={publishPending}
+                        onPublish={onPublish}
+                        onApproval={onApproval}
+                      />
+                      <TrimControls
+                        clip={clip}
+                        pending={trimPending === clip.clip_id}
+                        onTrim={onTrim}
+                      />
+                    </div>
+                  </article>
+  )
+})
+
 interface Props {
   jobId: string
   onBack: () => void
@@ -975,6 +1275,8 @@ function SourceCard({ job }: { job: Job }) {
                 <img
                   src={job.thumbnail_url}
                   alt=""
+                  loading="lazy"
+                  decoding="async"
                   className="absolute inset-0 h-full w-full object-cover"
                 />
               )}
@@ -1487,137 +1789,20 @@ export default function JobDetail({ jobId, onBack }: Props) {
 
           <div id="clips-grid" className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
             {job.clips.map((clip) => (
-              <article key={clip.clip_id} className="card card-hover group overflow-hidden">
-                {/* Video-first media hero: the 9:16 preview IS the card.
-                    Score pill sits on the media; a gradient scrim at the
-                    bottom carries the hook title + duration (kept clear
-                    of the native control bar). Hovering starts a muted
-                    preview; leaving pauses only a hover-started preview,
-                    never a playback the user started themselves. */}
-                <div className="stage relative overflow-hidden rounded-none shadow-none">
-                  <video
-                    className="aspect-[9/16] w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.02]"
-                    src={clipFileUrl(job.id, clip.clip_id)}
-                    poster={clip.thumbnail_url ? apiUrl(clip.thumbnail_url) : undefined}
-                    controls
-                    preload="metadata"
-                    playsInline
-                    onMouseEnter={(e) => {
-                      const v = e.currentTarget
-                      if (v.paused) {
-                        v.dataset.hoverPlay = '1'
-                        v.muted = true
-                        void v.play().catch(() => {})
-                      }
-                    }}
-                    onMouseLeave={(e) => {
-                      const v = e.currentTarget
-                      if (v.dataset.hoverPlay) {
-                        delete v.dataset.hoverPlay
-                        v.pause()
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    aria-label="Open in theater mode"
-                    title="Theater mode"
-                    className="absolute left-3 top-3 z-20 inline-flex min-h-[40px] items-center gap-1.5 rounded-full bg-black/55 px-3 font-mono text-[11px] font-medium text-white shadow-sm backdrop-blur-sm transition-[background-color,transform] duration-200 hover:scale-[1.04] hover:bg-black/70"
-                    onClick={() => setTheaterClipId(clip.clip_id)}
-                  >
-                    <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden>
-                      <path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                    Theater
-                  </button>
-                  <span className={`${scorePillClass(clip.score * 100)} absolute right-3 top-3 z-10`}>
-                    {Math.round(clip.score * 100)}
-                  </span>
-                  <div className="media-scrim pointer-events-none absolute inset-x-0 bottom-0 z-10 p-4 pb-12">
-                    <h2 className="line-clamp-2 font-semibold leading-snug text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.45)]">
-                      {clip.title}
-                    </h2>
-                    <p className="num mt-1 text-xs text-white/75">
-                      {clip.duration.toFixed(0)}s
-                      {clip.size_mb != null ? ` · ${clip.size_mb.toFixed(1)} MB` : ''}
-                    </p>
-                  </div>
-                </div>
-                <div className="p-4">
-                  <Waveform src={clipFileUrl(job.id, clip.clip_id)} className="mb-2" />
-                  {clip.stats && (
-                    <p className="mt-1 font-mono text-xs text-ink-muted">
-                      {clip.stats.views.toLocaleString()} views
-                      {clip.stats.likes != null
-                        ? ` · ${clip.stats.likes.toLocaleString()} likes`
-                        : ''}
-                      {clip.stats.comments != null
-                        ? ` · ${clip.stats.comments.toLocaleString()} comments`
-                        : ''}
-                    </p>
-                  )}
-                  {clip.tracking_mode && (
-                    <p className="mt-2">
-                      <span
-                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11px] font-medium ${
-                          clip.tracking_mode.includes('Face Tracked')
-                            ? 'bg-brand-100 text-brand-800'
-                            : 'bg-ink/5 text-ink-muted'
-                        }`}
-                        title={clip.tracking_mode}
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            clip.tracking_mode.includes('Face Tracked') ? 'bg-brand-700' : 'bg-ink-faint'
-                          }`}
-                          aria-hidden
-                        />
-                        {trackingLabel(clip.tracking_mode)}
-                      </span>
-                    </p>
-                  )}
-                  <InteractiveBadges options={job.options} />
-                  {clip.tags && (
-                    <p className="mt-2 flex flex-wrap items-center gap-1.5">
-                      <TagChip tags={clip.tags} />
-                      {clip.tags.reason && (
-                        <span className="text-xs italic text-ink-muted">
-                          {clip.tags.reason}
-                        </span>
-                      )}
-                    </p>
-                  )}
-                  <a className="btn-secondary mt-3 w-full" href={apiUrl('/api/jobs/' + job.id + '/clips/' + clip.clip_id + '/render.log')} download="render.log">Download render.log</a>
-                  <a className="btn-primary mt-3 w-full" href={clipFileUrl(job.id, clip.clip_id)} download={clip.filename}>
-                    Download clip
-                  </a>
-                  {clip.thumbnail_url && (
-                    <a
-                      className="mt-2 block text-center text-xs font-medium text-brand-700 hover:underline"
-                      href={apiUrl(clip.thumbnail_url)}
-                      download
-                    >
-                      Download thumbnail
-                    </a>
-                  )}
-                  <AiTextSection
-                    clip={clip}
-                    saving={textBusy}
-                    onSave={(clipId, text) => void handleSaveText(clipId, text)}
-                  />
-                  <PublishControls
-                    clip={clip}
-                    pendingKey={publishPending}
-                    onPublish={(clipId, platform) => void handlePublish(clipId, platform)}
-                    onApproval={(clipId, decision) => void handleApproval(clipId, decision)}
-                  />
-                  <TrimControls
-                    clip={clip}
-                    pending={trimPending === clip.clip_id}
-                    onTrim={(clipId, sd, ed) => void handleTrim(clipId, sd, ed)}
-                  />
-                </div>
-              </article>
+              <ClipCard
+                key={clip.clip_id}
+                jobId={job.id}
+                options={job.options}
+                clip={clip}
+                textBusy={textBusy}
+                publishPending={publishPending}
+                trimPending={trimPending}
+                onTheater={setTheaterClipId}
+                onSaveText={handleSaveText}
+                onPublish={handlePublish}
+                onApproval={handleApproval}
+                onTrim={handleTrim}
+              />
             ))}
           </div>
 

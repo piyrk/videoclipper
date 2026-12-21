@@ -278,6 +278,17 @@ class AgentVerdict(BaseModel):
     pre_selected: bool = False
 
 
+class SubScores(BaseModel):
+    """Factory P1: deterministic podcast sub-scores from the scorer
+    (pipeline/score_clips.py), each 0-100. Explanatory only — the
+    composite score and ranking are unchanged. Null on records scored
+    before P1."""
+    hook: int
+    emotion: int
+    clarity: int
+    shareability: int
+
+
 class CandidateOut(BaseModel):
     """Series 5: one scored candidate of a job paused in review mode."""
     candidate_id: str
@@ -293,6 +304,10 @@ class CandidateOut(BaseModel):
     # Series 7: reviewer verdict, or null when the agent is off,
     # unconfigured, errored, or skipped this candidate.
     agent: Optional[AgentVerdict] = None
+    # Factory P1: scorer sub-scores + cached keyframe URLs (start/mid/
+    # end frames; empty until the keyframes endpoint extracts them).
+    sub_scores: Optional[SubScores] = None
+    keyframes: list[str] = []
 
 
 class SelectRequest(BaseModel):
@@ -330,6 +345,11 @@ class ClipOut(BaseModel):
     tags: Optional[CandidateTags] = None
     # Factory P0: human approval state (pending until the user decides).
     approval: ApprovalState = ApprovalState()
+    # Factory P1: scorer sub-scores of the source candidate (null on
+    # pre-P1 records) + cached keyframe URLs (empty until extracted
+    # via GET .../clips/{clip_id}/keyframes).
+    sub_scores: Optional[SubScores] = None
+    keyframes: list[str] = []
 
 
 class JobOut(BaseModel):
@@ -681,6 +701,84 @@ def _failure_message(value: str) -> str:
     return (clean[-1][:700] if clean else "No safe diagnostic text was recorded. Check the backend console.")
 
 
+def _clean_sub_scores(value) -> Optional[dict]:
+    """Factory P1: sanitise a scorer sub_scores dict from disk/JSON —
+    all four axes present, ints clamped 0-100 — or None when absent or
+    malformed (pre-P1 records, hand-edited files). Never raises."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for axis in ("hook", "emotion", "clarity", "shareability"):
+        try:
+            out[axis] = int(round(max(0.0, min(100.0, float(value[axis])))))
+        except (KeyError, TypeError, ValueError):
+            return None
+    return out
+
+
+# ── Factory P1: reviewer keyframes ──────────────────────────────────────────
+# Three frames (start/mid/end) per clip or review candidate, extracted
+# lazily by the keyframes endpoints with the same ffmpeg frame grab the
+# thumbnails use, cached on disk beside the clip (clips) or in the job
+# output dir (candidates, whose source is the job's source video).
+# Fail-soft: any failure yields an empty list, never a broken job.
+KEYFRAME_FRACTIONS = (0.05, 0.5, 0.95)  # start / mid / end (end < EOF)
+
+
+def _keyframe_paths(job_id: str, kind: str, ident: str,
+                    clip: Optional[dict] = None) -> list:
+    """Cache file paths for one clip's/candidate's 3 keyframes."""
+    out_dir = OUTPUTS_DIR / job_id
+    if kind == "clips":
+        stem = Path((clip or {}).get("filename") or f"clip{ident}").stem
+        return [out_dir / f"{stem}_kf{i}.jpg" for i in range(3)]
+    return [out_dir / f"cand{ident}_kf{i}.jpg" for i in range(3)]
+
+
+def _keyframe_urls(job_id: str, kind: str, ident: str,
+                   clip: Optional[dict] = None) -> list:
+    """URLs of the keyframes already cached on disk (no extraction —
+    job reads stay side-effect free). Empty until the keyframes
+    endpoint has run."""
+    paths = _keyframe_paths(job_id, kind, ident, clip)
+    return [f"/api/jobs/{job_id}/{kind}/{ident}/keyframes/{i}"
+            for i, p in enumerate(paths)
+            if p.is_file() and p.stat().st_size > 0]
+
+
+def _extract_keyframes(job_id: str, kind: str, ident: str,
+                       source: Optional[Path], start: float,
+                       duration: float,
+                       clip: Optional[dict] = None) -> list:
+    """Extract (or reuse cached) start/mid/end frames from `source`
+    at start + fraction*duration. Returns keyframe URLs; [] on ANY
+    failure (missing source/ffmpeg, bad duration, decode error).
+    A cache older than the source file is stale (trim re-render)
+    and is re-extracted."""
+    try:
+        if source is None or not Path(source).is_file() or duration <= 0:
+            return []
+        paths = _keyframe_paths(job_id, kind, ident, clip)
+        paths[0].parent.mkdir(parents=True, exist_ok=True)
+        source_mtime = Path(source).stat().st_mtime
+        ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+        for path, frac in zip(paths, KEYFRAME_FRACTIONS):
+            if (path.is_file() and path.stat().st_size > 0
+                    and path.stat().st_mtime >= source_mtime):
+                continue  # fresh cache hit
+            at = max(0.0, start + duration * frac)
+            proc = subprocess.run(
+                [ffmpeg, "-y", "-ss", f"{at:.2f}", "-i", str(source),
+                 "-frames:v", "1", "-q:v", "3", str(path)],
+                capture_output=True, timeout=60)
+            if proc.returncode != 0 or not path.is_file() \
+                    or path.stat().st_size == 0:
+                path.unlink(missing_ok=True)
+        return _keyframe_urls(job_id, kind, ident, clip)
+    except Exception:
+        return []
+
+
 def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
     data = {k: job[k] for k in JobOut.model_fields if k in job}
     # Series 4: resolve the workspace name (the id is what's stored).
@@ -720,6 +818,15 @@ def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
         clip["thumbnail_url"] = (
             f"/api/jobs/{job['id']}/clips/{clip['clip_id']}/thumbnail"
             if thumb else None)
+        # Factory P1: sub-scores (sanitised; null pre-P1) + URLs of
+        # any keyframes already cached on disk.
+        clip["sub_scores"] = _clean_sub_scores(clip.get("sub_scores"))
+        clip["keyframes"] = _keyframe_urls(
+            job["id"], "clips", clip["clip_id"], clip)
+    for cand in data.get("candidates", []):
+        cand["sub_scores"] = _clean_sub_scores(cand.get("sub_scores"))
+        cand["keyframes"] = _keyframe_urls(
+            job["id"], "candidates", cand["candidate_id"])
     if data.get("error"):
         data["error"] = _failure_message(data["error"])
     for clip in data.get("clips", []):
@@ -994,6 +1101,7 @@ def _collect_clips(job_id: str) -> list[dict]:
 
     hooks: dict[int, str] = {}
     ranges: dict[int, tuple] = {}
+    sub_scores: dict[int, dict] = {}
     rendered = summary.get("clips", [])
     if rendered:
         stem = rendered[0]["filename"].split("_clip")[0]
@@ -1008,6 +1116,9 @@ def _collect_clips(job_id: str) -> list[dict]:
                 # clip record (AI-text excerpts + the trim editor need it).
                 if c.get("start") is not None and c.get("end") is not None:
                     ranges[i] = (float(c["start"]), float(c["end"]))
+                cleaned = _clean_sub_scores(c.get("sub_scores"))
+                if cleaned is not None:
+                    sub_scores[i] = cleaned
         except (OSError, json.JSONDecodeError, TypeError):
             pass
 
@@ -1025,6 +1136,7 @@ def _collect_clips(job_id: str) -> list[dict]:
             "tracking_mode": c.get("tracking_mode"),
             "start": start,
             "end": end,
+            "sub_scores": sub_scores.get(idx),
         })
     return clips
 
@@ -2084,6 +2196,8 @@ def _enter_review(job_id: str) -> None:
             },
             "final_score": 0.0,
             "agent": None,
+            # Factory P1: scorer sub-scores (null on pre-P1 candidates).
+            "sub_scores": _clean_sub_scores(c.get("sub_scores")),
         })
 
     source_title = job.get("source_title") or job.get("source") or ""
@@ -2372,6 +2486,7 @@ def _run_selection_render(job_id: str, selected: list) -> None:
                 "start": cand["start"],
                 "end": cand["end"],
                 "tags": cand.get("tags"),
+                "sub_scores": _clean_sub_scores(cand.get("sub_scores")),
             })
             summary_entries.append({
                 "clip_idx": pos, "filename": final_name, "size_mb": size_mb,
@@ -3876,6 +3991,73 @@ def clip_thumbnail(job_id: str, clip_id: str) -> FileResponse:
     if not path.exists():
         raise HTTPException(404, "Thumbnail file is missing on disk")
     return FileResponse(path, media_type="image/jpeg", filename=name)
+
+
+@app.get("/api/jobs/{job_id}/clips/{clip_id}/keyframes")
+def clip_keyframes(job_id: str, clip_id: str) -> dict:
+    """Factory P1: start/mid/end keyframes of a rendered clip,
+    extracted lazily via ffmpeg and cached beside the clip.
+    Unknown job/clip -> 404; extraction failure (missing file,
+    no ffmpeg, decode error) -> {"keyframes": []}, never an error
+    that could break the job or the review screen."""
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
+    if clip is None:
+        raise HTTPException(404, "Clip not found")
+    source = OUTPUTS_DIR / job_id / (clip.get("filename") or "")
+    return {"keyframes": _extract_keyframes(
+        job_id, "clips", clip_id, source, 0.0,
+        float(clip.get("duration") or 0), clip)}
+
+
+@app.get("/api/jobs/{job_id}/candidates/{candidate_id}/keyframes")
+def candidate_keyframes(job_id: str, candidate_id: str) -> dict:
+    """Factory P1: start/mid/end keyframes of a review candidate,
+    cut from the job's source video at the candidate's range and
+    cached in the job output dir. Same fail-soft contract as the
+    clip endpoint: unknown job/candidate -> 404, any extraction
+    failure -> {"keyframes": []}."""
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    cand = next((c for c in job.get("candidates", [])
+                 if c["candidate_id"] == candidate_id), None)
+    if cand is None:
+        raise HTTPException(404, "Candidate not found")
+    source = Path(job["source_path"]) if job.get("source_path") else None
+    start = float(cand.get("start") or 0)
+    duration = float(cand.get("duration")
+                     or (float(cand.get("end") or start) - start))
+    return {"keyframes": _extract_keyframes(
+        job_id, "candidates", candidate_id, source, start, duration)}
+
+
+@app.get("/api/jobs/{job_id}/{kind}/{ident}/keyframes/{index}")
+def keyframe_file(job_id: str, kind: str, ident: str,
+                  index: int) -> FileResponse:
+    """Serve one cached keyframe JPEG (index 0=start, 1=mid, 2=end).
+    The path is derived from the stored clip/candidate, never from
+    user-supplied filenames."""
+    if kind not in ("clips", "candidates") or index not in (0, 1, 2):
+        raise HTTPException(404, "Keyframe not found")
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    clip = None
+    if kind == "clips":
+        clip = next((c for c in job.get("clips", [])
+                     if c["clip_id"] == ident), None)
+        if clip is None:
+            raise HTTPException(404, "Clip not found")
+    elif not any(c["candidate_id"] == ident
+                 for c in job.get("candidates", [])):
+        raise HTTPException(404, "Candidate not found")
+    path = _keyframe_paths(job_id, kind, ident, clip)[index]
+    if not path.is_file():
+        raise HTTPException(404, "Keyframe not extracted yet")
+    return FileResponse(path, media_type="image/jpeg", filename=path.name)
 
 
 @app.post("/api/jobs/{job_id}/select", response_model=JobOut, status_code=202)

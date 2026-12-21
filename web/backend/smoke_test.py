@@ -526,6 +526,106 @@ for _cb in _clips_b:
 print(f"score_clips CLI OK (question clip {_qa['score']} -> {_qb['score']} "
       "with --insight-boost, all other clips identical, no-flag deterministic)")
 
+# ── Factory P1: sub-scores, duplicate-overlap rejection, keyframes ─────────
+# Sub-scores ride along on every scored clip, ints in 0-100, and the
+# question/energy opening out-hooks the quiet tail.
+for _c in _clips_a:
+    _sub = _c["sub_scores"]
+    assert set(_sub) == {"hook", "emotion", "clarity", "shareability"}, _sub
+    assert all(isinstance(v, int) and 0 <= v <= 100 for v in _sub.values()), _sub
+assert _qa["sub_scores"]["hook"] > 0
+assert _sc.score_window([], 0, 0)["sub_scores"] == {
+    "hook": 0, "emotion": 0, "clarity": 0, "shareability": 0}
+print("P1 sub-scores OK (present, int 0-100, empty window zeros)")
+
+# Overlap = overlap/min-duration (symmetric): a short clip fully
+# inside a long selected one is a duplicate (ratio 1.0), exactly 50%
+# is kept, >50% is rejected and the next best backfills.
+assert _sc.overlap_ratio({"start": 10, "end": 20},
+                         {"start": 0, "end": 100}) == 1.0
+assert _sc.overlap_ratio({"start": 0, "end": 60},
+                         {"start": 30, "end": 90}) == 0.5
+assert _sc.overlap_ratio({"start": 0, "end": 10},
+                         {"start": 20, "end": 30}) == 0.0
+_p1_cands = [{"start": 0, "end": 60, "score": 0.9},
+             {"start": 10, "end": 40, "score": 0.8},    # inside #1 -> reject
+             {"start": 100, "end": 160, "score": 0.7},  # backfill
+             {"start": 120, "end": 180, "score": 0.6}]  # 40/60 overlap -> reject
+_p1_sel = _sc.select_non_overlapping(_p1_cands, 3)
+assert [(c["start"], c["end"]) for c in _p1_sel] == [(0, 60), (100, 160)], _p1_sel
+assert len(_sc.select_non_overlapping(
+    [{"start": 0, "end": 60}, {"start": 30, "end": 90}], 2)) == 2
+print("P1 overlap rejection OK (>50% of shorter rejected, backfilled)")
+
+# Keyframes endpoint: real 6s clip -> 3 cached JPEGs (start/mid/end)
+# for both a rendered clip and a review candidate; unknown ids 404;
+# a missing clip file fails soft with an empty list, never a 500.
+_p1_dir = backend.OUTPUTS_DIR / "p1keyframes"
+_p1_dir.mkdir(parents=True, exist_ok=True)
+_p1_src = _p1_dir / "src.mp4"
+_sp.run([_ffmpeg, "-y", "-f", "lavfi", "-i",
+         "color=c=blue:s=180x320:d=6:r=10", "-pix_fmt", "yuv420p",
+         str(_p1_src)], capture_output=True, check=True)
+_shutil.copy2(_p1_src, _p1_dir / "clip1.mp4")
+_p1_job = {
+    "id": "p1keyframes", "source_type": "upload", "source": "src.mp4",
+    "source_path": str(_p1_src), "video_id": None,
+    "thumbnail_url": None, "embed_url": None,
+    "status": "awaiting_selection", "step": "Awaiting selection",
+    "error": None, "created_at": 1700000000.0,
+    "started_at": 1700000000.0, "finished_at": None,
+    "options": {"num_clips": 1, "language": None, "model": "medium"},
+    "clips": [{"clip_id": "1", "title": "P1 clip", "score": 0.5,
+               "duration": 6.0, "filename": "clip1.mp4", "size_mb": 0.1,
+               "tracking_mode": None,
+               "sub_scores": {"hook": 80, "emotion": 70, "clarity": 90,
+                              "shareability": 75}},
+              {"clip_id": "2", "title": "Missing file", "score": 0.4,
+               "duration": 6.0, "filename": "gone.mp4", "size_mb": None,
+               "tracking_mode": None}],
+    "candidates": [{"candidate_id": "1", "start": 1.0, "end": 5.0,
+                    "duration": 4.0, "hook_title": "P1 candidate",
+                    "base_score": 50.0, "excerpt": "", "tags": None,
+                    "signals": {}, "final_score": 50.0, "agent": None,
+                    "sub_scores": {"hook": 60, "emotion": 55,
+                                   "clarity": 65, "shareability": 58}}],
+}
+with backend._store_lock:
+    _jobs = backend._load_jobs()
+    _jobs["p1keyframes"] = _p1_job
+    backend._save_jobs(_jobs)
+r = client.get("/api/jobs/p1keyframes/clips/1/keyframes")
+assert r.status_code == 200 and len(r.json()["keyframes"]) == 3, r.text
+for _url in r.json()["keyframes"]:
+    _fr = client.get(_url)
+    assert _fr.status_code == 200
+    assert _fr.headers["content-type"].startswith("image/jpeg")
+    assert _fr.content[:2] == b"\xff\xd8"  # JPEG magic
+# Second call reuses the cache (same URLs, still 3).
+assert client.get("/api/jobs/p1keyframes/clips/1/keyframes").json() == r.json()
+r = client.get("/api/jobs/p1keyframes/candidates/1/keyframes")
+assert r.status_code == 200 and len(r.json()["keyframes"]) == 3, r.text
+assert client.get(r.json()["keyframes"][1]).status_code == 200
+# Job payload carries sub_scores + cached keyframe URLs additively.
+_p1_out = client.get("/api/jobs/p1keyframes").json()
+assert _p1_out["clips"][0]["sub_scores"]["hook"] == 80
+assert len(_p1_out["clips"][0]["keyframes"]) == 3
+assert _p1_out["clips"][1]["sub_scores"] is None
+assert _p1_out["candidates"][0]["sub_scores"]["clarity"] == 65
+assert len(_p1_out["candidates"][0]["keyframes"]) == 3
+# Fail-soft + 404 safety.
+r = client.get("/api/jobs/p1keyframes/clips/2/keyframes")
+assert r.status_code == 200 and r.json() == {"keyframes": []}, r.text
+assert client.get("/api/jobs/nope/clips/1/keyframes").status_code == 404
+assert client.get("/api/jobs/p1keyframes/clips/99/keyframes").status_code == 404
+assert client.get(
+    "/api/jobs/p1keyframes/candidates/99/keyframes").status_code == 404
+assert client.get(
+    "/api/jobs/p1keyframes/clips/1/keyframes/9").status_code == 404
+assert client.delete("/api/jobs/p1keyframes").status_code == 204
+print("P1 keyframes OK (3 cached JPEGs clip+candidate, 404/empty-safe)")
+print("FACTORY P1 CHECKS PASSED")
+
 # B) Channel monitors — the yt-dlp listing is stubbed; no network.
 _orig_listing = backend._list_channel_uploads
 _listings: dict = {}

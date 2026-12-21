@@ -100,6 +100,20 @@ export interface AgentVerdict {
   pre_selected: boolean
 }
 
+/** Factory P1: deterministic podcast sub-scores from the scorer,
+ * each 0-100. Explanatory only — composite score/ranking unchanged.
+ * Null/absent on records scored before P1. */
+export interface SubScores {
+  /** Opening pull: question/hook words in the first seconds. */
+  hook: number
+  /** Emotion/energy words, exclamations, loudness movement. */
+  emotion: number
+  /** Sentence completeness, low filler, clear pacing. */
+  clarity: number
+  /** Quotability + hook/emotion + duration fit. */
+  shareability: number
+}
+
 /** Series 5: one scored candidate of a job paused in review mode. */
 export interface Candidate {
   candidate_id: string
@@ -117,6 +131,11 @@ export interface Candidate {
   /** Series 7 reviewer verdict, or null (agent off/unconfigured/
    * errored, or this candidate was skipped). */
   agent: AgentVerdict | null
+  /** Factory P1 scorer sub-scores, or null on pre-P1 records. */
+  sub_scores?: SubScores | null
+  /** Factory P1 cached keyframe URLs (start/mid/end, path-only —
+   * prefix with apiUrl()); empty until the keyframes endpoint runs. */
+  keyframes?: string[]
 }
 
 /** Where a job came from (Series 3): null for hand-created jobs. */
@@ -208,6 +227,11 @@ export interface Clip {
   tags: CandidateTags | null
   /** Factory P0: human approval — publishing requires 'approved'. */
   approval: ApprovalState
+  /** Factory P1 scorer sub-scores of the source candidate, or null. */
+  sub_scores?: SubScores | null
+  /** Factory P1 cached keyframe URLs (start/mid/end, path-only);
+   * empty until the keyframes endpoint runs. */
+  keyframes?: string[]
 }
 
 export interface Job {
@@ -407,6 +431,28 @@ export async function deleteJob(id: string): Promise<void> {
 
 export function clipFileUrl(jobId: string, clipId: string): string {
   return `${API_BASE}/api/jobs/${jobId}/clips/${clipId}/file`
+}
+
+/** Factory P1: extract (or fetch cached) start/mid/end keyframes for
+ * a clip. Returns path-only URLs (prefix with apiUrl()); an empty
+ * list means extraction failed softly — never an error state. */
+export function getClipKeyframes(
+  jobId: string,
+  clipId: string,
+): Promise<{ keyframes: string[] }> {
+  return request<{ keyframes: string[] }>(
+    `/api/jobs/${jobId}/clips/${clipId}/keyframes`,
+  )
+}
+
+/** Factory P1: same, for a review candidate (cut from the source). */
+export function getCandidateKeyframes(
+  jobId: string,
+  candidateId: string,
+): Promise<{ keyframes: string[] }> {
+  return request<{ keyframes: string[] }>(
+    `/api/jobs/${jobId}/candidates/${candidateId}/keyframes`,
+  )
 }
 
 /** Prefix a path-only API URL (e.g. a clip's thumbnail_url) with the base. */

@@ -21,6 +21,15 @@ Series 6 adds opt-in visual signals (--visual-signals, computed by
 visual_signals.py): each selected clip gains "scene_cuts_per_min" and
 "expression" keys (null when a signal is unavailable). Without the flag
 the keys are absent and output is byte-identical to before.
+
+Factory P1 adds deterministic per-candidate "sub_scores"
+{hook, emotion, clarity, shareability} (each 0-100, see
+compute_sub_scores) derived only from signals already computed here.
+They are explanatory only: the composite "score" formula and ranking
+are unchanged. Selection also rejects a candidate overlapping an
+already-selected higher-scored clip by >50% of the shorter duration
+(overlap/min-duration), backfilling with the next best candidate;
+the check runs on the final sentence-snapped ranges.
 """
 import argparse, json, math, re, statistics
 from pathlib import Path
@@ -45,6 +54,12 @@ EMOTION_WORDS = {
 
 QUESTION_PATTERN = re.compile(r'\?')
 HOOK_OPENERS = {"what", "why", "how", "when", "did", "do", "does", "is", "are", "was", "were", "can", "could", "would"}
+
+# Factory P1: filler words for the clarity sub-score (English + Hinglish).
+FILLER_WORDS = {
+    "um", "uh", "er", "erm", "hmm", "like", "basically",
+    "matlab", "toh", "acha",
+}
 
 # ── Series 3: performance-insight bias (opt-in, --insight-boost) ─────────────
 # The web app's insights endpoint classifies published clips by how their
@@ -241,6 +256,161 @@ def _window_audio_score(energy: list, start_t: float, end_t: float) -> float:
     return max(0.0, min(1.0, 0.6 * mean_energy + 0.4 * hook_peak))
 
 
+def _clamp100(value: float) -> int:
+    return int(round(max(0.0, min(100.0, value))))
+
+
+def compute_sub_scores(window: list, *, energy_score: float,
+                       question_score: float, emotion_score: float,
+                       audio_score,
+                       energy: list = None) -> dict:
+    """Factory P1 podcast sub-scores, each an int 0-100.
+
+    Deterministic and dependency-free, built only from signals
+    score_window already computes (plus cheap text counts over the
+    same window). Explanatory only — they never feed the composite
+    score or the ranking.
+
+    hook:         opening pull — question opener/'?' and hook/energy
+                  words or a number in the first 12 words, plus the
+                  window's question score.
+    emotion:      emotion/energy word density, exclamations, and —
+                  when an audio track exists — loudness variance
+                  (pitch/energy movement proxy) and mean audio score.
+                  Without audio those terms drop out and the text
+                  terms renormalise.
+    clarity:      sentence completeness (window ends on a sentence
+                  boundary; share of words in complete sentences),
+                  inverse filler ratio, and pacing near a clear
+                  120-180 wpm band.
+    shareability: quotability — a short punchy sentence (5-16 words
+                  carrying a hook/emotion word, '?' or a number),
+                  hook + emotion, sentence completeness, and a
+                  30-60s duration sweet spot.
+    """
+    if not window:
+        return {"hook": 0, "emotion": 0, "clarity": 0, "shareability": 0}
+    tokens = [w["word"].lower().strip(".,!?\"'") for w in window]
+    text = " ".join(w["word"] for w in window)
+    duration = window[-1]["end"] - window[0]["start"]
+    wpm = (len(window) / duration) * 60 if duration > 0 else 0
+
+    # Sentences: split the window on terminal punctuation.
+    sentences, current = [], []
+    for w in window:
+        current.append(w["word"])
+        if w["word"].strip() and w["word"].strip()[-1] in SENTENCE_END_CHARS:
+            sentences.append(current)
+            current = []
+    complete_words = sum(len(s) for s in sentences)
+    completeness = complete_words / len(window) if window else 0.0
+    ends_complete = 1.0 if not current else 0.0
+
+    # ── hook ──
+    opening = tokens[:12]
+    opening_hits = sum(1 for t in opening
+                       if t in ENERGY_WORDS or t in EMOTION_WORDS)
+    opening_question = 1.0 if (
+        any(t in HOOK_OPENERS for t in opening[:3])
+        or "?" in " ".join(w["word"] for w in window[:12])) else 0.0
+    opening_number = 1.0 if any(any(ch.isdigit() for ch in t)
+                                 for t in opening[:6]) else 0.0
+    hook = _clamp100(100 * (
+        0.40 * opening_question
+        + 0.30 * min(opening_hits / 3, 1.0)
+        + 0.15 * opening_number
+        + 0.15 * question_score))
+
+    # ── emotion ──
+    exclamations = min(text.count("!") / 3, 1.0)
+    if energy is not None and audio_score is not None:
+        s = max(0, int(window[0]["start"]))
+        e = min(len(energy), int(window[-1]["end"]) + 1)
+        track = energy[s:e]
+        # Loudness spread as an energy-movement proxy (no pitch data
+        # exists in the transcript; this is the honest signal we have).
+        variance = (statistics.pstdev(track) if len(track) > 1 else 0.0)
+        emotion = _clamp100(100 * (
+            0.35 * emotion_score + 0.20 * energy_score
+            + 0.15 * exclamations + 0.15 * min(variance / 0.25, 1.0)
+            + 0.15 * audio_score))
+    else:
+        emotion = _clamp100(100 * (
+            0.50 * emotion_score + 0.30 * energy_score
+            + 0.20 * exclamations))
+
+    # ── clarity ──
+    filler_ratio = (sum(1 for t in tokens if t in FILLER_WORDS)
+                    / len(tokens)) if tokens else 0.0
+    if 120 <= wpm <= 180:
+        pacing_band = 1.0
+    elif wpm <= 0:
+        pacing_band = 0.0
+    elif wpm < 120:
+        pacing_band = max(0.0, wpm / 120)
+    else:
+        pacing_band = max(0.0, 1.0 - (wpm - 180) / 120)
+    clarity = _clamp100(100 * (
+        0.35 * completeness + 0.20 * ends_complete
+        + 0.25 * max(0.0, 1.0 - filler_ratio / 0.10)
+        + 0.20 * pacing_band))
+
+    # ── shareability ──
+    quotable = 0.0
+    for sentence in sentences:
+        stoks = [t.lower().strip(".,!?\"'") for t in sentence]
+        if 5 <= len(stoks) <= 16 and (
+                any(t in ENERGY_WORDS or t in EMOTION_WORDS for t in stoks)
+                or "?" in " ".join(sentence)
+                or any(any(ch.isdigit() for ch in t) for t in stoks)):
+            quotable = 1.0
+            break
+    if 30 <= duration <= 60:
+        duration_fit = 1.0
+    elif duration <= 0:
+        duration_fit = 0.0
+    elif duration < 30:
+        duration_fit = duration / 30
+    else:
+        duration_fit = max(0.0, 1.0 - (duration - 60) / 60)
+    shareability = _clamp100(
+        0.35 * hook + 0.25 * emotion + 30 * quotable
+        + 0.05 * clarity + 5 * duration_fit)
+
+    return {"hook": hook, "emotion": emotion, "clarity": clarity,
+            "shareability": shareability}
+
+
+def overlap_ratio(a: dict, b: dict) -> float:
+    """Overlap of two {start, end} ranges as a fraction of the
+    SHORTER duration (0.0 when disjoint or either range is empty).
+    Symmetric, unlike overlap/candidate-duration: a short clip fully
+    inside a long selected one scores 1.0, not a small fraction."""
+    overlap = min(a["end"], b["end"]) - max(a["start"], b["start"])
+    if overlap <= 0:
+        return 0.0
+    shorter = min(a["end"] - a["start"], b["end"] - b["start"])
+    if shorter <= 0:
+        return 0.0
+    return overlap / shorter
+
+
+def select_non_overlapping(candidates: list, top_n: int,
+                           threshold: float = 0.5) -> list:
+    """Greedy top-N selection over candidates ALREADY sorted best
+    first: reject any candidate overlapping an already-selected
+    (higher-scored) one by more than `threshold` of the shorter
+    duration, and backfill with the next best that fits."""
+    selected = []
+    for cand in candidates:
+        if len(selected) >= top_n:
+            break
+        if any(overlap_ratio(cand, sel) > threshold for sel in selected):
+            continue
+        selected.append(cand)
+    return selected
+
+
 def score_window(words: list, start_i: int, end_i: int, energy: list = None) -> dict:
     """Score a window of words for virality.
 
@@ -251,7 +421,9 @@ def score_window(words: list, start_i: int, end_i: int, energy: list = None) -> 
     """
     window = words[start_i:end_i]
     if not window:
-        return {"score": 0}
+        return {"score": 0,
+                "sub_scores": {"hook": 0, "emotion": 0, "clarity": 0,
+                               "shareability": 0}}
 
     text = " ".join(w["word"] for w in window).lower()
     duration = window[-1]["end"] - window[0]["start"]
@@ -326,6 +498,11 @@ def score_window(words: list, start_i: int, end_i: int, energy: list = None) -> 
         "energy_hits": energy_hits,
         "audio_score": round(audio_score, 4) if audio_score is not None else None,
         "hook_text": hook_text,
+        # Factory P1: explanatory sub-scores (composite unchanged).
+        "sub_scores": compute_sub_scores(
+            window, energy_score=energy_score,
+            question_score=question_score, emotion_score=emotion_score,
+            audio_score=audio_score, energy=energy),
     }
 
 
@@ -427,32 +604,24 @@ def find_best_clips(transcript: dict, min_dur: float = 30, max_dur: float = 90,
         for c in best_clips:
             apply_insight_boost(c, insight_boost)
 
-    # Sort by score, deduplicate overlapping clips
+    # Sort by score, then select with duplicate-overlap rejection.
     best_clips.sort(key=lambda c: c["score"], reverse=True)
 
-    # Deduplicate: remove clips with >50% overlap with a higher-scored clip
+    # Factory P1: reject a candidate overlapping an already-selected
+    # higher-scored clip by >50% of the shorter duration, backfilling
+    # with the next best. The check runs on the FINAL sentence-snapped
+    # ranges (snapping can expand a clip into its neighbour), so each
+    # candidate is snapped tentatively and only kept if it still fits;
+    # select_non_overlapping is the same rule for already-final ranges.
     selected = []
     for clip in best_clips:
-        overlap = False
-        for sel in selected:
-            # Check overlap
-            overlap_start = max(clip["start"], sel["start"])
-            overlap_end = min(clip["end"], sel["end"])
-            if overlap_end > overlap_start:
-                overlap_dur = overlap_end - overlap_start
-                if overlap_dur / clip["duration"] > 0.5:
-                    overlap = True
-                    break
-        if not overlap:
-            selected.append(clip)
         if len(selected) >= top_n:
             break
-
-    # Snap the surviving clips to sentence boundaries (re-scores in place)
-    selected = [
-        _snap_edges(words, c["word_start_idx"], c["word_end_idx"], min_dur, max_dur, energy)
-        for c in selected
-    ]
+        snapped = _snap_edges(words, clip["word_start_idx"],
+                              clip["word_end_idx"], min_dur, max_dur, energy)
+        if any(overlap_ratio(snapped, sel) > 0.5 for sel in selected):
+            continue
+        selected.append(snapped)
 
     # Snapping re-scored every clip from scratch, wiping the bias applied
     # above — re-apply it once to the final (snapped) scores so the

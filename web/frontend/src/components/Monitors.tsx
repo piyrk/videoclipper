@@ -16,6 +16,8 @@ import type { Client, Job, LiveSession, Monitor, MonitorMode } from '../api'
 
 interface Props {
   onOpen: (job: Job) => void
+  /** Live Mode nav entry: same view, scrolled to the live section. */
+  focusLive?: boolean
 }
 
 function fmtTime(ts: number | null): string {
@@ -29,7 +31,13 @@ function fmtTime(ts: number | null): string {
  * new videos as pending — a job exists only after "Clip this" is
  * clicked. "auto" must be chosen deliberately. Live sessions are
  * started by hand and stopped by hand. */
-export default function Monitors({ onOpen }: Props) {
+export default function Monitors({ onOpen, focusLive = false }: Props) {
+  const liveRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (focusLive) {
+      liveRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [focusLive])
   const [monitors, setMonitors] = useState<Monitor[]>([])
   const [sessions, setSessions] = useState<LiveSession[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -180,7 +188,7 @@ export default function Monitors({ onOpen }: Props) {
       )}
 
       {/* ── Live ─────────────────────────────────────────────────────── */}
-      <div className="card mt-6 p-5">
+      <div ref={liveRef} id="live-mode" className="card mt-6 scroll-mt-28 p-5">
         <p className="eyebrow">Live mode</p>
         {activeSession ? (
           <div className="stage mt-3 p-4 text-white sm:p-5">
