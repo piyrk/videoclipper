@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { apiUrl, clipFileUrl, diagnostics, getInsights, listClients, listJobs, listMonitors } from '../api'
 import type { Diagnostic, Insights, Job } from '../api'
-import { PROMO_YOUTUBE, youtubeId } from '../promoVideo'
+import { PROMO_INSTAGRAM, PROMO_YOUTUBE, instagramEmbed, youtubeId } from '../promoVideo'
 
 /* Dashboard — ported 1:1 from the approved prototype
  * (clipper-factory-ui-prototype/dashboard.html): pure-black full-bleed
@@ -289,24 +289,41 @@ function SecHead({
   )
 }
 
-/* Promo film: YouTube embed once Piyush uploads the promo and pastes
- * the link (saved in this browser) or sets PROMO_YOUTUBE in
- * src/promoVideo.ts. Until then an honest placeholder, no fake ID. */
+/* Promo film: the vertical promo live on Instagram (@gtaalone),
+ * embedded so it plays right here. Once the 16:9 film is on YouTube
+ * and its link is pasted (saved in this browser) or set as
+ * PROMO_YOUTUBE in src/promoVideo.ts, that embed takes over. */
 function PromoVideo() {
   const [saved, setSaved] = useState(() => {
     try { return localStorage.getItem('clipper-promo-youtube') || '' } catch { return '' }
   })
   const [draft, setDraft] = useState('')
   const id = youtubeId(saved) || youtubeId(PROMO_YOUTUBE)
+  const ig = instagramEmbed(PROMO_INSTAGRAM)
   const save = () => {
     const v = draft.trim()
     if (!youtubeId(v)) return
     try { localStorage.setItem('clipper-promo-youtube', v) } catch { /* private mode */ }
     setSaved(v); setDraft('')
   }
-  return (
-    <div className="overflow-hidden rounded-[14px] border border-[rgba(255,255,255,0.08)] bg-[#10130f]">
-      {id ? (
+  const pasteBox = (
+    <span className="flex w-full max-w-[520px] flex-wrap justify-center gap-2">
+      <input
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter') save() }}
+        placeholder="Paste YouTube link or video ID"
+        className="min-w-0 flex-1 rounded-[8px] border border-[rgba(255,255,255,0.15)] bg-black/40 px-3.5 py-2.5 text-sm text-[#fbfbf4] outline-none focus:border-[#14d98c]"
+      />
+      <button type="button" onClick={save} disabled={!youtubeId(draft)}
+        className="rounded-[8px] bg-[#14d98c] px-4 py-2.5 text-sm font-semibold text-[#04150c] disabled:opacity-45">
+        Show video
+      </button>
+    </span>
+  )
+  if (id) {
+    return (
+      <div className="overflow-hidden rounded-[14px] border border-[rgba(255,255,255,0.08)] bg-[#10130f]">
         <div className="relative aspect-video w-full">
           <iframe
             className="absolute inset-0 h-full w-full"
@@ -317,28 +334,45 @@ function PromoVideo() {
             loading="lazy"
           />
         </div>
-      ) : (
-        <div className="flex aspect-video w-full flex-col items-center justify-center gap-4 px-6 text-center">
-          <span aria-hidden className="flex h-16 w-16 items-center justify-center rounded-full bg-[#14d98c] text-[22px] text-[#04150c]">▶</span>
-          <p className="m-0 max-w-[46ch] text-[#bcc9b8]">
-            The Universal Clipper promo film will play here. Upload it to
-            YouTube, then paste the video link below.
-          </p>
-          <span className="flex w-full max-w-[520px] flex-wrap justify-center gap-2">
-            <input
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') save() }}
-              placeholder="Paste YouTube link or video ID"
-              className="min-w-0 flex-1 rounded-[8px] border border-[rgba(255,255,255,0.15)] bg-black/40 px-3.5 py-2.5 text-sm text-[#fbfbf4] outline-none focus:border-[#14d98c]"
-            />
-            <button type="button" onClick={save} disabled={!youtubeId(draft)}
-              className="rounded-[8px] bg-[#14d98c] px-4 py-2.5 text-sm font-semibold text-[#04150c] disabled:opacity-45">
-              Show video
-            </button>
-          </span>
+      </div>
+    )
+  }
+  return (
+    <div className="overflow-hidden rounded-[14px] border border-[rgba(255,255,255,0.08)] bg-[#10130f]">
+      <div className="grid grid-cols-[minmax(0,420px)_1fr] items-stretch max-[760px]:grid-cols-1">
+        <div className="relative mx-auto aspect-[9/16] max-h-[640px] w-full max-w-[400px] max-[760px]:max-w-[340px]">
+          <iframe
+            className="absolute inset-0 h-full w-full border-0"
+            src={ig}
+            title="Universal Clipper — promo film on Instagram"
+            allow="autoplay; clipboard-write; encrypted-media; picture-in-picture"
+            allowFullScreen
+            loading="lazy"
+            scrolling="no"
+          />
         </div>
-      )}
+        <div className="flex flex-col items-start justify-center gap-4 px-8 py-8 max-[760px]:items-center max-[760px]:px-6 max-[760px]:text-center">
+          <p className="m-0 text-[12px] font-semibold uppercase tracking-[0.14em] text-[#14d98c]">Live on Instagram</p>
+          <p className="m-0 max-w-[46ch] text-[#bcc9b8]">
+            The promo film is playing right here — the same reel that is
+            live on <span className="text-[#fbfbf4]">@gtaalone</span>. Podcast
+            in, AI scores, you approve, it publishes.
+          </p>
+          <a
+            href={PROMO_INSTAGRAM}
+            target="_blank"
+            rel="noreferrer"
+            className="rounded-[8px] bg-[#14d98c] px-4 py-2.5 text-sm font-semibold text-[#04150c] no-underline"
+          >
+            Open reel on Instagram ↗
+          </a>
+          <p className="m-0 max-w-[46ch] text-sm text-[#8fa08b]">
+            Uploaded the 16:9 film to YouTube? Paste the link and it
+            takes over this section.
+          </p>
+          {pasteBox}
+        </div>
+      </div>
     </div>
   )
 }
