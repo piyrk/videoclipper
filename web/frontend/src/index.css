@@ -305,6 +305,17 @@
     border-bottom: 1px solid var(--line);
     box-shadow: 0 12px 34px rgba(0,0,0,.22);
   }
+  /* Logo = home link (Factory dashboard), like every product site. */
+  .brand-home {
+    display: flex; min-width: 0; align-items: center; gap: 12px;
+    background: none; border: 0; padding: 4px 8px 4px 4px; margin: -4px 0;
+    border-radius: 14px; cursor: pointer; text-align: left;
+    transition: background .2s var(--ease-out);
+  }
+  .brand-home:hover { background: var(--panel2); }
+  .brand-home:hover .brand-mark { transform: translateY(-1px) rotate(-3deg); }
+  .brand-home:active { transform: scale(.98); }
+  .brand-home:focus-visible { outline: 2px solid var(--em); outline-offset: 2px; }
   .brand-mark {
     width: 42px; height: 42px; border-radius: 13px; flex: none; display: grid; place-items: center; color: #04150c;
     background: linear-gradient(140deg, #3df0ab, var(--em2));
@@ -346,7 +357,10 @@
   .top-pill b { font-family: var(--font-display); font-size: 16px; display: block; line-height: 1.15; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .top-pill span { font-size: 11px; color: var(--muted); white-space: nowrap; }
   .top-pill.gpu-pill b { font-size: 13px; }
-  .vram { width: 74px; flex: none; }
+  /* VRAM box must fit its own text ("0.9 / 4.0 GB VRAM" ≈ 104px at
+     10px mono): a fixed 74px width let the nowrap text spill out of
+     the pill and slide under the theme button. Size to content. */
+  .vram { width: max-content; min-width: 104px; flex: none; }
   .vram-bar { height: 6px; border-radius: 99px; background: var(--line2); overflow: hidden; }
   .vram-bar i {
     display: block; height: 100%; border-radius: 99px;
@@ -355,7 +369,7 @@
     transition: width 1s ease;
   }
   @keyframes vramFlow { to { background-position: 200% 0; } }
-  .vram small { font-size: 10px; color: var(--muted); font-family: var(--font-mono); white-space: nowrap; }
+  .vram small { display: block; margin-top: 2px; font-size: 10px; color: var(--muted); font-family: var(--font-mono); white-space: nowrap; }
   .gpu-dot {
     width: 8px; height: 8px; border-radius: 50%; background: var(--em); flex: none;
     box-shadow: 0 0 0 0 rgba(18,217,140,.5); animation: pulseDot 2.2s infinite;
@@ -461,7 +475,9 @@ html:not(.dark) .brand-name { background: linear-gradient(100deg, var(--ink) 60%
   .btn-new { height: 40px; padding: 0 14px; }
 }
 @media (max-width: 640px) {
-  .vram { width: 56px; }
+  /* Keep the text inside the pill on phones too; the topbar wraps. */
+  .vram { min-width: 96px; }
+  .vram small { font-size: 9.5px; }
 }
 @media (max-width: 480px) {
   main :is(section, form, li, .card, .flex > *, .grid > *) { min-width: 0; overflow-wrap: anywhere; }

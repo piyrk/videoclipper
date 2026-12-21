@@ -216,7 +216,13 @@ export default function App() {
     <div className="min-h-screen">
       <header className="topbar">
         <div className="mx-auto flex max-w-[1560px] flex-wrap items-center gap-x-[18px] gap-y-2.5 px-5 py-2.5">
-          <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            className="brand-home"
+            aria-label="Universal Clipper — go to Factory home"
+            title="Factory home"
+            onClick={() => setView({ name: 'dashboard' })}
+          >
             <span className="brand-mark" aria-hidden>
               <svg
                 viewBox="0 0 24 24"
@@ -232,11 +238,11 @@ export default function App() {
                 <path d="M8.1 7.9 20 19M8.1 16.1 20 5" />
               </svg>
             </span>
-            <h1 className="brand-name">
+            <span className="brand-name">
               Universal Clipper
               <small className="brand-sub">PERSONAL SHORTS FACTORY</small>
-            </h1>
-          </div>
+            </span>
+          </button>
           {!gated && (
             <nav className="proto-tabs" role="tablist" aria-label="Views">
               {NAV.map((item) => {
@@ -288,7 +294,7 @@ export default function App() {
                 </div>
                 <div className="top-pill gpu-pill" title="GPU status">
                   <span className="gpu-dot" aria-hidden />
-                  <div>
+                  <div className="min-w-0">
                     <b>{topbar.gpuName ?? '1 GPU worker'}</b>
                     <span className="num">
                       {topbar.workers
