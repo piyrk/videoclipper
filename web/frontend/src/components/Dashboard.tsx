@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
-import { diagnostics, getInsights, listJobs } from '../api'
+import { apiUrl, clipFileUrl, diagnostics, getInsights, listClients, listJobs, listMonitors } from '../api'
 import type { Diagnostic, Insights, Job } from '../api'
+import { PROMO_INSTAGRAM, PROMO_YOUTUBE, instagramEmbed, youtubeId } from '../promoVideo'
 
 /* Dashboard — ported 1:1 from the approved prototype
  * (clipper-factory-ui-prototype/dashboard.html): pure-black full-bleed
@@ -288,6 +289,94 @@ function SecHead({
   )
 }
 
+/* Promo film: the vertical promo live on Instagram (@gtaalone),
+ * embedded so it plays right here. Once the 16:9 film is on YouTube
+ * and its link is pasted (saved in this browser) or set as
+ * PROMO_YOUTUBE in src/promoVideo.ts, that embed takes over. */
+function PromoVideo() {
+  const [saved, setSaved] = useState(() => {
+    try { return localStorage.getItem('clipper-promo-youtube') || '' } catch { return '' }
+  })
+  const [draft, setDraft] = useState('')
+  const id = youtubeId(saved) || youtubeId(PROMO_YOUTUBE)
+  const ig = instagramEmbed(PROMO_INSTAGRAM)
+  const save = () => {
+    const v = draft.trim()
+    if (!youtubeId(v)) return
+    try { localStorage.setItem('clipper-promo-youtube', v) } catch { /* private mode */ }
+    setSaved(v); setDraft('')
+  }
+  const pasteBox = (
+    <span className="flex w-full max-w-[520px] flex-wrap justify-center gap-2">
+      <input
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => { if (e.key === 'Enter') save() }}
+        placeholder="Paste YouTube link or video ID"
+        className="min-w-0 flex-1 rounded-[8px] border border-[rgba(255,255,255,0.15)] bg-black/40 px-3.5 py-2.5 text-sm text-[#fbfbf4] outline-none focus:border-[#14d98c]"
+      />
+      <button type="button" onClick={save} disabled={!youtubeId(draft)}
+        className="rounded-[8px] bg-[#14d98c] px-4 py-2.5 text-sm font-semibold text-[#04150c] disabled:opacity-45">
+        Show video
+      </button>
+    </span>
+  )
+  if (id) {
+    return (
+      <div className="overflow-hidden rounded-[14px] border border-[rgba(255,255,255,0.08)] bg-[#10130f]">
+        <div className="relative aspect-video w-full">
+          <iframe
+            className="absolute inset-0 h-full w-full"
+            src={`https://www.youtube-nocookie.com/embed/${id}?rel=0`}
+            title="Universal Clipper — promo film"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowFullScreen
+            loading="lazy"
+          />
+        </div>
+      </div>
+    )
+  }
+  return (
+    <div className="overflow-hidden rounded-[14px] border border-[rgba(255,255,255,0.08)] bg-[#10130f]">
+      <div className="grid grid-cols-[minmax(0,420px)_1fr] items-stretch max-[760px]:grid-cols-1">
+        <div className="relative mx-auto aspect-[9/16] max-h-[640px] w-full max-w-[400px] max-[760px]:max-w-[340px]">
+          <iframe
+            className="absolute inset-0 h-full w-full border-0"
+            src={ig}
+            title="Universal Clipper — promo film on Instagram"
+            allow="autoplay; clipboard-write; encrypted-media; picture-in-picture"
+            allowFullScreen
+            loading="lazy"
+            scrolling="no"
+          />
+        </div>
+        <div className="flex flex-col items-start justify-center gap-4 px-8 py-8 max-[760px]:items-center max-[760px]:px-6 max-[760px]:text-center">
+          <p className="m-0 text-[12px] font-semibold uppercase tracking-[0.14em] text-[#14d98c]">Live on Instagram</p>
+          <p className="m-0 max-w-[46ch] text-[#bcc9b8]">
+            The promo film is playing right here — the same reel that is
+            live on <span className="text-[#fbfbf4]">@gtaalone</span>. Podcast
+            in, AI scores, you approve, it publishes.
+          </p>
+          <a
+            href={PROMO_INSTAGRAM}
+            target="_blank"
+            rel="noreferrer"
+            className="rounded-[8px] bg-[#14d98c] px-4 py-2.5 text-sm font-semibold text-[#04150c] no-underline"
+          >
+            Open reel on Instagram ↗
+          </a>
+          <p className="m-0 max-w-[46ch] text-sm text-[#8fa08b]">
+            Uploaded the 16:9 film to YouTube? Paste the link and it
+            takes over this section.
+          </p>
+          {pasteBox}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 const BTN =
   'inline-flex items-center justify-center gap-2 rounded-[8px] border border-transparent px-[18px] py-[10px] text-sm font-semibold no-underline transition-[background-color,border-color,transform] duration-[180ms] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 disabled:active:scale-100'
 const BTN_PRIMARY = `${BTN} bg-[#14d98c] text-[#04150c] shadow-[0_8px_24px_rgba(20,217,140,0.18)] hover:bg-[#2fe39c]`
@@ -530,18 +619,23 @@ const DEMO_KBD_CLIPS = [
   { t: '“Haar woh hai jo ruk gaya”', m: 'Clip 05 · score 91 · 38s' },
 ]
 
+export type DashPage = 'review' | 'new' | 'monitors' | 'insights' | 'clients' | 'publish' | 'live' | 'settings'
+
 interface Props {
   onNewJob: () => void
   onOpenJob: (job: Job) => void
   onOpenReview: () => void
+  onNavigate?: (page: DashPage) => void
 }
 
-export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) {
+export default function Dashboard({ onNewJob, onOpenJob, onOpenReview, onNavigate }: Props) {
   const reduced = useReducedMotion()
   const [jobs, setJobs] = useState<Job[] | null>(null)
   const [gpu, setGpu] = useState<Diagnostic | null>(null)
   const [gpuChecked, setGpuChecked] = useState(false)
   const [insights, setInsights] = useState<Insights | null>(null)
+  const [monitorCount, setMonitorCount] = useState<number | null>(null)
+  const [clientCount, setClientCount] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [step, setStep] = useState(0)
   const [auto, setAuto] = useState(!reduced)
@@ -563,6 +657,7 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
   const progressRef = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const railRef = useRef<HTMLSpanElement>(null)
+  const heroVideoRef = useRef<HTMLVideoElement>(null)
   const bleedMlRef = useRef(0)
   const scrollIdxRef = useRef<number | null>(null)
   const stepRef = useRef(0)
@@ -605,6 +700,12 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
       getInsights()
         .then((d) => live && setInsights(d))
         .catch(() => live && setInsights(null))
+      listMonitors()
+        .then((m) => live && setMonitorCount(m.length))
+        .catch(() => live && setMonitorCount(null))
+      listClients()
+        .then((c) => live && setClientCount(c.length))
+        .catch(() => live && setClientCount(null))
     }
     load()
     const timer = setInterval(load, 5000)
@@ -786,6 +887,9 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
     ({ clip }) => (clip.approval?.status ?? 'pending') === 'pending',
   ).length
   const approvedClips = allClips.filter(({ clip }) => clip.approval?.status === 'approved')
+  const publishedCount = allClips.filter(
+    ({ clip }) => clip.publish.youtube.status === 'published' || clip.publish.instagram.status === 'published',
+  ).length
   const now = new Date()
   const todayStart = new Date(now)
   todayStart.setHours(0, 0, 0, 0)
@@ -875,6 +979,24 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
     }, 200)
     return () => clearInterval(t)
   }, [reduced, heroDuration])
+
+  /* Hero clip video: muted loop, pauses off-screen; reduced-motion
+   * never autoplays (poster + click to play instead). */
+  useEffect(() => {
+    const v = heroVideoRef.current
+    if (!v || reduced) return
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (e.isIntersecting) v.play().catch(() => undefined)
+          else v.pause()
+        }
+      },
+      { threshold: 0.35 },
+    )
+    io.observe(v)
+    return () => io.disconnect()
+  }, [reduced, best?.clip.clip_id])
 
   /* Keyboard review demo (A / R / →), prototype behaviour. */
   const kbdClips =
@@ -1026,9 +1148,13 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
         }}
       >
         <div className={`${WRAP} grid grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] items-center gap-14 max-[1020px]:grid-cols-1 max-[1020px]:gap-11`}>
-          <div ref={heroCopyRef} style={{ willChange: 'transform,opacity' }}>
+          <div ref={heroCopyRef} className="min-w-0" style={{ willChange: 'transform,opacity' }}>
+            <p className="mb-4 flex items-center gap-3 text-[12.5px] font-bold uppercase tracking-[0.22em] text-[#f2c14e]">
+              <span aria-hidden className="h-px w-10 bg-[#14d98c]" />
+              Universal Clipper · Personal Shorts Factory
+            </p>
             <h1
-              className="text-[clamp(40px,5.4vw,64px)] font-extrabold leading-[1.04] tracking-[-0.02em]"
+              className="text-[clamp(42px,5.8vw,72px)] font-extrabold leading-[1.02] tracking-[-0.02em]"
               style={{ fontFamily: DISPLAY }}
             >
               Long podcasts in.
@@ -1102,11 +1228,32 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
             <div className={`${PANEL} grid grid-cols-[auto_1fr] items-center gap-[22px] p-5 max-[640px]:grid-cols-1 max-[640px]:justify-items-center`}>
               <div
                 aria-hidden
-                className="relative aspect-[9/16] w-[196px] flex-none overflow-hidden rounded-[30px] border border-[rgba(255,255,255,0.16)] shadow-[0_30px_60px_rgba(0,0,0,0.55)]"
+                className="relative aspect-[9/16] w-[min(228px,72vw)] flex-none overflow-hidden rounded-[30px] border border-[rgba(255,255,255,0.16)] shadow-[0_30px_60px_rgba(0,0,0,0.55)]"
                 style={{ background: 'linear-gradient(168deg,#24382c 0%,#12241a 52%,#0a1710 100%)' }}
               >
+                {best ? (
+                  <video
+                    ref={heroVideoRef}
+                    className="absolute inset-0 z-[1] h-full w-full object-cover"
+                    src={clipFileUrl(best.job.id, best.clip.clip_id)}
+                    poster={best.clip.thumbnail_url ? apiUrl(best.clip.thumbnail_url) : undefined}
+                    muted
+                    loop
+                    playsInline
+                    autoPlay={!reduced}
+                    preload="metadata"
+                    onTimeUpdate={(e) => setClock(Math.floor(e.currentTarget.currentTime))}
+                    onClick={(e) => {
+                      const v = e.currentTarget
+                      if (v.paused) v.play().catch(() => undefined)
+                      else v.pause()
+                    }}
+                    aria-label={`Playing clip: ${best.clip.title}`}
+                  />
+                ) : null}
                 <div
-                  className="absolute inset-0 z-[1] overflow-hidden"
+                  aria-hidden={best ? true : undefined}
+                  className={`absolute inset-0 overflow-hidden ${best ? 'z-0' : 'z-[1]'}`}
                   style={{
                     background:
                       'radial-gradient(90% 55% at 72% 22%,rgba(20,217,140,.28),transparent 58%),linear-gradient(165deg,#1c2b22,#0b1711 58%,#050b08)',
@@ -1282,24 +1429,24 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
         <div className={`${WRAP} grid grid-cols-4 max-[1020px]:grid-cols-2`}>
           {[
             {
-              value: 10,
-              unit: ' / day',
-              lab: 'Shorts a day, reviewed by you in minutes — a week of content, every week',
-            },
-            {
-              value: avgDuration,
-              unit: ' sec',
-              lab: 'Typical clip length, right in the 35–75s sweet spot viewers finish',
-            },
-            {
-              value: gpu?.vram_gb != null ? Math.round(gpu.vram_gb) : null,
-              unit: ' GB',
-              lab: 'VRAM is plenty — Whisper medium runs happily on your card',
-            },
-            {
-              value: 0,
+              value: jobs === null ? null : jobs.length,
               unit: '',
-              lab: 'Clips published without your approval. Your channel, your call — always.',
+              lab: `Jobs through the factory${counts.running ? ` · ${counts.running} running now` : ''}${counts.queued ? ` · ${counts.queued} queued` : ''}`,
+            },
+            {
+              value: jobs === null ? null : allClips.length,
+              unit: '',
+              lab: `Clips made · typical ${avgDuration}s, right in the 35–75s sweet spot`,
+            },
+            {
+              value: jobs === null ? null : approvedClips.length,
+              unit: '',
+              lab: `Approved by you · ${pendingApproval} waiting for your yes`,
+            },
+            {
+              value: jobs === null ? null : publishedCount,
+              unit: '',
+              lab: 'Published — every one approved first. Zero without your approval, always.',
             },
           ].map((s, i) => (
             <DashReveal
@@ -1891,6 +2038,57 @@ export default function Dashboard({ onNewJob, onOpenJob, onOpenReview }: Props) 
                 </p>
               </div>
             </DashReveal>
+          </div>
+        </div>
+      </section>
+
+
+      {/* ── Promo film ───────────────────────────────────────────── */}
+      <section id="promo" className="pb-[88px] pt-2 max-[640px]:pb-[60px]">
+        <div className={WRAP}>
+          <SecHead
+            kicker="Watch the film"
+            title="Universal Clipper, in forty seconds"
+            lede="Podcast in, AI scores, you approve, it publishes — the whole factory in one short film."
+          />
+          <DashReveal><PromoVideo /></DashReveal>
+        </div>
+      </section>
+
+      {/* ── Every room in the factory ────────────────────────────── */}
+      <section id="rooms" className="pb-[88px] pt-2 max-[640px]:pb-[60px]">
+        <div className={WRAP}>
+          <SecHead
+            kicker="Every room in the factory"
+            title="One dashboard, every door"
+            lede="The whole platform from here — review, monitors, publishing, insights, clients. Live counts, honest empty states, one click to each room."
+          />
+          <div className="grid grid-cols-4 gap-4 max-[1020px]:grid-cols-2 max-[520px]:grid-cols-1">
+            {([
+              { page: 'review' as DashPage, t: 'Jobs & Review', d: 'Pick a job, review its clips, approve with your own yes.', stat: jobs === null ? 'loading…' : `${pendingApproval} awaiting your call` },
+              { page: 'new' as DashPage, t: 'New Job', d: 'Paste a podcast link or drop a file. Hindi by default, 10 clips.', stat: counts.running ? `${counts.running} running · ${counts.queued} queued` : 'GPU ready when you are' },
+              { page: 'publish' as DashPage, t: 'Publish Queue', d: 'Only approved clips leave. Locked stays locked, history kept.', stat: jobs === null ? 'loading…' : `${publishedCount} published so far` },
+              { page: 'monitors' as DashPage, t: 'Monitors', d: 'Channels watched for you. Notify by default, auto only if you choose.', stat: monitorCount === null ? 'checking…' : `${monitorCount} channel${monitorCount === 1 ? '' : 's'} watched` },
+              { page: 'live' as DashPage, t: 'Live Mode', d: 'Clip a live stream while it runs, moments as they happen.', stat: 'Opt-in, never direct' },
+              { page: 'insights' as DashPage, t: 'Insights', d: 'What actually performed — views, patterns, strongest openings.', stat: insights && insights.total_clips_with_stats > 0 ? `${Math.round(insights.overall_avg_views).toLocaleString()} avg views` : 'Stats land after publishing' },
+              { page: 'clients' as DashPage, t: 'Clients', d: 'Separate workspaces per channel, each with its own defaults.', stat: clientCount === null ? 'checking…' : `${clientCount} workspace${clientCount === 1 ? '' : 's'}` },
+              { page: 'settings' as DashPage, t: 'Settings', d: 'Model, language, captions, theme — your factory, your rules.', stat: gpu ? `${gpuShort.name}${gpuShort.vram ? ` · ${gpuShort.vram}` : ''}` : 'Checking the floor…' },
+            ]).map((r, i) => (
+              <DashReveal key={r.page} delayMs={(i % 4) * 70} className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => (r.page === 'review' ? onOpenReview() : r.page === 'new' ? onNewJob() : onNavigate?.(r.page))}
+                  className={`${tile} h-full w-full text-left`}
+                >
+                  <span className="flex items-center justify-between gap-2">
+                    <span className={tileH} style={{ fontFamily: DISPLAY }}>{r.t}</span>
+                    <span aria-hidden className="text-[#14d98c]">→</span>
+                  </span>
+                  <span className={tileP}>{r.d}</span>
+                  <span className="mt-auto pt-4 text-[12.5px] font-semibold text-[#f2c14e]">{r.stat}</span>
+                </button>
+              </DashReveal>
+            ))}
           </div>
         </div>
       </section>
