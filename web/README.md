@@ -651,7 +651,7 @@ this is a separate default-off toggle. Try one clip before enabling it
 for a batch.
 
 **Sound effects** (`sfx`, step 2). A small pack of synthesized sounds
-(`pipeline/sfx/*.wav`, generated deterministically by
+(`pipeline/sfx/*.wav`, generated automatically on first use by
 `pipeline/make_sfx.py` — pure Python, no third-party audio) placed
 deterministically: a **riser** at clip start, a **whoosh** on each
 punch-in zoom (needs punch-in on), a **pop** on each emphasised

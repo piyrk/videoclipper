@@ -763,6 +763,20 @@ def probe_video_size(video_path: str):
 # >= 0.35 s apart; when candidates collide the priority order is
 # riser > ding > whoosh > pop.
 SFX_DIR = Path(__file__).resolve().parent / "sfx"
+def ensure_sfx_pack() -> bool:
+    """Generate the deterministic, gitignored sound effects on first use."""
+    required = ("whoosh", "pop", "riser", "ding", "thud")
+    if all((SFX_DIR / f"{name}.wav").is_file() for name in required):
+        return True
+    try:
+        from make_sfx import make_pack
+        make_pack(SFX_DIR)
+        return all((SFX_DIR / f"{name}.wav").is_file() for name in required)
+    except (OSError, ImportError) as exc:
+        print(f"[Render][WARN] SFX pack could not be created: {exc}")
+        return False
+
+
 SFX_GAIN = 0.126  # -18 dB under the loudness-normalised speech
 SFX_MAX_EVENTS = 12
 SFX_MIN_SPACING = 0.35
@@ -1679,13 +1693,9 @@ def render_all(video_path: str, clips_json: str, transcript_json: str, output_di
     if sfx and not probe_has_audio(str(video_path)):
         print("[Render][WARN] Source has no audio stream — SFX skipped")
         sfx = False
-    if sfx:
-        missing = [n for n in ("whoosh", "pop", "riser", "ding")
-                   if not (SFX_DIR / f"{n}.wav").exists()]
-        if missing:
-            print(f"[Render][WARN] SFX pack incomplete {missing} — "
-                  f"run pipeline/make_sfx.py; SFX skipped")
-            sfx = False
+    if sfx and not ensure_sfx_pack():
+        print("[Render][WARN] SFX pack unavailable — SFX skipped")
+        sfx = False
 
     t_start = time.time()
     video_path = Path(video_path)

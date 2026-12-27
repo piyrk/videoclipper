@@ -2378,9 +2378,10 @@ assert backend._interactive_args(
     "--cta-card", "--cta-text", "Subscribe karo!"]
 print("S8.23 options OK (default off, cta_text gated on cta_card)")
 
-# B) SFX pack: shipped WAVs exist, sane, non-silent; regeneration is
+# B) SFX pack: generated automatically on a fresh checkout; regeneration is
 # byte-identical (deterministic synth, no third-party audio).
 import make_sfx as _msfx83
+assert _rc8.ensure_sfx_pack()
 for _name83 in ("whoosh", "pop", "riser", "ding", "thud"):
     _p83 = _rc8.SFX_DIR / f"{_name83}.wav"
     assert _p83.exists(), _p83
