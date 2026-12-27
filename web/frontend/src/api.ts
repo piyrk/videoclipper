@@ -196,6 +196,7 @@ export interface PublishState {
   /** Setup hint, present when status is 'not_configured'. */
   message: string | null
   published_at: number | null
+  retry_confirmation_required?: boolean
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
@@ -434,8 +435,8 @@ export function resumeJob(id: string): Promise<Job> {
   return request<Job>(`/api/jobs/${id}/resume`, { method: 'POST' })
 }
 
-export async function deleteJob(id: string): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/jobs/${id}`, {
+export async function deleteJob(id: string, deleteSource = false): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/jobs/${id}?delete_source=${deleteSource}`, {
     method: 'DELETE',
     credentials: 'include',
   })
@@ -559,11 +560,12 @@ export function publishClip(
   jobId: string,
   clipId: string,
   platform: PublishPlatform,
+  confirmRetryUnknown = false,
 ): Promise<Job> {
   return request<Job>(`/api/jobs/${jobId}/clips/${clipId}/publish`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ platform }),
+    body: JSON.stringify({ platform, confirm_retry_unknown: confirmRetryUnknown }),
   })
 }
 
@@ -833,3 +835,18 @@ export async function deleteClient(id: string): Promise<void> {
 
 export type Diagnostic = { name: string; ready: boolean; detail: string; fix: string; vram_gb?: number | null }
 export const diagnostics = () => request<Diagnostic[]>('/api/diagnostics')
+
+
+export interface StorageStatus {
+  free_bytes: number
+  total_bytes: number
+  retention_days: number
+  eligible_files: number
+  eligible_bytes: number
+}
+export function getStorageStatus(): Promise<StorageStatus> {
+  return request<StorageStatus>('/api/storage')
+}
+export function pruneStorage(): Promise<{deleted: number; freed_bytes: number}> {
+  return request('/api/storage/prune', { method: 'POST' })
+}

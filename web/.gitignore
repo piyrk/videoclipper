@@ -10,3 +10,9 @@ backend/__pycache__/
 frontend/node_modules/
 frontend/dist/
 frontend/.env
+
+backend/data/state.sqlite3*
+backend/data/.instance.lock
+backend/data/broll_cache/
+backend/data/broll_local/
+backend/data/live/

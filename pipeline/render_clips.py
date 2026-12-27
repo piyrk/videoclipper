@@ -862,7 +862,7 @@ def zoom_crop_rect(w: int, h: int, z: float, ax: float, ay: float):
     return scaled_w, scaled_h, min(max(x, 0), max_x), min(max(y, 0), max_y)
 
 
-def _windows_zoom(w, h, zoom, ax, ay):
+def _fixed_zoom(w, h, zoom, ax, ay):
     expr = re.sub(r"\bt\b", "(on/30)", zoom)
     return (f"fps=30,scale={w}:{h},zoompan=z='{expr}':"
             f"x='(iw-iw/zoom)*{ax}':y='(ih-ih/zoom)*{ay}':"
@@ -870,19 +870,11 @@ def _windows_zoom(w, h, zoom, ax, ay):
 
 
 def _zoom_stage(w: int, h: int, zoom: str, ax: float, ay: float) -> str:
-    """scale(eval=frame)+crop zoom stage for a w×h box (see punch-in
-    notes above _video_filter). Crop offsets are even and clamped
-    in-bounds in-expression (see zoom_crop_rect); commas inside
-    min()/max() are escaped for filtergraph parsing."""
+    """Use a fixed-size output; dynamic scale/crop reconfiguration can
+    stall or cause the retry ladder to silently drop zooms on FFmpeg 7."""
     ax = min(0.8, max(0.2, ax))
     ay = min(0.8, max(0.2, ay))
-    return (f"scale=w='trunc({w}*({zoom})/2)*2'"
-            f":h='trunc({h}*({zoom})/2)*2':eval=frame,"
-            f"crop={w}:{h}"
-            f":x='min(max(trunc(({w}*({zoom})-{w})*{ax:.3f}/2)*2\\,0)"
-            f"\\,trunc({w}*({zoom})/2)*2-{w})'"
-            f":y='min(max(trunc(({h}*({zoom})-{h})*{ay:.3f}/2)*2\\,0)"
-            f"\\,trunc({h}*({zoom})/2)*2-{h})'")
+    return _fixed_zoom(w, h, zoom, ax, ay)
 
 
 def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
@@ -958,16 +950,7 @@ def _general_video_filter(ass_rel_path, crop, punch_keyframes, anchor,
                 vid_w, vid_h = video_size
                 fg_h = max(2, int(round(1080 * vid_h / vid_w / 2)) * 2)
                 crop_h = min(fg_h, 1920)
-                fg_stage = (
-                    f"scale=w='trunc(1080*({zoom})/2)*2'"
-                    f":h='trunc({fg_h}*({zoom})/2)*2':eval=frame,"
-                    f"crop=1080:{crop_h}"
-                    f":x='min(max(trunc((1080*({zoom})-1080)*0.5/2)*2\\,0)"
-                    f"\\,trunc(1080*({zoom})/2)*2-1080)'"
-                    f":y='min(max(trunc(({fg_h}*({zoom})-{crop_h})*0.5/2)*2\\,0)"
-                    f"\\,trunc({fg_h}*({zoom})/2)*2-{crop_h})'")
-                if os.name == "nt":
-                    fg_stage = _windows_zoom(1080, fg_h, zoom, 0.5, 0.5) + f",crop=1080:{crop_h}"
+                fg_stage = _fixed_zoom(1080, fg_h, zoom, 0.5, 0.5) + f",crop=1080:{crop_h}"
             parts.append("[0:v]split=2[bg][fg]")
             parts.append(
                 "[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -1026,7 +1009,7 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
 
     With no punch keyframes and no progress bar this returns the exact
     pre-Series-8 filter strings, byte for byte. With keyframes, a
-    scale(eval=frame)+crop stage zooms around `anchor` (fractions of
+    fixed-size zoom stage zooms around `anchor` (fractions of
     the frame) before the ASS captions are burned in output space.
 
     Series 8 Step 3 progress bar: `progress` is (colour_hex_rrggbb,
@@ -1067,22 +1050,8 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
             return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
                     f"scale=1080:1920,"
                     f"ass={ass_filter_path}"), False
-        if os.name == "nt":
-            # Fixed-size zoom avoids reconfiguring the Windows scale filter
-            # at every transition. One output per 30 fps input frame.
-            return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
-                    f"{_windows_zoom(1080, 1920, zoom, ax, ay)},ass={ass_filter_path}"), False
-        # Single scale straight from the face crop to the zoomed size
-        # (guarded offsets as in _zoom_stage).
         return (f"crop={crop['w']}:{crop['h']}:{crop['x']}:{crop['y']},"
-                f"scale=w='trunc(1080*({zoom})/2)*2'"
-                f":h='trunc(1920*({zoom})/2)*2':eval=frame,"
-                f"crop=1080:1920"
-                f":x='min(max(trunc((1080*({zoom})-1080)*{ax:.3f}/2)*2\\,0)"
-                f"\\,trunc(1080*({zoom})/2)*2-1080)'"
-                f":y='min(max(trunc((1920*({zoom})-1920)*{ay:.3f}/2)*2\\,0)"
-                f"\\,trunc(1920*({zoom})/2)*2-1920)',"
-                f"setsar=1,ass={ass_filter_path}"), False
+                f"{_fixed_zoom(1080, 1920, zoom, ax, ay)},ass={ass_filter_path}"), False
 
     # Blur-background fill (see render_clip history): blurred source fills
     # the 9:16 frame, the whole source frame letterboxed inside it.
@@ -1093,17 +1062,7 @@ def _video_filter(ass_rel_path: str, crop: dict = None,
         crop_h = min(fg_h, 1920)
         # Zoom the foreground around its centre, cropping back to the
         # letterbox box; the blurred backdrop stays still.
-        fg_stage = (
-            f"scale=w='trunc(1080*({zoom})/2)*2'"
-            f":h='trunc({fg_h}*({zoom})/2)*2':eval=frame,"
-            f"crop=1080:{crop_h}"
-            f":x='min(max(trunc((1080*({zoom})-1080)*0.5/2)*2\\,0)"
-            f"\\,trunc(1080*({zoom})/2)*2-1080)'"
-            f":y='min(max(trunc(({fg_h}*({zoom})-{crop_h})*0.5/2)*2\\,0)"
-            f"\\,trunc({fg_h}*({zoom})/2)*2-{crop_h})'"
-        )
-        if os.name == "nt":
-            fg_stage = _windows_zoom(1080, fg_h, zoom, 0.5, 0.5) + f",crop=1080:{crop_h}"
+        fg_stage = _fixed_zoom(1080, fg_h, zoom, 0.5, 0.5) + f",crop=1080:{crop_h}"
     return (
         f"[0:v]split=2[bg][fg];"
         f"[bg]scale=1080:1920:force_original_aspect_ratio=increase,"

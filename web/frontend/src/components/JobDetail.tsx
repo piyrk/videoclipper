@@ -1952,9 +1952,11 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false, 
 
   const handlePublish = useCallback(
     async (clipId: string, platform: PublishPlatform) => {
+      const uncertain = Boolean(job?.clips.find(c => c.clip_id === clipId)?.publish[platform]?.retry_confirmation_required)
+      if (uncertain && !window.confirm('The previous upload may have succeeded. Check the social platform first. Confirm only if the clip was not posted.')) return
       setPublishPending(`${clipId}:${platform}`)
       try {
-        setJob(await publishClip(jobId, clipId, platform))
+        setJob(await publishClip(jobId, clipId, platform, uncertain))
         setError(null)
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Publish request failed')
@@ -1962,7 +1964,7 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false, 
         setPublishPending(null)
       }
     },
-    [jobId],
+    [jobId, job],
   )
 
   const handleApproval = useCallback(

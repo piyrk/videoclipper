@@ -11,7 +11,7 @@
 # optional — see the Docker section of web/README.md.
 
 # ── Stage 1: build the frontend ─────────────────────────────────────────────
-FROM node:20-slim AS frontend
+FROM node:24-slim AS frontend
 WORKDIR /build
 COPY web/frontend/package.json web/frontend/package-lock.json ./
 RUN npm ci
