@@ -16,11 +16,14 @@ _source = Path(__file__).resolve().parent
 _root = Path(_sandbox.name)
 _backend = _root / "web" / "backend"
 _backend.mkdir(parents=True)
-for _module in ("app.py", "feedback.py", "llm.py", "reviewer.py"):
+for _module in ("app.py", "feedback.py", "llm.py", "reviewer.py", "state_store.py"):
     shutil.copy2(_source / _module, _backend)
 shutil.copytree(_source.parents[1] / "pipeline", _root / "pipeline",
                 ignore=shutil.ignore_patterns("__pycache__"))
 sys.path.insert(0, str(_backend))
+import os
+os.environ["CLIPPER_TEST_MODE"] = "1"
+os.environ["CLIPPER_MIN_FREE_BYTES"] = "0"
 from app import app
 
 client = TestClient(app)
@@ -39,6 +42,9 @@ r = client.get("/api/health")
 print("GET /api/health ->", r.status_code, r.json())
 assert r.status_code == 200 and r.json()["status"] == "ok"
 
+_fail_script = _root / "fail_pipeline.py"
+_fail_script.write_text("import sys; print('Intentional smoke pipeline failure'); sys.exit(1)\n")
+os.environ["CLIPPER_PIPELINE_SCRIPT"] = str(_fail_script)
 r = client.post("/api/jobs", json={
     "source_type": "youtube",
     "url": "https://www.youtube.com/watch?v=INVALID0000",
@@ -77,6 +83,7 @@ for _ in range(60):  # up to ~2 min for the pipeline to fail on its own
         break
 print("final job status ->", status)
 assert status == "failed", f"expected 'failed', got {status!r}"
+os.environ.pop("CLIPPER_PIPELINE_SCRIPT", None)
 
 r = client.get("/api/jobs")
 print("GET /api/jobs ->", r.status_code, "count:", len(r.json()))
@@ -2228,7 +2235,7 @@ _vf_blur8, _cx8 = _rc8._video_filter("x.ass", None)
 assert _cx8 and "[fg]scale=1080:-2[scaled]" in _vf_blur8
 _vf_on8, _ = _rc8._video_filter(
     "x.ass", {"x": 1, "y": 2, "w": 405, "h": 720}, _kf8b, (0.5, 0.4), (1280, 720))
-assert ("zoompan=" if os.name == "nt" else "eval=frame") in _vf_on8 and _vf_on8.endswith("ass=x.ass"), _vf_on8
+assert "zoompan=" in _vf_on8 and _vf_on8.endswith("ass=x.ass"), _vf_on8
 print("S8 filtergraph OK (off identical, on = zoom then captions)")
 
 # E) Synthetic renders: grid + red marker + sine audio. Blur mode via the
@@ -2371,9 +2378,10 @@ assert backend._interactive_args(
     "--cta-card", "--cta-text", "Subscribe karo!"]
 print("S8.23 options OK (default off, cta_text gated on cta_card)")
 
-# B) SFX pack: shipped WAVs exist, sane, non-silent; regeneration is
+# B) SFX pack: generated automatically on a fresh checkout; regeneration is
 # byte-identical (deterministic synth, no third-party audio).
 import make_sfx as _msfx83
+assert _rc8.ensure_sfx_pack()
 for _name83 in ("whoosh", "pop", "riser", "ding", "thud"):
     _p83 = _rc8.SFX_DIR / f"{_name83}.wav"
     assert _p83.exists(), _p83

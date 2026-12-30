@@ -13,12 +13,11 @@ isolation: run_pipeline.py resolves every working path from its own
 location (WORKSPACE_DIR = the script's parent's parent), so each job
 runs a private copy of pipeline/ under data/work/<job_id>/ — its own
 temp_work/, its own pipeline_state.json — and a small worker pool
-(CLIPPER_MAX_PARALLEL, default 2) runs jobs concurrently without
+(CLIPPER_MAX_PARALLEL, default 1) runs jobs concurrently without
 cross-talk. Per-job output directories (data/outputs/<job_id>/) keep
 the rendered clips apart, as before.
 
-Job records live in data/jobs.json (single JSON file, guarded by a lock) so
-they are easy to inspect and survive API restarts.
+Job records live in data/state.sqlite3 (legacy JSON is imported once).
 
 Run:
     uvicorn app:app --host 127.0.0.1 --port 8000   (from web/backend/)
@@ -39,7 +38,8 @@ import time
 import traceback
 import uuid
 from pathlib import Path
-from queue import Queue
+from queue import Queue, Empty
+from urllib.parse import urlsplit, parse_qs
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -52,6 +52,7 @@ from starlette.datastructures import UploadFile
 
 import feedback  # Series 6: append-only feedback dataset (ranker training data)
 import llm  # Series 2: Gemini-backed AI text (stdlib-only provider layer)
+import state_store
 import reviewer  # Series 7: reviewer agent (recommends; never renders/publishes)
 
 # ── Paths ────────────────────────────────────────────────────────────────────
@@ -81,6 +82,51 @@ for _d in (UPLOADS_DIR, OUTPUTS_DIR, LOG_DIR, WORK_DIR, BROLL_CACHE_DIR,
     _d.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = 8 * 1024 ** 3
+_instance_lock = state_store.claim_instance(DATA_DIR)
+
+def _flag(name: str) -> bool:
+    return os.getenv(name, "").lower() in ("1", "true", "yes", "on")
+
+if _flag("CLIPPER_REQUIRE_AUTH") and not os.getenv("CLIPPER_ADMIN_PASSWORD", "").strip():
+    raise RuntimeError("CLIPPER_REQUIRE_AUTH requires CLIPPER_ADMIN_PASSWORD")
+
+def _validated_youtube_url(value: str, *, channel: bool = False) -> str:
+    """Only explicit HTTPS YouTube URLs; no userinfo, ports or other hosts."""
+    value = value.strip()
+    try:
+        parsed = urlsplit(value)
+        allowed = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
+        if (parsed.scheme != "https" or parsed.hostname not in allowed
+                or parsed.username is not None or parsed.password is not None
+                or parsed.port is not None or any(ord(c) < 33 for c in value)):
+            raise ValueError
+        path = parsed.path.rstrip("/")
+        if channel:
+            if parsed.hostname == "youtu.be" or not re.fullmatch(
+                    r"/(?:@[\w.-]+|(?:channel|c|user)/[\w.-]+)(?:/videos|/streams)?", path):
+                raise ValueError
+            return f"https://www.youtube.com{path}"
+        if parsed.hostname == "youtu.be":
+            vid = path.lstrip("/")
+        elif path == "/watch":
+            vid = parse_qs(parsed.query).get("v", [""])[0]
+        else:
+            match = re.fullmatch(r"/(?:shorts|live|embed)/([A-Za-z0-9_-]{11})", path)
+            vid = match.group(1) if match else ""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+            raise ValueError
+        return f"https://www.youtube.com/watch?v={vid}"
+    except ValueError:
+        raise HTTPException(422, "Provide a valid HTTPS YouTube URL")
+
+def _check_disk_space(extra_bytes: int = 0) -> None:
+    try:
+        reserve = max(0, int(os.getenv("CLIPPER_MIN_FREE_BYTES", str(5 * 1024**3))))
+    except ValueError:
+        reserve = 5 * 1024**3
+    if shutil.disk_usage(DATA_DIR).free < reserve + extra_bytes:
+        raise HTTPException(507, "Insufficient disk space; free storage before starting a job.")
+
 
 # ── Schemas ──────────────────────────────────────────────────────────────────
 class JobOptions(BaseModel):
@@ -153,6 +199,7 @@ class JobCreate(BaseModel):
 
 class PublishRequest(BaseModel):
     platform: str = Field(pattern="^(youtube|instagram)$")
+    confirm_retry_unknown: bool = False
 
 
 class AiTextState(BaseModel):
@@ -189,6 +236,7 @@ class PublishState(BaseModel):
     error: Optional[str] = None
     message: Optional[str] = None  # setup hint when status == "not_configured"
     published_at: Optional[float] = None
+    retry_confirmation_required: bool = False
 
 
 class ApprovalState(BaseModel):
@@ -601,18 +649,11 @@ _store_lock = threading.Lock()
 
 
 def _load_jobs() -> dict[str, dict]:
-    if not JOBS_FILE.exists():
-        return {}
-    try:
-        return json.loads(JOBS_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return state_store.load(JOBS_FILE)
 
 
 def _save_jobs(jobs: dict[str, dict]) -> None:
-    tmp = JOBS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(jobs, indent=2), encoding="utf-8")
-    tmp.replace(JOBS_FILE)
+    state_store.save(JOBS_FILE, jobs)
 
 
 def _update_job(job_id: str, **updates) -> Optional[dict]:
@@ -668,18 +709,11 @@ class ClientOut(BaseModel):
 
 
 def _load_clients() -> dict[str, dict]:
-    if not CLIENTS_FILE.exists():
-        return {}
-    try:
-        return json.loads(CLIENTS_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return state_store.load(CLIENTS_FILE)
 
 
 def _save_clients(clients: dict[str, dict]) -> None:
-    tmp = CLIENTS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(clients, indent=2), encoding="utf-8")
-    tmp.replace(CLIENTS_FILE)
+    state_store.save(CLIENTS_FILE, clients)
 
 
 def _get_client(client_id: Optional[str]) -> Optional[dict]:
@@ -856,7 +890,7 @@ def _job_out(job: dict, clients: Optional[dict] = None) -> JobOut:
 
 
 # ── Pipeline execution (Series 4: worker pool + per-job workspaces) ─────────
-_job_queue: "Queue[str]" = Queue()
+_job_queue: Queue = Queue()
 
 
 def _initial_max_parallel() -> int:
@@ -886,44 +920,61 @@ def _set_pool_limit(n: int) -> None:
         _pool_cond.notify_all()
 
 
-def _run_job_gated(job_id: str) -> None:
+def _run_scheduled(job_id: str, target, args: tuple) -> None:
     global _pool_active
-    # A job paused while queued waits BEFORE taking a pool slot, so the
-    # GPU worker stays free for other jobs until the user resumes it.
-    # The pause click can land while this thread waits for a slot, so
-    # re-check after acquiring and hand the slot back if paused.
-    while True:
-        if not _wait_while_paused(job_id):
-            return
-        with _pool_cond:
-            while _pool_active >= _pool_limit:
-                _pool_cond.wait()
-            _pool_active += 1
-        job = _get_job(job_id)
-        if job is None:
-            with _pool_cond:
-                _pool_active -= 1
-                _pool_cond.notify_all()
-            return
-        if not job.get("pause_requested"):
-            break
-        with _pool_cond:
-            _pool_active -= 1
-            _pool_cond.notify_all()
     try:
-        _run_job(job_id)
+        if _get_job(job_id) is not None:
+            if target is not _run_job:
+                _check_disk_space()
+            target(job_id, *args)
+    except Exception as exc:
+        traceback.print_exc()
+        if target is _run_trim:
+            _update_clip(job_id, args[0], trim={"status": "failed", "error": str(exc)})
+        else:
+            _update_job(job_id, status="failed", error=f"Worker failed: {exc}",
+                        finished_at=time.time(), selection_rendering=False)
     finally:
         with _pool_cond:
             _pool_active -= 1
             _pool_cond.notify_all()
 
 
+def _schedule_render(job_id: str, target, *args) -> None:
+    _job_queue.put((job_id, target, args))
+
+
 def _dispatcher_loop() -> None:
+    """Allocate a slot BEFORE creating a worker thread. Paused queued jobs
+    are rotated rather than consuming a worker or spawning waiting threads."""
+    global _pool_active
     while True:
-        job_id = _job_queue.get()
+        with _pool_cond:
+            while _pool_active >= _pool_limit:
+                _pool_cond.wait()
         try:
-            threading.Thread(target=_run_job_gated, args=(job_id,),
-                             daemon=True, name=f"job-{job_id}").start()
+            item = _job_queue.get(timeout=0.25)
+        except Empty:
+            continue
+        try:
+            job_id, target, args = (item, _run_job, ()) if isinstance(item, str) else item
+            job = _get_job(job_id)
+            if job is None:
+                continue
+            if job.get("pause_requested"):
+                _job_queue.put(item)
+                time.sleep(0.1)
+                continue
+            with _pool_cond:
+                _pool_active += 1
+            try:
+                threading.Thread(target=_run_scheduled, args=(job_id, target, args),
+                                 daemon=True, name=f"job-{job_id}").start()
+            except BaseException:
+                with _pool_cond:
+                    _pool_active -= 1
+                    _pool_cond.notify_all()
+                raise
         finally:
             _job_queue.task_done()
 
@@ -1788,6 +1839,13 @@ def _worst_broll(outcomes: list):
 def _run_job(job_id: str) -> None:
     job = _get_job(job_id)
     if job is None:
+        return
+    try:
+        _check_disk_space()
+        if job["source_type"] == "youtube":
+            job["source"] = _validated_youtube_url(job["source"])
+    except HTTPException as exc:
+        _update_job(job_id, status="failed", error=str(exc.detail), finished_at=time.time())
         return
     opts = job["options"]
     out_dir = OUTPUTS_DIR / job_id
@@ -2932,7 +2990,8 @@ with _store_lock:
             for _state in (_clip.get("publish") or {}).values():
                 if _state.get("status") == "publishing":
                     _state.update(status="failed",
-                                  error="Backend restarted during publish.")
+                                  error="Upload outcome unknown after restart. Check the platform before retrying.",
+                                  retry_confirmation_required=True)
                     _changed = True
             # Same for the Series 2 background operations.
             _ai = _clip.get("ai_text") or {}
@@ -3012,6 +3071,24 @@ async def _auth_gate(request: Request, call_next):
     files (the Docker-served frontend) are NOT gated — the SPA must
     load so it can show the login screen; its API calls are what 401."""
     path = request.url.path
+    if path == "/api/health" and _auth_required() and not _session_valid(request.cookies.get(SESSION_COOKIE)):
+        return JSONResponse({"status": "ok"})
+    if path.startswith("/api/") and path != "/api/health":
+        if not _auth_required() and not _flag("CLIPPER_TEST_MODE"):
+            if not request.client or request.client.host not in ("127.0.0.1", "::1"):
+                return JSONResponse({"detail": "Configure CLIPPER_ADMIN_PASSWORD for remote access"}, status_code=403)
+            if request.url.hostname not in ("localhost", "127.0.0.1", "::1"):
+                return JSONResponse({"detail": "Local mode requires a localhost URL"}, status_code=403)
+        # Block browser cross-site writes. Same-origin and the explicit dev
+        # origins are permitted; non-browser API clients have no Origin.
+        origin = request.headers.get("origin")
+        if request.method not in ("GET", "HEAD", "OPTIONS") and origin:
+            allowed = {str(request.base_url).rstrip("/"), "http://localhost:5173", "http://127.0.0.1:5173"}
+            configured = os.getenv("CLIPPER_PUBLIC_ORIGIN")
+            if configured:
+                allowed.add(configured.rstrip("/"))
+            if origin not in allowed:
+                return JSONResponse({"detail": "Cross-origin write blocked"}, status_code=403)
     if (path.startswith("/api/") and path != "/api/health"
             and not path.startswith("/api/auth/")
             and _auth_required()
@@ -3115,6 +3192,56 @@ def health() -> dict:
                         "queued": _job_queue.qsize()}}
 
 
+def _orphan_uploads(min_days: int) -> list[Path]:
+    cutoff = time.time() - min_days * 86400
+    jobs = _load_jobs()
+    candidates = []
+    for path in UPLOADS_DIR.iterdir():
+        job_id = path.name.split("_", 1)[0]
+        if (re.fullmatch(r"[a-f0-9]{12}", job_id) and job_id not in jobs
+                and path.is_file() and not path.is_symlink()):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    candidates.append(path)
+            except FileNotFoundError:
+                pass
+    return candidates
+
+
+def _retention_days() -> int:
+    try:
+        return max(1, int(os.getenv("CLIPPER_UPLOAD_RETENTION_DAYS", "30")))
+    except ValueError:
+        return 30
+
+
+@app.get("/api/storage")
+def storage_status() -> dict:
+    with _store_lock:
+        paths = _orphan_uploads(_retention_days())
+        sizes = [p.stat().st_size for p in paths if p.exists()]
+    disk = shutil.disk_usage(DATA_DIR)
+    return {"free_bytes": disk.free, "total_bytes": disk.total,
+            "retention_days": _retention_days(), "eligible_files": len(sizes),
+            "eligible_bytes": sum(sizes)}
+
+
+@app.post("/api/storage/prune")
+def prune_storage() -> dict:
+    # No automatic deletion: explicit click, only old unreferenced uploads.
+    deleted = freed = 0
+    with _store_lock:
+        for path in _orphan_uploads(_retention_days()):
+            try:
+                size = path.stat().st_size
+                path.unlink()
+                deleted += 1
+                freed += size
+            except OSError:
+                continue
+    return {"deleted": deleted, "freed_bytes": freed}
+
+
 @app.get("/api/diagnostics")
 def diagnostics() -> list[dict]:
     checks = []
@@ -3210,7 +3337,7 @@ def auth_login(payload: LoginRequest, response: Response) -> AuthState:
     with _sessions_lock:
         _sessions[token] = now + SESSION_TTL_SECONDS
     response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_TTL_SECONDS,
-                        httponly=True, samesite="lax", path="/")
+                        httponly=True, samesite="lax", secure=_flag("CLIPPER_SECURE_COOKIE"), path="/")
     return AuthState(auth_required=True, authenticated=True)
 
 
@@ -3298,13 +3425,25 @@ def delete_client(client_id: str) -> None:
 @app.post("/api/jobs", response_model=JobOut, status_code=202)
 async def create_job(request: Request) -> JobOut:
     """Create a job. Accepts JSON (youtube) or multipart form (upload)."""
+    _check_disk_space()
     content_type = request.headers.get("content-type", "")
     source_path: Optional[str] = None
     yt_fields = {"video_id": None, "thumbnail_url": None, "embed_url": None}
 
     client_id: Optional[str] = None
     if content_type.startswith("multipart/form-data"):
-        form = await request.form()
+        # Reject obvious oversized requests before multipart spooling.
+        try:
+            content_length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            raise HTTPException(400, "Invalid Content-Length")
+        if content_length <= 0:
+            raise HTTPException(411, "Uploads require a Content-Length header")
+        if content_length > MAX_UPLOAD_BYTES + 1024**2:
+            raise HTTPException(413, "Uploaded file exceeds the 8 GiB limit")
+        if content_length:
+            _check_disk_space(content_length)
+        form = await request.form(max_files=1, max_fields=64)
         try:
             file = form.get("file")
             if not isinstance(file, UploadFile):
@@ -3316,6 +3455,7 @@ async def create_job(request: Request) -> JobOut:
                 raise HTTPException(422, "The uploaded file is empty")
             if file.size > MAX_UPLOAD_BYTES:
                 raise HTTPException(413, "Uploaded file exceeds the 8 GiB limit")
+            _check_disk_space(file.size)
             try:
                 options = JobOptions(
                     num_clips=form.get("num_clips", 7),
@@ -3373,7 +3513,7 @@ async def create_job(request: Request) -> JobOut:
         if payload.source_type != "youtube" or not payload.url:
             raise HTTPException(422, "JSON jobs require source_type='youtube' and a url")
         job_id = uuid.uuid4().hex[:12]
-        source = payload.url
+        source = _validated_youtube_url(payload.url)
         source_type = "youtube"
         options = payload.options
         yt_fields = _youtube_fields(source)
@@ -3521,6 +3661,12 @@ def _set_clip_approval(job_id: str, clip_ids: list, decision: str) -> Optional[d
         by_id = {c["clip_id"]: c for c in job.get("clips", [])}
         if any(cid not in by_id for cid in clip_ids):
             return None
+        for cid in clip_ids:
+            clip = by_id[cid]
+            if decision == "approved" and (clip.get("trim") or {}).get("status") == "rendering":
+                raise HTTPException(409, "Wait for trimming to finish before approving.")
+            if "publishing" in _clip_publish_statuses(clip):
+                raise HTTPException(409, "Cannot change approval during an upload.")
         state = {"status": decision,
                  "decided_at": time.time() if decision != "pending" else None}
         for cid in clip_ids:
@@ -3721,7 +3867,8 @@ def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
             timeout=PUBLISH_TIMEOUT_SECONDS)
         output = (proc.stdout or "") + (proc.stderr or "")
     except subprocess.TimeoutExpired:
-        finish(error=f"Upload timed out after {PUBLISH_TIMEOUT_SECONDS}s")
+        finish(error=f"Upload timed out after {PUBLISH_TIMEOUT_SECONDS}s; verify whether it was posted before retrying.",
+               retry_confirmation_required=True)
         return
     except Exception as exc:  # uploader failed to even start
         finish(error=f"Could not start uploader: {exc}")
@@ -3787,6 +3934,9 @@ def reject_delete_all_clips(job_id: str) -> RejectDeleteAllOut:
         job = jobs.get(job_id)
         if job is None:
             raise HTTPException(404, "Job not found")
+        if job.get("status") in ("queued", "running") or any(
+                (c.get("trim") or {}).get("status") == "rendering" for c in job.get("clips", [])):
+            raise HTTPException(409, "Wait for active rendering to finish before deleting clips.")
         kept, doomed = [], []
         skipped_published = skipped_publishing = 0
         for clip in job.get("clips", []):
@@ -3838,40 +3988,35 @@ def publish_clip(job_id: str, clip_id: str, payload: PublishRequest) -> JobOut:
     per-clip publish state. An unconfigured platform returns the
     not_configured state immediately instead of crashing.
     """
-    job = _get_job(job_id)
-    if job is None:
-        raise HTTPException(404, "Job not found")
-    clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
-    if clip is None:
-        raise HTTPException(404, "Clip not found")
     platform = payload.platform
-
-    # Factory P0: backend-enforced human approval. The UI button is
-    # not the security boundary — this check is. Rejected and
-    # unreviewed (pending) clips cannot publish, full stop.
-    approval = _clip_approval_status(clip)
-    if approval != "approved":
-        raise HTTPException(
-            403, f"Clip is not approved for publishing (approval: "
-                 f"{approval}). Approve it first — publishing always "
-                 f"needs explicit human approval.")
-
-    current = (clip.get("publish") or {}).get(platform) or {}
-    if current.get("status") == "publishing":
-        return _job_out(job)  # already in flight — polling shows progress
-
     configured, hint = _publish_setup(platform)
-    if not configured:
-        _update_clip_publish(job_id, clip_id, platform, {
-            "status": "not_configured", "url": None, "error": None,
-            "message": hint, "published_at": None})
-        return _job_out(_get_job(job_id) or job)
-
-    _update_clip_publish(job_id, clip_id, platform, {
-        "status": "publishing", "url": None, "error": None,
-        "message": None, "published_at": None})
-    threading.Thread(target=_run_publish, args=(job_id, clip_id, platform),
-                     daemon=True, name=f"publish-{platform}-{clip_id}").start()
+    with _store_lock:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
+        if clip is None:
+            raise HTTPException(404, "Clip not found")
+        if _clip_approval_status(clip) != "approved":
+            raise HTTPException(403, "Clip is not approved for publishing. Approve it first.")
+        if (clip.get("trim") or {}).get("status") == "rendering":
+            raise HTTPException(409, "Wait for the trim to finish before publishing.")
+        current = (clip.get("publish") or {}).get(platform) or {}
+        if current.get("status") in ("publishing", "published"):
+            start = False  # idempotent, even when requests race
+        else:
+            if current.get("retry_confirmation_required") and not payload.confirm_retry_unknown:
+                raise HTTPException(409, "Upload outcome unknown. Verify the platform before confirming retry.")
+            start = configured
+            clip.setdefault("publish", {})[platform] = {
+                "status": "publishing" if configured else "not_configured",
+                "url": None, "error": None, "message": None if configured else hint,
+                "published_at": None}
+            _save_jobs(jobs)
+    if start:
+        threading.Thread(target=_run_publish, args=(job_id, clip_id, platform),
+                         daemon=True, name=f"publish-{platform}-{clip_id}").start()
     return _job_out(_get_job(job_id) or job)
 
 
@@ -4045,7 +4190,8 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
                      duration=round(new_end - new_start, 1),
                      size_mb=round(target.stat().st_size / (1024 * 1024), 2),
                      tracking_mode=entry.get("tracking_mode"),
-                     trim={"status": "idle", "error": None})
+                     trim={"status": "idle", "error": None},
+                     approval={"status": "pending", "decided_at": None})
 
         # Keep the snapshotted scored-clips file in step, so later
         # excerpts and trims build on the current range.
@@ -4088,35 +4234,39 @@ def trim_clip(job_id: str, clip_id: str, payload: TrimRequest) -> JobOut:
     """Shift one clip's start/end by the given deltas (seconds) and
     re-render just that clip in the background. Poll the job for the
     clip's trim state."""
-    job = _get_job(job_id)
-    if job is None:
-        raise HTTPException(404, "Job not found")
-    clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
-    if clip is None:
-        raise HTTPException(404, "Clip not found")
-    if (clip.get("trim") or {}).get("status") == "rendering":
-        return _job_out(job)  # already in flight — polling shows progress
-    if clip.get("start") is None or clip.get("end") is None:
-        raise HTTPException(
-            422, "This clip's range in the source video wasn't recorded, "
-                 "so it can't be trimmed.")
-    if not job.get("source_path") or not Path(job["source_path"]).exists():
-        raise HTTPException(
-            422, "The source video is no longer available, so this clip "
-                 "can't be re-rendered.")
-    if not (OUTPUTS_DIR / job_id / "transcript.json").exists():
-        raise HTTPException(
-            422, "The job's transcript wasn't kept, so captions can't be "
-                 "rebuilt for a trim.")
-    new_start = max(0.0, round(float(clip["start"]) + payload.start_delta, 2))
-    new_end = round(float(clip["end"]) + payload.end_delta, 2)
-    if new_end - new_start < 1.0:
-        raise HTTPException(422, "The trimmed clip would be shorter than 1 second.")
-    _update_clip(job_id, clip_id, trim={"status": "rendering", "error": None})
-    # Factory P0: editing the rendered clip invalidates its approval.
-    _invalidate_clip_approval(job_id, clip_id)
-    threading.Thread(target=_run_trim, args=(job_id, clip_id, new_start, new_end),
-                     daemon=True, name=f"trim-{job_id}-{clip_id}").start()
+    _check_disk_space()
+    with _store_lock:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
+        if clip is None:
+            raise HTTPException(404, "Clip not found")
+        if (clip.get("trim") or {}).get("status") == "rendering":
+            raise HTTPException(409, "Trim already queued or running")
+        if "publishing" in _clip_publish_statuses(clip):
+            raise HTTPException(409, "Wait for publishing to finish before trimming.")
+        if clip.get("start") is None or clip.get("end") is None:
+            raise HTTPException(
+                422, "This clip's range in the source video wasn't recorded, "
+                     "so it can't be trimmed.")
+        if not job.get("source_path") or not Path(job["source_path"]).exists():
+            raise HTTPException(
+                422, "The source video is no longer available, so this clip "
+                     "can't be re-rendered.")
+        if not (OUTPUTS_DIR / job_id / "transcript.json").exists():
+            raise HTTPException(
+                422, "The job's transcript wasn't kept, so captions can't be "
+                     "rebuilt for a trim.")
+        new_start = max(0.0, round(float(clip["start"]) + payload.start_delta, 2))
+        new_end = round(float(clip["end"]) + payload.end_delta, 2)
+        if new_end - new_start < 1.0:
+            raise HTTPException(422, "The trimmed clip would be shorter than 1 second.")
+        clip["trim"] = {"status": "rendering", "error": None}
+        clip["approval"] = {"status": "pending", "decided_at": None}
+        _save_jobs(jobs)
+    _schedule_render(job_id, _run_trim, clip_id, new_start, new_end)
     return _job_out(_get_job(job_id) or job)
 
 
@@ -4252,27 +4402,28 @@ def select_candidates(job_id: str, payload: SelectRequest) -> JobOut:
     ids. Rendering runs in the background — poll the job; it completes
     as a normal done job whose clips are the selected ones, in pick
     order."""
-    job = _get_job(job_id)
-    if job is None:
-        raise HTTPException(404, "Job not found")
-    if job.get("status") != "awaiting_selection":
-        raise HTTPException(
-            409, "This job is not awaiting a selection — only review-mode "
-                 "jobs paused after scoring accept one.")
-    by_id = {c["candidate_id"]: c for c in job.get("candidates") or []}
-    unknown = [cid for cid in payload.candidate_ids if cid not in by_id]
-    if unknown:
-        raise HTTPException(422, f"Unknown candidate id(s): {', '.join(unknown)}")
-    selected = [by_id[cid] for cid in payload.candidate_ids]
-    # Series 6: the pick itself is training data — one row per
-    # candidate, picked AND rejected, snapshotted at decision time.
+    _check_disk_space()
+    if len(set(payload.candidate_ids)) != len(payload.candidate_ids):
+        raise HTTPException(422, "Duplicate candidate IDs")
+    with _store_lock:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        if job.get("status") != "awaiting_selection":
+            raise HTTPException(
+                409, "This job is not awaiting a selection — only review-mode "
+                     "jobs paused after scoring accept one.")
+        by_id = {c["candidate_id"]: c for c in job.get("candidates") or []}
+        unknown = [cid for cid in payload.candidate_ids if cid not in by_id]
+        if unknown:
+            raise HTTPException(422, f"Unknown candidate id(s): {', '.join(unknown)}")
+        selected = [by_id[cid] for cid in payload.candidate_ids]
+        job.update(status="running", step="Rendering", error=None, selection_rendering=True)
+        _save_jobs(jobs)
     _record_review_decisions(job, payload.candidate_ids)
-    # Series 7: agent verdict vs the human's final call, per candidate.
     _record_agent_decisions(job, payload.candidate_ids)
-    _update_job(job_id, status="running", step="Rendering", error=None,
-                selection_rendering=True)
-    threading.Thread(target=_run_selection_render, args=(job_id, selected),
-                     daemon=True, name=f"select-{job_id}").start()
+    _schedule_render(job_id, _run_selection_render, selected)
     return _job_out(_get_job(job_id) or job)
 
 
@@ -4310,7 +4461,7 @@ def resume_job(job_id: str) -> JobOut:
 
 
 @app.delete("/api/jobs/{job_id}", status_code=204)
-def delete_job(job_id: str) -> None:
+def delete_job(job_id: str, delete_source: bool = False) -> None:
     with _store_lock:
         jobs = _load_jobs()
         job = jobs.pop(job_id, None)
@@ -4340,6 +4491,12 @@ def delete_job(job_id: str) -> None:
     shutil.rmtree(_job_workdir(job_id), ignore_errors=True)
     with _render_locks_guard:
         _render_locks.pop(job_id, None)
+    if delete_source and job.get("source_type") == "upload":
+        # Only files created by the upload endpoint for this exact job.
+        # Never follow symlinks or delete livestream chunks/shared files.
+        for owned in UPLOADS_DIR.glob(job_id + "_*"):
+            if owned.is_file() and not owned.is_symlink():
+                owned.unlink(missing_ok=True)
     path = LOG_DIR / f"{job_id}.log"
     try:
         path.unlink(missing_ok=True)
@@ -4672,18 +4829,11 @@ class MonitorOut(BaseModel):
 
 
 def _load_monitors() -> dict[str, dict]:
-    if not MONITORS_FILE.exists():
-        return {}
-    try:
-        return json.loads(MONITORS_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return state_store.load(MONITORS_FILE)
 
 
 def _save_monitors(monitors: dict[str, dict]) -> None:
-    tmp = MONITORS_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(monitors, indent=2), encoding="utf-8")
-    tmp.replace(MONITORS_FILE)
+    state_store.save(MONITORS_FILE, monitors)
 
 
 def _get_monitor(monitor_id: str) -> Optional[dict]:
@@ -4715,19 +4865,13 @@ def _monitor_out(monitor: dict, clients: Optional[dict] = None) -> MonitorOut:
 
 
 def _channel_feed_url(channel_input: str) -> str:
-    """The /videos feed URL for a channel id, @handle, bare handle or
-    channel URL — the listing source for the keyless yt-dlp poll."""
     raw = (channel_input or "").strip()
     if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", raw):
         return f"https://www.youtube.com/channel/{raw}/videos"
-    if raw.startswith("@"):
-        return f"https://www.youtube.com/{raw}/videos"
-    if "youtube.com" in raw:
-        url = raw.rstrip("/")
-        if url.endswith("/videos") or "watch?" in url:
-            return url
-        return url + "/videos"
-    return f"https://www.youtube.com/@{raw}/videos"
+    if re.fullmatch(r"@?[\w.-]{2,100}", raw, re.UNICODE):
+        return f"https://www.youtube.com/@{raw.lstrip('@')}/videos"
+    url = _validated_youtube_url(raw, channel=True).rstrip("/")
+    return re.sub(r"/streams$", "/videos", url) if url.endswith(("/videos", "/streams")) else url + "/videos"
 
 
 def _list_channel_uploads(channel_input: str, limit: int = 8) -> dict:
@@ -4892,6 +5036,7 @@ def create_monitor(payload: MonitorCreate) -> MonitorOut:
     offers "Clip latest now" as a separate, explicit action.)"""
     if payload.client_id and _get_client(payload.client_id) is None:
         raise HTTPException(422, "Unknown client_id — create the client first")
+    _channel_feed_url(payload.channel_input)  # reject invalid inputs before polling
     channel_name = payload.channel_input
     baseline = None
     seen: list[str] = []
@@ -5025,18 +5170,11 @@ class LiveSessionOut(BaseModel):
 
 
 def _load_live_sessions() -> dict[str, dict]:
-    if not LIVE_FILE.exists():
-        return {}
-    try:
-        return json.loads(LIVE_FILE.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return state_store.load(LIVE_FILE)
 
 
 def _save_live_sessions(sessions: dict[str, dict]) -> None:
-    tmp = LIVE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(sessions, indent=2), encoding="utf-8")
-    tmp.replace(LIVE_FILE)
+    state_store.save(LIVE_FILE, sessions)
 
 
 def _get_live_session(session_id: str) -> Optional[dict]:
@@ -5257,6 +5395,11 @@ def create_live_session(payload: LiveSessionCreate) -> LiveSessionOut:
     if not payload.url and not payload.source_file:
         raise HTTPException(422, "Provide a stream 'url' (or 'source_file' "
                                  "for the internal test hook)")
+    if payload.source_file and not _flag("CLIPPER_TEST_MODE"):
+        raise HTTPException(422, "Local file live-session hook is test-only")
+    if payload.url:
+        payload.url = _validated_youtube_url(payload.url)
+    _check_disk_space()
     if payload.source_file and not Path(payload.source_file).exists():
         raise HTTPException(422, "source_file does not exist (test hook)")
     with _live_lock:

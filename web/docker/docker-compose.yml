@@ -7,12 +7,11 @@
 # built frontend on that single port.
 #
 # Environment: set any of these in your shell (or a .env file beside
-# this one) before `docker compose up`; all are optional.
+# this one) before `docker compose up`; a password is required; other settings are optional.
 #   GEMINI_API_KEY            - AI titles/descriptions (Series 2)
-#   CLIPPER_ADMIN_PASSWORD    - OPTIONAL admin login for the whole app.
-#                               Leave unset and there is no login at all.
+#   CLIPPER_ADMIN_PASSWORD    - Required admin login for the whole app.
 #   CLIPPER_TELEGRAM_BOT_TOKEN / CLIPPER_TELEGRAM_CHAT_ID - job alerts
-#   CLIPPER_MAX_PARALLEL      - concurrent pipeline jobs (default 2)
+#   CLIPPER_MAX_PARALLEL      - concurrent pipeline jobs (default 1)
 #
 # Uploader auth (YouTube/Instagram publishing + stats): drop any of
 # client_secrets.json, youtube_token.json, instagram_config.json,
@@ -26,13 +25,18 @@ services:
       context: ../..
       dockerfile: web/docker/Dockerfile
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      CLIPPER_ADMIN_PASSWORD: ${CLIPPER_ADMIN_PASSWORD:-}
+      CLIPPER_ADMIN_PASSWORD: ${CLIPPER_ADMIN_PASSWORD:?Set a strong admin password}
+      CLIPPER_REQUIRE_AUTH: "1"
+      CLIPPER_PUBLIC_ORIGIN: ${CLIPPER_PUBLIC_ORIGIN:-}
+      CLIPPER_SECURE_COOKIE: ${CLIPPER_SECURE_COOKIE:-0}
       CLIPPER_TELEGRAM_BOT_TOKEN: ${CLIPPER_TELEGRAM_BOT_TOKEN:-}
       CLIPPER_TELEGRAM_CHAT_ID: ${CLIPPER_TELEGRAM_CHAT_ID:-}
-      CLIPPER_MAX_PARALLEL: ${CLIPPER_MAX_PARALLEL:-2}
+      CLIPPER_MAX_PARALLEL: ${CLIPPER_MAX_PARALLEL:-1}
+      CLIPPER_MIN_FREE_BYTES: ${CLIPPER_MIN_FREE_BYTES:-5368709120}
+      CLIPPER_UPLOAD_RETENTION_DAYS: ${CLIPPER_UPLOAD_RETENTION_DAYS:-30}
     volumes:
       # All app state (jobs, clients, monitors, outputs, per-job
       # workspaces) survives container restarts in this volume.

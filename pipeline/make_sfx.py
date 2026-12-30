@@ -4,9 +4,8 @@ make_sfx.py — procedurally synthesize the Series 8 SFX pack.
 
 Pure Python (wave + math, seeded noise): no third-party code, no audio
 assets, no downloads. Running this regenerates pipeline/sfx/*.wav
-deterministically — the same bytes every time, on any machine. The WAVs
-ship in the repo so renders never depend on this script having been run;
-rerun it only to tweak a sound.
+deterministically — the same bytes every time, on any machine. The WAVs are generated automatically on first use (and gitignored);
+rerun this script only to tweak a sound.
 
 Pack (48 kHz mono 16-bit, peak-normalised to -1 dBFS, each <= 1.2 s):
   whoosh.wav  filtered-noise sweep      — punch-in zoom transitions

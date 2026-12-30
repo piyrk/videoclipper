@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { createYouTubeJob, diagnostics, type Diagnostic, apiUrl, deleteJob, pauseJob, resumeJob, rejectDeleteAllClips, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
+import { createYouTubeJob, diagnostics, getStorageStatus, pruneStorage, type StorageStatus, type Diagnostic, apiUrl, deleteJob, pauseJob, resumeJob, rejectDeleteAllClips, getFeedbackSummary, getInsights, getReviewerReportCard, listClients, listJobs } from '../api'
 import type { Client, FeedbackSummary, Insights, Job, JobStatus, ReviewerReportCard } from '../api'
 import { ProgressBar, progressFraction } from './Progress'
 import { celebrateJob } from './Celebration'
@@ -124,14 +124,31 @@ const PATTERN_LABELS: Record<string, string> = {
 function HealthPanel() {
   const [checks, setChecks] = useState<Diagnostic[]>([])
   const [error, setError] = useState('')
+  const [storage, setStorage] = useState<StorageStatus | null>(null)
+  const [cleaning, setCleaning] = useState(false)
   async function refresh() {
     setError('')
-    try { setChecks(await diagnostics()) } catch (err) { setError(String(err)) }
+    try {
+      const [next, disk] = await Promise.all([diagnostics(), getStorageStatus()])
+      setChecks(next)
+      setStorage(disk)
+    } catch (err) { setError(String(err)) }
+  }
+  async function cleanup() {
+    if (!storage || cleaning || !window.confirm(`Permanently delete ${storage.eligible_files} unreferenced uploads older than ${storage.retention_days} days? Existing jobs and their sources are kept.`)) return
+    setCleaning(true)
+    try { await pruneStorage(); await refresh() }
+    catch (err) { setError(String(err)) }
+    finally { setCleaning(false) }
   }
   return <details className="rounded-[18px] border border-ink/10 bg-white p-4" onToggle={e => { if (e.currentTarget.open) void refresh() }}>
     <summary className="cursor-pointer font-semibold">System health</summary>
     <button type="button" className="btn-secondary my-3" onClick={refresh}>Check again</button>
     {error && <p role="alert">{error}</p>}
+    {storage && <div className="mb-3 rounded-xl bg-paper p-3 text-sm">
+      <strong>Storage cleanup</strong> · {storage.eligible_files} unreferenced uploads older than {storage.retention_days} days ({(storage.eligible_bytes / 2**30).toFixed(2)} GiB)
+      <button type="button" className="btn-secondary ml-2" disabled={cleaning || storage.eligible_files === 0} onClick={() => void cleanup()}>{cleaning ? 'Cleaning…' : 'Clean up'}</button>
+    </div>}
     <ul className="grid gap-3 sm:grid-cols-2">{checks.map(c => <li key={c.name} className="rounded-xl bg-paper p-3 text-sm">
       <strong>{c.name}</strong> · {c.detail}
       {!c.ready && <p className="mt-1 break-words text-amber-900">{c.fix}</p>}
@@ -363,9 +380,16 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
     }
   }
 
-  async function remove(id: string) {
-    await deleteJob(id)
-    await refresh()
+  async function remove(job: Job) {
+    if (!window.confirm('Delete this job and its rendered clips? Published posts are not removed from social platforms.')) return
+    const deleteSource = job.source_type === 'upload' &&
+      window.confirm('Also delete the stored original upload to free disk space? Cancel keeps the original upload.')
+    try {
+      await deleteJob(job.id, deleteSource)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Delete failed')
+    }
   }
 
   const [pauseBusyId, setPauseBusyId] = useState<string | null>(null)
@@ -658,7 +682,7 @@ export default function JobsList({ onOpen, compact = false, selectedId, onJobs }
                 <button
                   type="button"
                   className="btn-secondary hover:border-red-300 hover:text-red-700"
-                  onClick={() => void remove(job.id)}
+                  onClick={() => void remove(job)}
                 >
                   Delete
                 </button>
