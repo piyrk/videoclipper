@@ -41,32 +41,87 @@ def _connect(legacy: Path):
     return db
 
 
+def _read(db, name):
+    return {key: json.loads(value) for key, value in db.execute(
+        "SELECT id, payload FROM records WHERE namespace=?", (name,))}
+
+
+def _unique_object(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate key")
+    return record
+
+
+def _legacy(path):
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"),
+                         object_pairs_hook=_unique_object)
+    except FileNotFoundError:
+        return {}
+    except ValueError as exc:
+        raise ValueError(f"Invalid JSON in {path.name}: {exc}") from exc
+    if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
+        raise ValueError(f"Invalid state in {path.name}: expected record objects")
+    return raw
+
+
+def migrate(paths, validate):
+    """Existing SQLite collections win. Commit all missing collections together."""
+    with closing(_connect(paths[0])) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > 1:
+            raise RuntimeError("State is newer than this application")
+        existing = {row[0] for row in db.execute("SELECT name FROM namespaces")}
+        data = {}
+        for path in paths:
+            name = path.stem
+            rows = _read(db, name)
+            if name not in existing:
+                if version or rows:
+                    raise ValueError(f"Missing SQLite marker for {name}. Restore a verified backup.")
+                rows = _legacy(path)
+            data[name] = rows
+        validate(data)
+        for path in paths:
+            rows = data[path.stem]
+            _write(db, path, rows)
+            if _read(db, path.stem).keys() != rows.keys():
+                raise ValueError(f"Incomplete migration of {path.name}")
+        db.execute("PRAGMA user_version=1")
+
+
 def load(legacy: Path) -> dict:
     with closing(_connect(legacy)) as db, db:
         name = legacy.stem
-        if db.execute("SELECT name FROM namespaces WHERE name=?", (name,)).fetchone() is None:
-            # Keep legacy input unchanged as a backup. Corrupt data is a hard
-            # error, never an empty store that a subsequent write overwrites.
-            raw = json.loads(legacy.read_text(encoding="utf-8")) if legacy.exists() else {}
-            if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
-                raise ValueError(f"Invalid state in {legacy.name}: expected record objects")
-            db.execute("INSERT INTO namespaces VALUES (?)", (name,))
-            db.executemany("INSERT INTO records VALUES (?, ?, ?)",
-                           [(name, k, json.dumps(v)) for k, v in raw.items()])
-        return {key: json.loads(value) for key, value in db.execute(
-            "SELECT id, payload FROM records WHERE namespace=?", (name,))}
+        if not db.execute("SELECT 1 FROM namespaces WHERE name=?", (name,)).fetchone():
+            if db.execute("PRAGMA user_version").fetchone()[0]:
+                raise RuntimeError(f"Missing SQLite collection {name}")
+            _write(db, legacy, _legacy(legacy))
+        return _read(db, name)
 
 
-def save(legacy: Path, records: dict):
+def _write(db, legacy: Path, records: dict):
     if not isinstance(records, dict) or not all(isinstance(v, dict) for v in records.values()):
         raise ValueError("State must contain record objects")
     name = legacy.stem
-    with closing(_connect(legacy)) as db, db:
-        db.execute("INSERT OR IGNORE INTO namespaces VALUES (?)", (name,))
-        old_ids = {r[0] for r in db.execute("SELECT id FROM records WHERE namespace=?", (name,))}
-        db.executemany("DELETE FROM records WHERE namespace=? AND id=?",
-                       [(name, key) for key in old_ids - records.keys()])
-        db.executemany("""INSERT INTO records VALUES (?, ?, ?)
-            ON CONFLICT(namespace, id) DO UPDATE SET payload=excluded.payload
-            WHERE records.payload != excluded.payload""",
-            [(name, k, json.dumps(v)) for k, v in records.items()])
+    db.execute("INSERT OR IGNORE INTO namespaces VALUES (?)", (name,))
+    old_ids = {r[0] for r in db.execute("SELECT id FROM records WHERE namespace=?", (name,))}
+    db.executemany("DELETE FROM records WHERE namespace=? AND id=?",
+                   [(name, key) for key in old_ids - records.keys()])
+    db.executemany("""INSERT INTO records VALUES (?, ?, ?)
+        ON CONFLICT(namespace, id) DO UPDATE SET payload=excluded.payload
+        WHERE records.payload != excluded.payload""",
+        [(name, k, json.dumps(v)) for k, v in records.items()])
+
+
+def save_many(collections):
+    """Call with each affected collection's lock held."""
+    with closing(_connect(next(iter(collections)))) as db, db:
+        for path, rows in collections.items():
+            _write(db, path, rows)
+
+
+def save(legacy: Path, records: dict):
+    save_many({legacy: records})

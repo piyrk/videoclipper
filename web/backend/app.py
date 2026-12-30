@@ -2942,75 +2942,11 @@ def _record_performance(job_id: str, clip: dict, stats: dict) -> None:
 
 _dispatcher = threading.Thread(target=_dispatcher_loop, daemon=True,
                                name="pipeline-dispatcher")
-_dispatcher.start()
 
 def _restart_requeue_allowed(job: dict) -> bool:
     """Factory P0: a restart-interrupted job may be re-queued once."""
     return int(job.get("restart_count") or 0) < 1
 
-
-# On API restart, jobs left mid-flight can never finish (their subprocess is
-# gone) — mark them failed so the UI doesn't spin forever. Queued jobs are
-# re-queued. One exception: a review-mode job whose pipeline already wrote
-# candidates.json needs no subprocess to pause for the user's pick, so it is
-# recovered into awaiting_selection below instead of failed. The same
-# recovery covers review jobs that FAILED during selection rendering but
-# still hold candidates + source snapshot + transcript: they return to
-# awaiting_selection so the user can re-pick without starting from zero.
-_recover_review_ids: list = []
-with _store_lock:
-    _jobs = _load_jobs()
-    _changed = False
-    for _job in _jobs.values():
-        if _is_recoverable_review_job(_job):
-            _recover_review_ids.append(_job["id"])
-        elif _job["status"] == "running":
-            # Factory P0 crash recovery: a job interrupted by a
-            # backend restart is re-queued ONCE (restart_count guards
-            # against a crash loop); a second interruption fails it
-            # loudly instead of spinning forever.
-            if _restart_requeue_allowed(_job):
-                _job.update(status="queued", step=None, error=None,
-                            restart_count=int(_job.get("restart_count") or 0) + 1)
-                _job_queue.put(_job["id"])
-            else:
-                _job.update(status="failed", step=None,
-                            error="Backend restarted while the job was running.")
-            _changed = True
-        elif _job["status"] == "queued":
-            _job_queue.put(_job["id"])
-        # Series 5: a scene-tagging pass left mid-flight by the restart
-        # can never finish either. (awaiting_selection jobs are NOT
-        # touched — waiting for the user is their correct state.)
-        if _job.get("ai_status") == "generating":
-            _job["ai_status"] = "failed"
-            _changed = True
-        # A publish left mid-flight by the restart can never finish either.
-        for _clip in _job.get("clips", []):
-            for _state in (_clip.get("publish") or {}).values():
-                if _state.get("status") == "publishing":
-                    _state.update(status="failed",
-                                  error="Upload outcome unknown after restart. Check the platform before retrying.",
-                                  retry_confirmation_required=True)
-                    _changed = True
-            # Same for the Series 2 background operations.
-            _ai = _clip.get("ai_text") or {}
-            if _ai.get("status") == "generating":
-                _ai.update(status="failed",
-                           error="Backend restarted during generation.")
-                _changed = True
-            _trim = _clip.get("trim") or {}
-            if _trim.get("status") == "rendering":
-                _trim.update(status="failed",
-                             error="Backend restarted during the re-render.")
-                _changed = True
-    if _changed:
-        _save_jobs(_jobs)
-
-# NOTE: the recovery thread is started at the very END of this module.
-# Starting it here races module import: _enter_review uses helpers
-# defined further down (e.g. _clip_transcript_excerpt), which do not
-# exist yet while this top-level block runs -> NameError on recovery.
 
 # ── Optional admin login (Series 4) ──────────────────────────────────────────
 # ONE gate for the whole app, active ONLY when CLIPPER_ADMIN_PASSWORD is
@@ -3192,14 +3128,21 @@ def health() -> dict:
                         "queued": _job_queue.qsize()}}
 
 
+def _referenced_uploads(jobs):
+    return {Path(job["source_path"]).resolve() for job in jobs.values()
+            if job.get("source_path")}
+
+
 def _orphan_uploads(min_days: int) -> list[Path]:
     cutoff = time.time() - min_days * 86400
     jobs = _load_jobs()
+    referenced = _referenced_uploads(jobs)
     candidates = []
     for path in UPLOADS_DIR.iterdir():
-        job_id = path.name.split("_", 1)[0]
+        job_id, separator, suffix = path.name.partition("_")
         if (re.fullmatch(r"[a-f0-9]{12}", job_id) and job_id not in jobs
-                and path.is_file() and not path.is_symlink()):
+                and separator and suffix and path.is_file() and not path.is_symlink()
+                and path.resolve() not in referenced):
             try:
                 if path.stat().st_mtime < cutoff:
                     candidates.append(path)
@@ -4491,11 +4434,12 @@ def delete_job(job_id: str, delete_source: bool = False) -> None:
     shutil.rmtree(_job_workdir(job_id), ignore_errors=True)
     with _render_locks_guard:
         _render_locks.pop(job_id, None)
-    if delete_source and job.get("source_type") == "upload":
-        # Only files created by the upload endpoint for this exact job.
-        # Never follow symlinks or delete livestream chunks/shared files.
-        for owned in UPLOADS_DIR.glob(job_id + "_*"):
-            if owned.is_file() and not owned.is_symlink():
+    if delete_source and job.get("source_type") == "upload" and job.get("source_path"):
+        owned = Path(job["source_path"])
+        with _store_lock:
+            if (owned.parent.resolve() == UPLOADS_DIR.resolve()
+                    and owned.name.startswith(job_id + "_") and not owned.is_symlink()
+                    and owned.is_file() and owned.resolve() not in _referenced_uploads(_load_jobs())):
                 owned.unlink(missing_ok=True)
     path = LOG_DIR / f"{job_id}.log"
     try:
@@ -5016,7 +4960,6 @@ def _monitor_loop() -> None:
 
 _monitor_thread = threading.Thread(target=_monitor_loop, daemon=True,
                                    name="channel-monitor")
-_monitor_thread.start()
 
 
 @app.get("/api/monitors", response_model=list[MonitorOut])
@@ -5473,18 +5416,126 @@ def delete_live_session(session_id: str) -> None:
     shutil.rmtree(session.get("live_dir") or "", ignore_errors=True)
 
 
+def _validate_state(data):
+    """Check the actual API models before committing an import or running recovery."""
+    models = {"jobs": JobOut, "clients": ClientOut, "monitors": MonitorOut,
+              "live_sessions": LiveSessionOut}
+    for name, model in models.items():
+        for key, row in data[name].items():
+            try:
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", key) or row["id"] != key:
+                    raise ValueError("record ID mismatch")
+                if name == "jobs":
+                    if row["status"] not in ("queued", "running", "awaiting_selection", "done", "failed"):
+                        raise ValueError("unknown job status")
+                    if row["source_type"] not in ("upload", "youtube"):
+                        raise ValueError("unknown source type")
+                    opts = row["options"]
+                    opts.setdefault("selection_mode", "auto")
+                    opts.setdefault("model", "medium")
+                    opts.setdefault("num_clips", 7)
+                    if int(row.get("restart_count") or 0) < 0:
+                        raise ValueError("invalid restart count")
+                    ids = set()
+                    for clip in row.get("clips", []):
+                        cid = clip["clip_id"]
+                        if cid in ids or not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
+                            raise ValueError("invalid or duplicate clip ID")
+                        ids.add(cid)
+                        for field in ("publish", "approval", "trim", "ai_text"):
+                            if clip.get(field) is None:
+                                clip.pop(field, None)
+                        for platform, state in clip.get("publish", {}).items():
+                            if platform not in PUBLISH_PLATFORMS or state["status"] not in (
+                                    "published", "publishing", "failed", "not_started", "not_configured"):
+                                raise ValueError("invalid publish state")
+                            # A legacy error alone cannot prove that no post was made.
+                            if state["status"] == "failed":
+                                state.setdefault("retry_confirmation_required", True)
+                elif name == "monitors" and row["mode"] not in ("auto", "notify"):
+                    raise ValueError("unknown monitor mode")
+                elif name == "live_sessions" and row["status"] not in (
+                        "recording", "processing", "done", "stopped", "failed"):
+                    raise ValueError("unknown live session status")
+                if name in ("jobs", "monitors") and row.get("client_id") and row["client_id"] not in data["clients"]:
+                    raise ValueError("missing client reference")
+                model.model_validate(row)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise ValueError(f"Invalid {name} record {key}: {exc}") from exc
+
+
+state_store.migrate([JOBS_FILE, CLIENTS_FILE, MONITORS_FILE, LIVE_FILE], _validate_state)
+
+# On API restart, jobs left mid-flight can never finish (their subprocess is
+# gone) — mark them failed so the UI doesn't spin forever. Queued jobs are
+# re-queued. One exception: a review-mode job whose pipeline already wrote
+# candidates.json needs no subprocess to pause for the user's pick, so it is
+# recovered into awaiting_selection below instead of failed. The same
+# recovery covers review jobs that FAILED during selection rendering but
+# still hold candidates + source snapshot + transcript: they return to
+# awaiting_selection so the user can re-pick without starting from zero.
+_recover_review_ids: list = []
+with _store_lock:
+    _jobs = _load_jobs()
+    _changed = False
+    for _job in _jobs.values():
+        if _is_recoverable_review_job(_job):
+            _recover_review_ids.append(_job["id"])
+        elif _job["status"] == "running":
+            # Factory P0 crash recovery: a job interrupted by a
+            # backend restart is re-queued ONCE (restart_count guards
+            # against a crash loop); a second interruption fails it
+            # loudly instead of spinning forever.
+            if _restart_requeue_allowed(_job):
+                _job.update(status="queued", step=None, error=None,
+                            restart_count=int(_job.get("restart_count") or 0) + 1)
+                _job_queue.put(_job["id"])
+            else:
+                _job.update(status="failed", step=None,
+                            error="Backend restarted while the job was running.")
+            _changed = True
+        elif _job["status"] == "queued":
+            _job_queue.put(_job["id"])
+        # Series 5: a scene-tagging pass left mid-flight by the restart
+        # can never finish either. (awaiting_selection jobs are NOT
+        # touched — waiting for the user is their correct state.)
+        if _job.get("ai_status") == "generating":
+            _job["ai_status"] = "failed"
+            _changed = True
+        # A publish left mid-flight by the restart can never finish either.
+        for _clip in _job.get("clips", []):
+            for _state in (_clip.get("publish") or {}).values():
+                if _state.get("status") == "publishing":
+                    _state.update(status="failed",
+                                  error="Upload outcome unknown after restart. Check the platform before retrying.",
+                                  retry_confirmation_required=True)
+                    _changed = True
+            # Same for the Series 2 background operations.
+            _ai = _clip.get("ai_text") or {}
+            if _ai.get("status") == "generating":
+                _ai.update(status="failed",
+                           error="Backend restarted during generation.")
+                _changed = True
+            _trim = _clip.get("trim") or {}
+            if _trim.get("status") == "rendering":
+                _trim.update(status="failed",
+                             error="Backend restarted during the re-render.")
+                _changed = True
+    if _changed:
+        _save_jobs(_jobs)
+
 # On API restart a live session's recorder/chunker are gone — the session
 # can never advance again, so mark it failed instead of spinning forever.
 with _live_lock:
-    _sessions = _load_live_sessions()
+    _live_records = _load_live_sessions()
     _live_changed = False
-    for _session in _sessions.values():
+    for _session in _live_records.values():
         if _session["status"] in ("recording", "processing"):
             _session.update(status="failed",
                             error="Backend restarted while the session was live.")
             _live_changed = True
     if _live_changed:
-        _save_live_sessions(_sessions)
+        _save_live_sessions(_live_records)
 
 
 # ── Built frontend (Series 4, Docker single-container mode) ─────────────────
@@ -5500,6 +5551,8 @@ if _FRONTEND_DIST.is_dir():
 
 
 # ── Review-job recovery (started last, after every def exists) ─────────────
+_dispatcher.start()
+_monitor_thread.start()
 if _recover_review_ids:
     threading.Thread(target=_recover_stuck_review_jobs,
                      args=(_recover_review_ids,), daemon=True,
