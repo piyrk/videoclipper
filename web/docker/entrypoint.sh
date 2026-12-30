@@ -30,7 +30,9 @@ for f in youtube_token.json instagram_session.json; do
     ln -sf "$cache/$f" "/app/$f"
   elif [ "$f" = instagram_session.json ] && [ -f /auth/instagram_config.json ]; then
     # A fresh username/password login can create the first session.
-    ln -sf "$cache/$f" "/app/$f"
+    # A rotated configuration must never reuse a different account's login.
+    account=$(sha256sum /auth/instagram_config.json | cut -d ' ' -f 1)
+    ln -sf "$cache/session-$account.json" "/app/$f"
   else
     rm -f "/app/$f"
   fi

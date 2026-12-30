@@ -3640,8 +3640,10 @@ def _set_clip_approval(job_id: str, clip_ids: list, decision: str) -> Optional[d
             clip = by_id[cid]
             if decision == "approved" and (clip.get("trim") or {}).get("status") == "rendering":
                 raise HTTPException(409, "Wait for trimming to finish before approving.")
-            if _unresolved(clip):
+            if "publishing" in _clip_publish_statuses(clip):
                 raise HTTPException(409, "Cannot change approval during an upload.")
+            if _unresolved(clip) and decision != "approved":
+                raise HTTPException(409, "Resolve the outstanding upload before changing approval.")
         state = {"status": decision,
                  "decided_at": time.time() if decision != "pending" else None}
         for cid in clip_ids:
@@ -4538,8 +4540,10 @@ def _new_job(source_type: str, source: str, options: dict,
     return job
 
 
-def _register_job(*args, **kwargs) -> dict:
-    job = _new_job(*args, **kwargs)
+def _register_job(source_type: str, source: str, options: dict,
+                  source_path: Optional[str] = None, origin: Optional[dict] = None,
+                  client_id: Optional[str] = None) -> dict:
+    job = _new_job(source_type, source, options, source_path, origin, client_id)
     job_id = job["id"]
     with _store_lock:
         jobs = _load_jobs()
@@ -5466,6 +5470,18 @@ def delete_live_session(session_id: str) -> None:
     shutil.rmtree(session.get("live_dir") or "", ignore_errors=True)
 
 
+def _legacy_youtube(value, channel=False):
+    """Upgrade old HTTP links only through the same strict YouTube allowlist."""
+    value = re.sub(r"^http://", "https://", value.strip(), flags=re.IGNORECASE)
+    try:
+        if channel:
+            _channel_feed_url(value)
+            return value
+        return _validated_youtube_url(value)
+    except HTTPException as exc:
+        raise ValueError("unsupported YouTube URL, correct the link before recovery") from exc
+
+
 def _validate_state(data):
     """Check the actual API models before committing an import or running recovery."""
     models = {"jobs": JobOut, "clients": ClientOut, "monitors": MonitorOut,
@@ -5480,6 +5496,10 @@ def _validate_state(data):
                         raise ValueError("unknown job status")
                     if row["source_type"] not in ("upload", "youtube"):
                         raise ValueError("unknown source type")
+                    if row["source_type"] == "youtube" and row["status"] in ("queued", "running"):
+                        row["source"] = _legacy_youtube(row["source"])
+                    if row.get("source_path") is not None and not isinstance(row["source_path"], str):
+                        raise ValueError("invalid source path")
                     opts = row["options"]
                     opts.setdefault("selection_mode", "auto")
                     opts.setdefault("model", "medium")
@@ -5495,6 +5515,8 @@ def _validate_state(data):
                         for field in ("publish", "approval", "trim", "ai_text"):
                             if clip.get(field) is None:
                                 clip.pop(field, None)
+                        if _clip_approval_status(clip) not in ("approved", "rejected", "pending"):
+                            raise ValueError("invalid approval status")
                         for platform, state in clip.get("publish", {}).items():
                             if platform not in PUBLISH_PLATFORMS or state["status"] not in (
                                     "published", "publishing", "failed", "not_started", "not_configured"):
@@ -5505,8 +5527,11 @@ def _validate_state(data):
                             if state.get("retry_confirmation_required") or state["status"] == "publishing":
                                 if not state.get("attempt_id"):
                                     state["attempt_id"] = uuid.uuid4().hex
-                elif name == "monitors" and row["mode"] not in ("auto", "notify"):
-                    raise ValueError("unknown monitor mode")
+                elif name == "monitors":
+                    if row["mode"] not in ("auto", "notify"):
+                        raise ValueError("unknown monitor mode")
+                    if row.get("enabled"):
+                        row["channel_input"] = _legacy_youtube(row["channel_input"], channel=True)
                 elif name == "live_sessions" and row["status"] not in (
                         "recording", "processing", "done", "stopped", "failed"):
                     raise ValueError("unknown live session status")
@@ -5531,6 +5556,7 @@ _recover_review_ids: list = []
 with _store_lock:
     _jobs = _load_jobs()
     _changed = False
+    _recovered_uploads = []
     for _job in _jobs.values():
         if _is_recoverable_review_job(_job):
             _recover_review_ids.append(_job["id"])
@@ -5557,11 +5583,12 @@ with _store_lock:
             _changed = True
         # A publish left mid-flight by the restart can never finish either.
         for _clip in _job.get("clips", []):
-            for _state in (_clip.get("publish") or {}).values():
+            for _platform, _state in (_clip.get("publish") or {}).items():
                 if _state.get("status") == "publishing":
                     _state.update(status="failed",
                                   error="Upload outcome unknown after restart. Check the platform before retrying.",
                                   retry_confirmation_required=True)
+                    _recovered_uploads.append((_job["id"], _clip["clip_id"], _platform, _state))
                     _changed = True
             # Same for the Series 2 background operations.
             _ai = _clip.get("ai_text") or {}
@@ -5575,7 +5602,7 @@ with _store_lock:
                              error="Backend restarted during the re-render.")
                 _changed = True
     if _changed:
-        _save_jobs(_jobs)
+        state_store.save_many({JOBS_FILE: _jobs}, _recovered_uploads)
 
 # On API restart a live session's recorder/chunker are gone — the session
 # can never advance again, so mark it failed instead of spinning forever.

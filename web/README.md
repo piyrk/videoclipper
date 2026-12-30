@@ -125,9 +125,8 @@ everything works as before. Deleting a job removes its workspace too.
 ## Publishing (Series 1)
 
 Each clip card in the UI has **Publish: YouTube** and **Publish: Instagram**
-buttons. The backend runs the pipeline's *existing* uploader CLIs
-(`pipeline/uploader.py`, `pipeline/instagram_uploader.py`) as subprocesses —
-no new upload code. The clip's hook title becomes the title/caption, plus a
+buttons. The backend runs `pipeline/web_publish.py` to obtain a structured
+receipt from the existing uploaders. Web requests never stage CLI queue items. The clip's hook title becomes the title/caption, plus a
 default hashtag line (`#Shorts #Viral #Trending`); YouTube uploads are
 `private` (the uploader's own default). Publishing runs in a background
 thread; the per-clip state (`not_started` / `not_configured` / `publishing`
@@ -140,13 +139,10 @@ Setup is detected *before* anything runs — an unconfigured platform shows
 - **YouTube** needs both files in the repo root: `client_secrets.json`
   (Google Cloud OAuth client) **and** `youtube_token.json`. Get the token
   by running `python pipeline/youtube_auth.py` once (browser sign-in).
-  Without the token the uploader would try an interactive OAuth flow
-  inside a subprocess, which can never complete.
-- **Instagram** needs any one of, in the repo root: `instagram_session.json`
-  (cached login), `instagram_config.json` (username + password — copy
-  `instagram_config.template.json`), or `instagram_graph.json` (official
-  Graph API path; see the uploader's docstring for its extra requirement
-  of a public video URL).
+  The web worker never starts interactive OAuth.
+- **Instagram** needs a cached `instagram_session.json` or an
+  `instagram_config.json` with credentials. Graph API publishing remains
+  a separate CLI option.
 
 ## AI text, thumbnails, caption styles, trim (Series 2)
 
@@ -281,8 +277,9 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 Authenticated sessions use an HttpOnly, SameSite=Lax cookie with a seven-day
 lifetime. For HTTPS deployments set `CLIPPER_SECURE_COOKIE=1` and
 `CLIPPER_PUBLIC_ORIGIN=https://your-host.example`. Run behind a TLS reverse
-proxy. Cross-origin writes are rejected; only configured origins and the
-localhost frontend are accepted. Do not expose the app directly to the
+proxy. The configured browser origin applies to CORS and writes.
+The localhost development origins are available only without a public origin
+or mandatory authentication. Prefer a single HTTPS site for cookie support. Do not expose the app directly to the
 internet: use an outbound network policy that blocks private/link-local and
 metadata IPs, restrict downloads to permitted public service endpoints, and
 configure request-size/rate limits at the proxy. This is a single-admin
@@ -296,17 +293,21 @@ production; it is reserved for isolated synthetic tests.
   review renders and trim renders share the same scheduler. Queued jobs no
   longer create a thread each. Running/paused jobs may still occupy a slot.
 - Jobs, monitors, clients and live sessions use transactional SQLite
-  (`data/state.sqlite3`). Existing JSON files are imported once per collection
-  and left untouched as backups. Stop the backend before backing up or
-  restoring the database (or use SQLite's backup API). A damaged legacy
-  file fails loudly rather than overwriting data with an empty store.
-  Feedback remains append-only JSONL. The original JSON files are no
-  longer authoritative once migrated.
-- Publishing reserves the platform/clip state atomically; duplicate clicks
-  and attempts to publish an already published clip return existing state.
-  Upload timeout/restart can leave an uncertain outcome; check the platform
-  before explicitly confirming a retry. Trimming is blocked during publishing,
-  and approval is invalidated by edits to the media.
+  (`data/state.sqlite3`). All four collections are validated together before
+  recovery. SQLite takes precedence for collections already imported. Feedback
+  remains in JSONL. Treat the original JSON as a frozen backup.
+- Each publish reserves one attempt per clip and platform. A missing receipt
+  after launch requires manual verification, including after a restart.
+  Use Job Detail or Publish Queue to record the existing YouTube video ID or
+  Instagram reel code. Only confirm a retry after verifying absence and checking
+  that no prior uploader is still running. API clients must send the latest
+  `attempt_id` plus either `existing_provider_id` or `confirm_retry_unknown: true`.
+  Stale confirmations return 409. Keep CLI queue processors and standalone
+  uploads stopped during web publishing because they share credential and
+  history files. SQLite retains publish events after intentional job deletion.
+- Active or unresolved uploads block job deletion. Bulk cleanup skips them.
+  Published clips are immutable. Create a new job to edit and approve a new
+  version. Approval resets on trims of unpublished media.
 - The web API accepts HTTPS YouTube video URLs, channel feeds/handles for
   monitors, and local video uploads. Local filesystem live input is enabled
   only in isolated tests. URLs are normalized to a supported YouTube path;
@@ -323,6 +324,30 @@ production; it is reserved for isolated synthetic tests.
 - Offline regression checks: `python web/backend/test_reliability.py`.
   The synthetic end-to-end suite is `python web/backend/smoke_test.py`;
   neither verifies real publishing, credentials or CUDA hardware.
+
+### Upgrade and rollback
+
+1. Pause monitors, drain jobs, stop live recording and reconcile uploads.
+   Stop the API and all writers. Record the deployed revision, image, absolute
+   paths and Docker volume. Back up the entire data directory or volume, all
+   SQLite sidecars, configuration, credentials and `final_clips/` history and queues.
+   Before pulling, save any locally modified `clients.json`, `monitors.json`
+   and `live_sessions.json` outside the checkout. The empty Git placeholders
+   have been retired. Restore your actual JSON files before the first launch.
+2. Restore a separate copy with network access disabled. Check the four legacy
+   JSON files and any existing SQLite state. Correct invalid records in their
+   authoritative store after backing them up. Only allowlisted HTTP YouTube
+   links are converted to HTTPS during active-job or enabled-monitor recovery.
+3. Start one process on the copy. Check `PRAGMA integrity_check`, record IDs,
+   counts, client links, approvals, pending videos, media and publishing receipts.
+   Restart and compare again. Rehearse the restore before upgrading the original.
+4. Use one worker and keep integrations disconnected until access, queued work
+   and a test render are verified. Configure a password before starting Docker.
+5. On failure, stop all writers, preserve a second full snapshot and restore
+   the previous build and pre-upgrade backup together. Keep loopback and login
+   protection enabled. If new writes occurred, reconcile new media, records
+   and actual provider posts first. Never discard SQLite to force JSON import.
+   Do not delete the Docker volume.
 
 ## Docker (Series 4)
 
@@ -345,7 +370,10 @@ docker compose up --build
   `instagram_config.json`, `instagram_session.json`,
   `instagram_graph.json`, `cookies.txt`) are **not** baked into the
   image: drop them into `web/docker/auth/` and the entrypoint links
-  them into place at startup.
+  them into place at startup. The read-only mount seeds refreshable tokens
+  in the private `data/.auth/` cache. Changing a seed replaces its cached copy.
+  Protect backups of this directory and clear cached credentials when retiring
+  accounts. The image requires a password even without Compose.
 - **CPU by default.** Transcription auto-falls back to CPU (int8) when
   no CUDA libraries are present, so the plain image works anywhere.
   GPU is optional and not wired into the compose file — it would need
@@ -772,12 +800,11 @@ before.
   logins — clients are organising labels, not users.
 - **Polling, not push.** The UI refreshes job status every 3 s while a job is
   active; no websockets/SSE yet.
-- **Local disk storage.** Uploads, outputs and the JSON stores live under
-  `web/backend/data/` — no database, no object storage, no cleanup schedule.
-- **Upload cap** of 4 GiB per file.
-- Deleting a job removes its rendered clips **and its private workspace**
-  (including its copy of the download). The uploaded original in
-  `data/uploads/` is never deleted, matching Pack A cleanup rules.
+- **Local disk storage.** Uploads, outputs and SQLite live in
+  `web/backend/data/`. The per-file cap is 8 GiB.
+- Deleting a job removes rendered clips and its private workspace. The
+  original upload is retained by default. Removal requires explicit consent
+  and a verified, unshared upload path.
 - **Publishing needs your own account setup** (files listed above) — the
   web layer adds no credentials of its own. Upload text is the AI text
   when generated/edited, otherwise the hook title + default hashtags.

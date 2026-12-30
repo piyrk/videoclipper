@@ -1,5 +1,8 @@
 """Offline regression checks for security, persistence and concurrency."""
+import json
 import os
+import sqlite3
+import subprocess
 import shutil
 import tempfile
 import time
@@ -22,6 +25,8 @@ sys.path.insert(0, str(backend_dir))
 os.environ["CLIPPER_MIN_FREE_BYTES"] = "0"
 os.environ.pop("CLIPPER_ADMIN_PASSWORD", None)
 os.environ.pop("CLIPPER_REQUIRE_AUTH", None)
+os.environ.pop("CLIPPER_PUBLIC_ORIGIN", None)
+os.environ.pop("CLIPPER_SECURE_COOKIE", None)
 os.environ.pop("CLIPPER_TEST_MODE", None)
 import app as backend
 import state_store
@@ -138,6 +143,186 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(self.client.delete("/api/jobs/111111111111?delete_source=true").status_code, 204)
         self.assertFalse(retained.exists())
         fresh.unlink()
+
+    def test_all_collections_migrate_or_none_do(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / (name + ".json") for name in
+                     ("jobs", "clients", "monitors", "live_sessions")]
+            job = fixture("old")
+            job["clips"][0]["publish"] = {"youtube": {"status": "failed"}}
+            original = json.dumps({"old": job})
+            paths[0].write_text(original)
+            for path in paths:
+                path.write_text('{"bad":{}}')
+                with self.assertRaises(ValueError):
+                    state_store.migrate(paths, backend._validate_state)
+                with sqlite3.connect(Path(tmp) / "state.sqlite3") as db:
+                    self.assertEqual(db.execute("SELECT * FROM namespaces").fetchall(), [])
+                path.write_text(original if path == paths[0] else "{}")
+            real_write = state_store._write
+            def interrupted(db, path, rows):
+                real_write(db, path, rows)
+                if path == paths[2]:
+                    raise sqlite3.OperationalError("interrupted")
+            with patch.object(state_store, "_write", side_effect=interrupted):
+                with self.assertRaises(sqlite3.OperationalError):
+                    state_store.migrate(paths, backend._validate_state)
+            with sqlite3.connect(Path(tmp) / "state.sqlite3") as db:
+                self.assertEqual(db.execute("SELECT * FROM namespaces").fetchall(), [])
+            state_store.migrate(paths, backend._validate_state)
+            self.assertEqual(paths[0].read_text(), original)
+            stored = state_store.load(paths[0])
+            st = stored["old"]["clips"][0]["publish"]["youtube"]
+            self.assertTrue(st["retry_confirmation_required"] and st["attempt_id"])
+            paths[0].write_text("{}")
+            state_store.migrate(paths, backend._validate_state)
+            self.assertEqual(state_store.load(paths[0]), stored)
+
+    def test_partial_migration_preserves_sqlite_and_upgrades_safe_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / (name + ".json") for name in
+                     ("jobs", "clients", "monitors", "live_sessions")]
+            job = fixture("old")
+            job.update(status="queued", source_type="youtube", source="http://youtu.be/abcdefghijk")
+            state_store.save(paths[0], {"old": job})
+            paths[0].write_text("{}")
+            paths[1].write_text('{"client":{"id":"client","name":"Name","created_at":1}}')
+            state_store.migrate(paths, backend._validate_state)
+            self.assertEqual(state_store.load(paths[0])["old"]["source"],
+                             "https://www.youtube.com/watch?v=abcdefghijk")
+            self.assertIn("client", state_store.load(paths[1]))
+            with self.assertRaises(ValueError):
+                backend._legacy_youtube("http://example.test/abcdefghijk")
+
+    def test_restart_recovery_and_origin_with_real_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for file in backend_dir.glob("*.py"):
+                shutil.copy2(file, directory)
+            data = directory / "data"
+            data.mkdir()
+            job = fixture("old")
+            job["clips"][0]["publish"] = {"youtube": {"status": "publishing"}}
+            (data / "jobs.json").write_text(json.dumps({"old": job}))
+            live = {"id": "live", "status": "recording", "window_minutes": 5,
+                    "num_clips_per_window": 1, "created_at": time.time()}
+            (data / "live_sessions.json").write_text(json.dumps({"live": live}))
+            script = """
+import app
+from fastapi.testclient import TestClient
+assert not app._sessions
+assert app._get_live_session("live")["status"] == "failed"
+state = app._get_job("old")["clips"][0]["publish"]["youtube"]
+assert state["status"] == "failed" and state["retry_confirmation_required"]
+with TestClient(app.app, base_url="https://api.example.test") as client:
+    headers = {"Origin":"https://ui.example.test","Access-Control-Request-Method":"POST",
+               "Access-Control-Request-Headers":"content-type"}
+    assert client.options("/api/auth/login", headers=headers).status_code == 200
+    assert client.post("/api/auth/login", headers=headers, json={"password":"tést-pass"}).status_code == 200
+    assert client.get("/api/jobs").status_code == 200
+    headers["Origin"] = "https://other.example.test"
+    assert client.options("/api/auth/login", headers=headers).status_code == 400
+    assert client.post("/api/auth/logout", headers=headers).status_code == 403
+"""
+            env = dict(os.environ, CLIPPER_ADMIN_PASSWORD="tést-pass",
+                       CLIPPER_PUBLIC_ORIGIN="https://ui.example.test", CLIPPER_SECURE_COOKIE="1")
+            for _ in range(2):
+                subprocess.run([sys.executable, "-c", script], cwd=directory,
+                               env=env, timeout=20, check=True)
+
+    def test_unknown_outcome_is_protected_and_reconcilable(self):
+        jid = "uncertain"
+        job = fixture(jid)
+        out = backend.OUTPUTS_DIR / jid
+        out.mkdir(exist_ok=True)
+        (out / "clip.mp4").write_bytes(b"fixture")
+        url = f"/api/jobs/{jid}/clips/1/publish"
+        for code, output in [(1, "Title https://youtube.com/shorts/abcdefghijk"),
+                             (0, "connection lost"), (0, '{"status":"unknown"}')]:
+            job["clips"][0]["publish"] = {"youtube": {"status": "publishing", "attempt_id": "a"}}
+            self.store(job)
+            self.assertEqual(self.client.delete(f"/api/jobs/{jid}").status_code, 409)
+            with patch.object(backend, "_run_registered",
+                              return_value=subprocess.CompletedProcess([], code, output, "")):
+                backend._run_publish(jid, "1", "youtube", "a")
+            st = backend._get_job(jid)["clips"][0]["publish"]["youtube"]
+            self.assertEqual(st["status"], "failed")
+            self.assertTrue(st["retry_confirmation_required"])
+            self.assertEqual(self.client.post(url, json={"platform": "youtube"}).status_code, 409)
+            self.assertEqual(self.client.post(f"/api/jobs/{jid}/clips/reject-delete-all").json()["deleted"], 0)
+            self.assertEqual(self.client.delete(f"/api/jobs/{jid}").status_code, 409)
+        with patch.object(backend, "_run_publish") as worker:
+            result = self.client.post(url, json={"platform": "youtube",
+                "existing_provider_id": "abcdefghijk", "attempt_id": "a"})
+            self.assertEqual(result.json()["clips"][0]["publish"]["youtube"]["status"], "published")
+            self.assertEqual(self.client.post(url, json={"platform": "youtube"}).status_code, 202)
+            worker.assert_not_called()
+        self.assertEqual(self.client.post(f"/api/jobs/{jid}/clips/1/trim",
+            json={"start_delta": 1, "end_delta": 0}).status_code, 409)
+        self.assertEqual(self.client.delete(f"/api/jobs/{jid}").status_code, 204)
+        with sqlite3.connect(backend.DATA_DIR / "state.sqlite3") as db:
+            rows = db.execute("SELECT payload FROM publish_events WHERE job_id=?", (jid,))
+            self.assertTrue(any(json.loads(r[0]).get("provider_id") == "abcdefghijk" for r in rows))
+
+    def test_thumbnail_update_preserves_reservation(self):
+        job = fixture("thumb")
+        self.store(job)
+        def during_render(*args, **kwargs):
+            backend._update_clip("thumb", "1", publish={"youtube": {"status": "publishing"}})
+            return "thumb.jpg"
+        with patch.object(backend, "_make_thumbnail", side_effect=during_render):
+            backend._generate_thumbnails("thumb")
+        clip = backend._get_job("thumb")["clips"][0]
+        self.assertEqual(clip["thumbnail_file"], "thumb.jpg")
+        self.assertEqual(clip["publish"]["youtube"]["status"], "publishing")
+
+    def test_monitor_pending_claim(self):
+        vid = "abcdefghijk"
+        monitor = {"id": "mon", "channel_input": "@channel",
+                   "pending_videos": [{"video_id": vid, "url": "https://youtu.be/" + vid}]}
+        backend._save_monitors({"mon": monitor})
+        try:
+            with patch.object(backend._job_queue, "put") as put:
+                with ThreadPoolExecutor(4) as pool:
+                    responses = list(pool.map(lambda _: self.client.post(
+                        f"/api/monitors/mon/clip-pending/{vid}").status_code, range(4)))
+                self.assertEqual(sorted(responses), [202, 404, 404, 404])
+                self.assertEqual(len(backend._load_jobs()), 1)
+                self.assertEqual(backend._get_monitor("mon")["seen_video_ids"], [vid])
+                put.assert_called_once()
+        finally:
+            backend._save_monitors({})
+
+    def test_dispatcher_recovers_from_store_error(self):
+        import threading
+        ran = threading.Event()
+        self.store(fixture("retry"))
+        original = backend._get_job
+        failed = False
+        def lookup(jid):
+            nonlocal failed
+            if jid == "retry" and not failed:
+                failed = True
+                raise sqlite3.OperationalError("database locked")
+            return original(jid)
+        with patch.object(backend, "_get_job", side_effect=lookup), patch.object(backend.traceback, "print_exc"):
+            backend._schedule_render("retry", lambda jid: ran.set())
+            self.assertTrue(ran.wait(4))
+        self.assertTrue(failed and backend._dispatcher.is_alive())
+
+    def test_cleanup_preserves_shared_and_renamed_files(self):
+        path = backend.UPLOADS_DIR / "aaaabbbbcccc_shared.mp4"
+        path.write_bytes(b"fixture")
+        os.utime(path, (1, 1))
+        for jid in ("aaaabbbbcccc", "other"):
+            job = fixture(jid)
+            job["source_path"] = str(path)
+            self.store(job)
+        self.assertEqual(self.client.delete("/api/jobs/aaaabbbbcccc?delete_source=true").status_code, 204)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.client.post("/api/storage/prune").json()["deleted"], 0)
+        self.assertTrue(path.exists())
+        path.unlink()
 
     def test_scheduler_bounds_waiting_threads(self):
         import threading
