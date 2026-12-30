@@ -87,8 +87,33 @@ _instance_lock = state_store.claim_instance(DATA_DIR)
 def _flag(name: str) -> bool:
     return os.getenv(name, "").lower() in ("1", "true", "yes", "on")
 
-if _flag("CLIPPER_REQUIRE_AUTH") and not os.getenv("CLIPPER_ADMIN_PASSWORD", "").strip():
-    raise RuntimeError("CLIPPER_REQUIRE_AUTH requires CLIPPER_ADMIN_PASSWORD")
+def _browser_origins():
+    public = os.getenv("CLIPPER_PUBLIC_ORIGIN", "").strip().rstrip("/")
+    password = os.getenv("CLIPPER_ADMIN_PASSWORD", "")
+    if (_flag("CLIPPER_REQUIRE_AUTH") or public or password) and not password.strip():
+        raise RuntimeError("Set CLIPPER_ADMIN_PASSWORD for protected or remote deployments")
+    if len(password) > 500:
+        raise RuntimeError("CLIPPER_ADMIN_PASSWORD exceeds the login limit of 500 characters")
+    if public:
+        parsed = urlsplit(public)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path or parsed.query or parsed.fragment
+                or "*" in public or any(c.isspace() for c in public)):
+            raise RuntimeError("CLIPPER_PUBLIC_ORIGIN must be one exact browser origin")
+        # Accessing port also validates its range.
+        port = parsed.port
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        default = 443 if parsed.scheme == "https" else 80
+        return [f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")]
+    if _flag("CLIPPER_REQUIRE_AUTH"):
+        return []
+    return ["http://localhost:5173", "http://127.0.0.1:5173",
+            "http://localhost:8000", "http://127.0.0.1:8000"]
+
+
+_BROWSER_ORIGINS = _browser_origins()
+
 
 def _validated_youtube_url(value: str, *, channel: bool = False) -> str:
     """Only explicit HTTPS YouTube URLs; no userinfo, ports or other hosts."""
@@ -200,6 +225,8 @@ class JobCreate(BaseModel):
 class PublishRequest(BaseModel):
     platform: str = Field(pattern="^(youtube|instagram)$")
     confirm_retry_unknown: bool = False
+    attempt_id: Optional[str] = None
+    existing_provider_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class AiTextState(BaseModel):
@@ -237,6 +264,8 @@ class PublishState(BaseModel):
     message: Optional[str] = None  # setup hint when status == "not_configured"
     published_at: Optional[float] = None
     retry_confirmation_required: bool = False
+    attempt_id: Optional[str] = None
+    provider_id: Optional[str] = None
 
 
 class ApprovalState(BaseModel):
@@ -645,7 +674,8 @@ def _notify_job_finished(job: dict) -> None:
 
 
 # ── Job store (JSON file + lock) ─────────────────────────────────────────────
-_store_lock = threading.Lock()
+# One order for compound operations spanning clients, monitors and jobs.
+_store_lock = threading.RLock()
 
 
 def _load_jobs() -> dict[str, dict]:
@@ -677,7 +707,7 @@ def _get_job(job_id: str) -> Optional[dict]:
 # work this is — with per-client defaults for the caption look. It is NOT
 # an account: no client logins, no registration. Jobs and monitors carry
 # a nullable client_id; null means personal / unassigned.
-_clients_lock = threading.Lock()
+_clients_lock = _store_lock
 
 
 class ClientCreate(BaseModel):
@@ -944,10 +974,13 @@ def _schedule_render(job_id: str, target, *args) -> None:
     _job_queue.put((job_id, target, args))
 
 
+_dispatch_failures = 0
+
+
 def _dispatcher_loop() -> None:
     """Allocate a slot BEFORE creating a worker thread. Paused queued jobs
     are rotated rather than consuming a worker or spawning waiting threads."""
-    global _pool_active
+    global _pool_active, _dispatch_failures
     while True:
         with _pool_cond:
             while _pool_active >= _pool_limit:
@@ -975,6 +1008,14 @@ def _dispatcher_loop() -> None:
                     _pool_active -= 1
                     _pool_cond.notify_all()
                 raise
+            _dispatch_failures = 0
+        except Exception:
+            # Lookup and thread creation occur before work starts. Preserve
+            # the original item and give other queued work a chance to run.
+            traceback.print_exc()
+            _dispatch_failures += 1
+            _job_queue.put(item)
+            time.sleep(min(2.0, 0.05 * 2 ** min(_dispatch_failures, 6)))
         finally:
             _job_queue.task_done()
 
@@ -1737,7 +1778,6 @@ def _generate_thumbnails(job_id: str) -> None:
         return
     clips = job.get("clips") or []
     opts = job.get("options") or {}
-    changed = False
     for clip in clips:
         name = _make_thumbnail(
             job_id, clip,
@@ -1746,10 +1786,8 @@ def _generate_thumbnails(job_id: str) -> None:
             emoji=bool(opts.get("caption_emphasis")
                        and opts.get("caption_emoji")))
         if name and clip.get("thumbnail_file") != name:
-            clip["thumbnail_file"] = name
-            changed = True
-    if changed:
-        _update_job(job_id, clips=clips)
+            # Never replace a whole clip list captured before FFmpeg ran.
+            _update_clip(job_id, clip["clip_id"], thumbnail_file=name)
 
 
 def _interactive_args(opts: dict) -> list:
@@ -2942,80 +2980,15 @@ def _record_performance(job_id: str, clip: dict, stats: dict) -> None:
 
 _dispatcher = threading.Thread(target=_dispatcher_loop, daemon=True,
                                name="pipeline-dispatcher")
-_dispatcher.start()
 
 def _restart_requeue_allowed(job: dict) -> bool:
     """Factory P0: a restart-interrupted job may be re-queued once."""
     return int(job.get("restart_count") or 0) < 1
 
 
-# On API restart, jobs left mid-flight can never finish (their subprocess is
-# gone) — mark them failed so the UI doesn't spin forever. Queued jobs are
-# re-queued. One exception: a review-mode job whose pipeline already wrote
-# candidates.json needs no subprocess to pause for the user's pick, so it is
-# recovered into awaiting_selection below instead of failed. The same
-# recovery covers review jobs that FAILED during selection rendering but
-# still hold candidates + source snapshot + transcript: they return to
-# awaiting_selection so the user can re-pick without starting from zero.
-_recover_review_ids: list = []
-with _store_lock:
-    _jobs = _load_jobs()
-    _changed = False
-    for _job in _jobs.values():
-        if _is_recoverable_review_job(_job):
-            _recover_review_ids.append(_job["id"])
-        elif _job["status"] == "running":
-            # Factory P0 crash recovery: a job interrupted by a
-            # backend restart is re-queued ONCE (restart_count guards
-            # against a crash loop); a second interruption fails it
-            # loudly instead of spinning forever.
-            if _restart_requeue_allowed(_job):
-                _job.update(status="queued", step=None, error=None,
-                            restart_count=int(_job.get("restart_count") or 0) + 1)
-                _job_queue.put(_job["id"])
-            else:
-                _job.update(status="failed", step=None,
-                            error="Backend restarted while the job was running.")
-            _changed = True
-        elif _job["status"] == "queued":
-            _job_queue.put(_job["id"])
-        # Series 5: a scene-tagging pass left mid-flight by the restart
-        # can never finish either. (awaiting_selection jobs are NOT
-        # touched — waiting for the user is their correct state.)
-        if _job.get("ai_status") == "generating":
-            _job["ai_status"] = "failed"
-            _changed = True
-        # A publish left mid-flight by the restart can never finish either.
-        for _clip in _job.get("clips", []):
-            for _state in (_clip.get("publish") or {}).values():
-                if _state.get("status") == "publishing":
-                    _state.update(status="failed",
-                                  error="Upload outcome unknown after restart. Check the platform before retrying.",
-                                  retry_confirmation_required=True)
-                    _changed = True
-            # Same for the Series 2 background operations.
-            _ai = _clip.get("ai_text") or {}
-            if _ai.get("status") == "generating":
-                _ai.update(status="failed",
-                           error="Backend restarted during generation.")
-                _changed = True
-            _trim = _clip.get("trim") or {}
-            if _trim.get("status") == "rendering":
-                _trim.update(status="failed",
-                             error="Backend restarted during the re-render.")
-                _changed = True
-    if _changed:
-        _save_jobs(_jobs)
-
-# NOTE: the recovery thread is started at the very END of this module.
-# Starting it here races module import: _enter_review uses helpers
-# defined further down (e.g. _clip_transcript_excerpt), which do not
-# exist yet while this top-level block runs -> NameError on recovery.
-
 # ── Optional admin login (Series 4) ──────────────────────────────────────────
 # ONE gate for the whole app, active ONLY when CLIPPER_ADMIN_PASSWORD is
-# set in the backend's environment. Unset → no auth anywhere and the app
-# behaves exactly as it always has. Sessions are random tokens in an
+# set in the environment. Without it only local requests are accepted. Sessions are random tokens in an
 # httpOnly cookie, kept server-side with a 7-day expiry. The password is
 # read from the environment per request (never stored), so rotating it
 # takes effect without a code change.
@@ -3071,23 +3044,20 @@ async def _auth_gate(request: Request, call_next):
     files (the Docker-served frontend) are NOT gated — the SPA must
     load so it can show the login screen; its API calls are what 401."""
     path = request.url.path
-    if path == "/api/health" and _auth_required() and not _session_valid(request.cookies.get(SESSION_COOKIE)):
+    local = _flag("CLIPPER_TEST_MODE") or (
+        request.client and request.client.host in ("127.0.0.1", "::1")
+        and request.url.hostname in ("localhost", "127.0.0.1", "::1"))
+    if path == "/api/health" and not (
+            _session_valid(request.cookies.get(SESSION_COOKIE)) if _auth_required() else local):
         return JSONResponse({"status": "ok"})
     if path.startswith("/api/") and path != "/api/health":
-        if not _auth_required() and not _flag("CLIPPER_TEST_MODE"):
-            if not request.client or request.client.host not in ("127.0.0.1", "::1"):
-                return JSONResponse({"detail": "Configure CLIPPER_ADMIN_PASSWORD for remote access"}, status_code=403)
-            if request.url.hostname not in ("localhost", "127.0.0.1", "::1"):
-                return JSONResponse({"detail": "Local mode requires a localhost URL"}, status_code=403)
+        if not _auth_required() and not local:
+            return JSONResponse({"detail": "Configure CLIPPER_ADMIN_PASSWORD for remote access"}, status_code=403)
         # Block browser cross-site writes. Same-origin and the explicit dev
         # origins are permitted; non-browser API clients have no Origin.
         origin = request.headers.get("origin")
         if request.method not in ("GET", "HEAD", "OPTIONS") and origin:
-            allowed = {str(request.base_url).rstrip("/"), "http://localhost:5173", "http://127.0.0.1:5173"}
-            configured = os.getenv("CLIPPER_PUBLIC_ORIGIN")
-            if configured:
-                allowed.add(configured.rstrip("/"))
-            if origin not in allowed:
+            if origin != str(request.base_url).rstrip("/") and origin not in _BROWSER_ORIGINS:
                 return JSONResponse({"detail": "Cross-origin write blocked"}, status_code=403)
     if (path.startswith("/api/") and path != "/api/health"
             and not path.startswith("/api/auth/")
@@ -3106,8 +3076,7 @@ async def _auth_gate(request: Request, call_next):
 # credentials) so the session cookie works from the Vite dev server.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
-                   "http://localhost:8000", "http://127.0.0.1:8000"],
+    allow_origins=_BROWSER_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -3189,17 +3158,26 @@ def health() -> dict:
             # Factory P0: one GPU-heavy worker by default; expose the
             # pool/queue state so the UI can show what is running.
             "workers": {"active": _pool_active, "limit": _pool_limit,
+                        "dispatcher_alive": _dispatcher.is_alive(),
+                        "dispatch_failures": _dispatch_failures,
                         "queued": _job_queue.qsize()}}
+
+
+def _referenced_uploads(jobs):
+    return {Path(job["source_path"]).resolve() for job in jobs.values()
+            if job.get("source_path")}
 
 
 def _orphan_uploads(min_days: int) -> list[Path]:
     cutoff = time.time() - min_days * 86400
     jobs = _load_jobs()
+    referenced = _referenced_uploads(jobs)
     candidates = []
     for path in UPLOADS_DIR.iterdir():
-        job_id = path.name.split("_", 1)[0]
+        job_id, separator, suffix = path.name.partition("_")
         if (re.fullmatch(r"[a-f0-9]{12}", job_id) and job_id not in jobs
-                and path.is_file() and not path.is_symlink()):
+                and separator and suffix and path.is_file() and not path.is_symlink()
+                and path.resolve() not in referenced):
             try:
                 if path.stat().st_mtime < cutoff:
                     candidates.append(path)
@@ -3319,7 +3297,7 @@ def auth_login(payload: LoginRequest, response: Response) -> AuthState:
             429, f"Too many failed attempts — try again in "
                  f"{int(blocked_until - now) + 1}s")
     expected = os.environ.get("CLIPPER_ADMIN_PASSWORD") or ""
-    if not hmac.compare_digest(payload.password, expected):
+    if not hmac.compare_digest(payload.password.encode("utf-8"), expected.encode("utf-8")):
         with _login_state_lock:
             _login_state["failures"] += 1
             if _login_state["failures"] >= 5:
@@ -3401,25 +3379,13 @@ def delete_client(client_id: str) -> None:
         clients = _load_clients()
         if clients.pop(client_id, None) is None:
             raise HTTPException(404, "Client not found")
-        _save_clients(clients)
-    with _store_lock:
         jobs = _load_jobs()
-        changed = False
-        for job in jobs.values():
-            if job.get("client_id") == client_id:
-                job["client_id"] = None
-                changed = True
-        if changed:
-            _save_jobs(jobs)
-    with _monitors_lock:
         monitors = _load_monitors()
-        changed = False
-        for monitor in monitors.values():
-            if monitor.get("client_id") == client_id:
-                monitor["client_id"] = None
-                changed = True
-        if changed:
-            _save_monitors(monitors)
+        for records in (jobs, monitors):
+            for record in records.values():
+                if record.get("client_id") == client_id:
+                    record["client_id"] = None
+        state_store.save_many({CLIENTS_FILE: clients, JOBS_FILE: jobs, MONITORS_FILE: monitors})
 
 
 @app.post("/api/jobs", response_model=JobOut, status_code=202)
@@ -3538,6 +3504,10 @@ async def create_job(request: Request) -> JobOut:
         "clips": [],
     }
     with _store_lock:
+        if client_id and not _get_client(client_id):
+            if source_path:
+                Path(source_path).unlink(missing_ok=True)
+            raise HTTPException(422, "Client has been deleted")
         jobs = _load_jobs()
         jobs[job_id] = job
         _save_jobs(jobs)
@@ -3575,8 +3545,9 @@ def get_job(job_id: str) -> JobOut:
 
 
 # ── Publishing (Series 1: one-click publish via the existing CLI uploaders) ──
-YOUTUBE_UPLOADER = REPO_ROOT / "pipeline" / "uploader.py"
-INSTAGRAM_UPLOADER = REPO_ROOT / "pipeline" / "instagram_uploader.py"
+WEB_UPLOADER = REPO_ROOT / "pipeline" / "web_publish.py"
+# Both uploader CLIs update the same history file and mutable credential caches.
+_upload_lock = threading.Lock()
 DEFAULT_HASHTAGS = "#Shorts #Viral #Trending"
 PUBLISH_TIMEOUT_SECONDS = 900
 
@@ -3587,9 +3558,7 @@ def _publish_setup(platform: str) -> tuple[bool, str]:
     YouTube needs BOTH files in the repo root: without youtube_token.json
     the uploader would launch an interactive browser OAuth flow inside a
     subprocess, which can never complete — so a missing token counts as
-    not set up. Instagram counts as set up when any of its three config /
-    session files exists (session cache, username/password config, or the
-    Graph API config — the uploader itself decides which path applies).
+    not set up. The web uploader uses the Instagram session path only.
     """
     if platform == "youtube":
         if not (REPO_ROOT / "client_secrets.json").exists():
@@ -3600,7 +3569,7 @@ def _publish_setup(platform: str) -> tuple[bool, str]:
                            "it saves youtube_token.json to the repo root.")
         return True, ""
     if any((REPO_ROOT / name).exists() for name in
-           ("instagram_session.json", "instagram_config.json", "instagram_graph.json")):
+           ("instagram_session.json", "instagram_config.json")):
         return True, ""
     return False, ("Add instagram_config.json (username + password) to the repo root — "
                    "see instagram_config.template.json — or sign in once so "
@@ -3608,7 +3577,7 @@ def _publish_setup(platform: str) -> tuple[bool, str]:
 
 
 def _update_clip_publish(job_id: str, clip_id: str, platform: str,
-                         state: dict) -> Optional[dict]:
+                         state: dict, expected_attempt: str) -> Optional[dict]:
     with _store_lock:
         jobs = _load_jobs()
         job = jobs.get(job_id)
@@ -3618,9 +3587,13 @@ def _update_clip_publish(job_id: str, clip_id: str, platform: str,
         if clip is None:
             return None
         publish = clip.get("publish") or {}
+        current = publish.get(platform, {})
+        if current.get("attempt_id") != expected_attempt or current.get("status") != "publishing":
+            return None
+        state["attempt_id"] = expected_attempt
         publish[platform] = state
         clip["publish"] = publish
-        _save_jobs(jobs)
+        state_store.save_many({JOBS_FILE: jobs}, [(job_id, clip_id, platform, state)])
         return job
 
 
@@ -3658,6 +3631,8 @@ def _set_clip_approval(job_id: str, clip_ids: list, decision: str) -> Optional[d
         job = jobs.get(job_id)
         if job is None:
             return None
+        if job["status"] != "done":
+            raise HTTPException(409, "Wait for rendering to finish before changing approval.")
         by_id = {c["clip_id"]: c for c in job.get("clips", [])}
         if any(cid not in by_id for cid in clip_ids):
             return None
@@ -3667,6 +3642,8 @@ def _set_clip_approval(job_id: str, clip_ids: list, decision: str) -> Optional[d
                 raise HTTPException(409, "Wait for trimming to finish before approving.")
             if "publishing" in _clip_publish_statuses(clip):
                 raise HTTPException(409, "Cannot change approval during an upload.")
+            if _unresolved(clip) and decision != "approved":
+                raise HTTPException(409, "Resolve the outstanding upload before changing approval.")
         state = {"status": decision,
                  "decided_at": time.time() if decision != "pending" else None}
         for cid in clip_ids:
@@ -3808,83 +3785,65 @@ def _publish_error_tail(output: str) -> str:
     return (lines[-1] if lines else "Uploader produced no output")[:300]
 
 
-def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
-    """Background thread: run the platform's existing uploader CLI as a
-    subprocess and record the outcome on the clip. Never raises."""
+def _receipt(platform, provider_id):
+    pattern = r"[A-Za-z0-9_-]{11}" if platform == "youtube" else r"[A-Za-z0-9_-]{5,64}"
+    if not isinstance(provider_id, str) or not re.fullmatch(pattern, provider_id):
+        raise ValueError("Invalid provider ID")
+    url = (f"https://youtube.com/shorts/{provider_id}" if platform == "youtube"
+           else f"https://www.instagram.com/reel/{provider_id}/")
+    return {"status": "published", "provider_id": provider_id, "url": url,
+            "published_at": time.time(), "retry_confirmation_required": False}
 
-    def finish(**state) -> None:
-        full = {"status": "failed", "url": None, "error": None,
-                "message": None, "published_at": None}
-        full.update(state)
-        _update_clip_publish(job_id, clip_id, platform, full)
-        # Series 6: a successful publish joins the feedback dataset.
-        if full.get("status") == "published":
-            _record_publish(job_id, clip_id, platform, full.get("url"))
 
-    job = _get_job(job_id)
-    clip = next((c for c in (job or {}).get("clips", []) if c["clip_id"] == clip_id), None)
-    if job is None or clip is None:
-        return
-    # Factory P0: re-validate approval at upload time, independently
-    # of the endpoint check (approval may have been revoked, or the
-    # clip trimmed, between the click and this thread starting).
-    if _clip_approval_status(clip) != "approved":
-        finish(error="Publish blocked: clip is not approved.")
-        return
-    clip_path = OUTPUTS_DIR / job_id / clip["filename"]
-    if not clip_path.exists():
-        finish(error="Clip file is missing on disk")
-        return
+def _run_publish(job_id: str, clip_id: str, platform: str, attempt_id: str) -> None:
+    """Serialize shared CLI writes. A missing receipt never authorizes another send."""
+    with _upload_lock:
+        job = _get_job(job_id)
+        clip = next((c for c in (job or {}).get("clips", []) if c["clip_id"] == clip_id), None)
+        current = ((clip or {}).get("publish") or {}).get(platform, {})
+        if current.get("status") != "publishing" or current.get("attempt_id") != attempt_id:
+            return
+        state = {"status": "failed", "retry_confirmation_required": False}
+        launched = False
+        try:
+            if job["status"] != "done" or _clip_approval_status(clip) != "approved":
+                raise ValueError("Publish blocked: clip is not approved and ready.")
+            path = OUTPUTS_DIR / job_id / clip["filename"]
+            if not path.is_file():
+                raise ValueError("Clip file is missing on disk")
+            title, description, caption = _publish_text(clip)
+            if not title:
+                title = path.stem
+                description = f"{title}\n\n{DEFAULT_HASHTAGS}"
+                caption = f"{title} {DEFAULT_HASHTAGS} #Reels"
+            cmd = [sys.executable, str(WEB_UPLOADER), "--video", str(path),
+                   "--platform", platform, f"--title={title}",
+                   f"--description={description}", f"--caption={caption}"]
+            launched = True
+            proc = _run_registered(
+                job_id, cmd, cwd=str(REPO_ROOT), capture_output=True,
+                env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"),
+                text=True, encoding="utf-8", errors="replace", timeout=PUBLISH_TIMEOUT_SECONDS)
+            if proc.returncode:
+                raise ValueError("Uploader exited without a verified receipt")
+            result = json.loads(proc.stdout)
+            if result["status"] == "uploaded":
+                state = _receipt(platform, result["provider_id"])
+            elif result["status"] == "not_sent":
+                state["error"] = _publish_error_tail(str(result.get("error") or "Upload not started"))
+            else:
+                raise ValueError("Unconfirmed response")
+        except Exception as exc:
+            state.update(error=("Upload outcome unknown. Check the platform before retrying."
+                                if launched else str(exc)), retry_confirmation_required=launched)
+        saved = _update_clip_publish(job_id, clip_id, platform, state, attempt_id)
+        if saved and state["status"] == "published":
+            _record_publish(job_id, clip_id, platform, state["url"])
 
-    # Series 2: AI text wins when present; Series 1 fallback otherwise.
-    title, yt_description, ig_caption = _publish_text(clip)
-    if not title:  # no hook title at all — the old stem fallback, verbatim
-        title = Path(clip["filename"]).stem
-        yt_description = f"{title}\n\n{DEFAULT_HASHTAGS}"
-        ig_caption = f"{title} {DEFAULT_HASHTAGS} #Reels"
-    if platform == "youtube":
-        cmd = [sys.executable, str(YOUTUBE_UPLOADER),
-               "--video", str(clip_path),
-               "--title", title,
-               "--description", yt_description,
-               "--privacy", "private"]
-        url_re = re.compile(r"https://youtube\.com/shorts/[A-Za-z0-9_-]+")
-    else:
-        cmd = [sys.executable, str(INSTAGRAM_UPLOADER),
-               "--video", str(clip_path),
-               "--caption", ig_caption]
-        url_re = re.compile(r"https://www\.instagram\.com/reel/[A-Za-z0-9_-]+/?")
 
-    # Same UTF-8 treatment as the pipeline runner (Windows console crash).
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
-    env["PYTHONIOENCODING"] = "utf-8"
-    try:
-        proc = _run_registered(
-            job_id, cmd, cwd=str(REPO_ROOT), env=env, capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=PUBLISH_TIMEOUT_SECONDS)
-        output = (proc.stdout or "") + (proc.stderr or "")
-    except subprocess.TimeoutExpired:
-        finish(error=f"Upload timed out after {PUBLISH_TIMEOUT_SECONDS}s; verify whether it was posted before retrying.",
-               retry_confirmation_required=True)
-        return
-    except Exception as exc:  # uploader failed to even start
-        finish(error=f"Could not start uploader: {exc}")
-        return
-
-    match = url_re.search(output)
-    if match:
-        finish(status="published", url=match.group(0), published_at=time.time())
-    elif "Staging" in output or "credentials configured" in output:
-        # Config disappeared between the pre-check and the run — the
-        # uploader staged the clip in its local queue instead of publishing.
-        _, hint = _publish_setup(platform)
-        finish(status="not_configured",
-               message=hint or "Uploader is not configured.")
-    else:
-        finish(error=_publish_error_tail(output))
+def _unresolved(clip):
+    return any(st.get("status") == "publishing" or st.get("retry_confirmation_required")
+               for st in (clip.get("publish") or {}).values())
 
 
 @app.post("/api/jobs/{job_id}/clips/{clip_id}/approval",
@@ -3944,7 +3903,7 @@ def reject_delete_all_clips(job_id: str) -> RejectDeleteAllOut:
             if "published" in statuses:
                 kept.append(clip)
                 skipped_published += 1
-            elif "publishing" in statuses:
+            elif _unresolved(clip):
                 kept.append(clip)
                 skipped_publishing += 1
             else:
@@ -3998,25 +3957,48 @@ def publish_clip(job_id: str, clip_id: str, payload: PublishRequest) -> JobOut:
         clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
         if clip is None:
             raise HTTPException(404, "Clip not found")
-        if _clip_approval_status(clip) != "approved":
-            raise HTTPException(403, "Clip is not approved for publishing. Approve it first.")
-        if (clip.get("trim") or {}).get("status") == "rendering":
-            raise HTTPException(409, "Wait for the trim to finish before publishing.")
         current = (clip.get("publish") or {}).get(platform) or {}
-        if current.get("status") in ("publishing", "published"):
-            start = False  # idempotent, even when requests race
+        uncertain = current.get("retry_confirmation_required", False)
+        resolving = payload.existing_provider_id is not None
+        start = False
+        if uncertain or payload.attempt_id or resolving or payload.confirm_retry_unknown:
+            if not uncertain or not payload.attempt_id or payload.attempt_id != current.get("attempt_id"):
+                raise HTTPException(409, "Refresh and verify the latest upload attempt.")
+            if resolving == payload.confirm_retry_unknown:
+                raise HTTPException(409, "Record the existing post or confirm it was not posted.")
+        if resolving:
+            try:
+                state = _receipt(platform, payload.existing_provider_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            state.update(attempt_id=payload.attempt_id, reconciled=True)
+        elif current.get("status") in ("publishing", "published"):
+            state = None
         else:
-            if current.get("retry_confirmation_required") and not payload.confirm_retry_unknown:
-                raise HTTPException(409, "Upload outcome unknown. Verify the platform before confirming retry.")
+            if job["status"] != "done" or (clip.get("trim") or {}).get("status") == "rendering":
+                raise HTTPException(409, "Wait for rendering to finish before publishing.")
+            if _clip_approval_status(clip) != "approved":
+                raise HTTPException(403, "Clip is not approved for publishing. Approve it first.")
+            if uncertain and not configured:
+                raise HTTPException(409, "Restore uploader configuration before retrying.")
             start = configured
-            clip.setdefault("publish", {})[platform] = {
-                "status": "publishing" if configured else "not_configured",
-                "url": None, "error": None, "message": None if configured else hint,
-                "published_at": None}
-            _save_jobs(jobs)
+            attempt = uuid.uuid4().hex
+            state = {"status": "publishing" if start else "not_configured",
+                     "attempt_id": attempt, "message": None if start else hint,
+                     "retry_of": payload.attempt_id}
+        if state is not None:
+            clip.setdefault("publish", {})[platform] = state
+            state_store.save_many({JOBS_FILE: jobs}, [(job_id, clip_id, platform, state)])
+    if resolving:
+        _record_publish(job_id, clip_id, platform, state["url"])
     if start:
-        threading.Thread(target=_run_publish, args=(job_id, clip_id, platform),
-                         daemon=True, name=f"publish-{platform}-{clip_id}").start()
+        try:
+            threading.Thread(target=_run_publish, args=(job_id, clip_id, platform, attempt),
+                             daemon=True, name=f"publish-{platform}-{clip_id}").start()
+        except RuntimeError:
+            _update_clip_publish(job_id, clip_id, platform, {
+                "status": "failed", "error": "Upload worker could not start",
+                "retry_confirmation_required": False}, attempt)
     return _job_out(_get_job(job_id) or job)
 
 
@@ -4085,9 +4067,7 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
     # of the SAME job (same workdir → same ASS temp path), never with
     # other jobs' renders, which run in parallel in their own workdirs.
     render_lock = _render_lock_for(job_id)
-    if not render_lock.acquire(blocking=False):
-        fail("A render for this job is already running — try again when it finishes.")
-        return
+    render_lock.acquire()
     try:
         job = _get_job(job_id)
         clip = next((c for c in (job or {}).get("clips", [])
@@ -4243,10 +4223,12 @@ def trim_clip(job_id: str, clip_id: str, payload: TrimRequest) -> JobOut:
         clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
         if clip is None:
             raise HTTPException(404, "Clip not found")
+        if job["status"] != "done":
+            raise HTTPException(409, "Wait for rendering to finish before trimming.")
         if (clip.get("trim") or {}).get("status") == "rendering":
             raise HTTPException(409, "Trim already queued or running")
-        if "publishing" in _clip_publish_statuses(clip):
-            raise HTTPException(409, "Wait for publishing to finish before trimming.")
+        if _unresolved(clip) or "published" in _clip_publish_statuses(clip):
+            raise HTTPException(409, "Published or unresolved media cannot be trimmed. Create a new job to edit it.")
         if clip.get("start") is None or clip.get("end") is None:
             raise HTTPException(
                 422, "This clip's range in the source video wasn't recorded, "
@@ -4467,7 +4449,12 @@ def delete_job(job_id: str, delete_source: bool = False) -> None:
         job = jobs.pop(job_id, None)
         if job is None:
             raise HTTPException(404, "Job not found")
-        _save_jobs(jobs)
+        if any(_unresolved(c) for c in job.get("clips", [])):
+            raise HTTPException(409, "Resolve outstanding uploads before deleting the job.")
+        receipts = [(job_id, c["clip_id"], platform, dict(st, archived=True))
+                    for c in job.get("clips", []) for platform, st in c.get("publish", {}).items()
+                    if st.get("status") == "published"]
+        state_store.save_many({JOBS_FILE: jobs}, receipts)
     # The user's explicit Delete/Cancel click stops the work too:
     # kill the job's whole process tree (pipeline + ffmpeg/Whisper
     # children, or a trim/selection render, or an upload) and wait
@@ -4491,11 +4478,12 @@ def delete_job(job_id: str, delete_source: bool = False) -> None:
     shutil.rmtree(_job_workdir(job_id), ignore_errors=True)
     with _render_locks_guard:
         _render_locks.pop(job_id, None)
-    if delete_source and job.get("source_type") == "upload":
-        # Only files created by the upload endpoint for this exact job.
-        # Never follow symlinks or delete livestream chunks/shared files.
-        for owned in UPLOADS_DIR.glob(job_id + "_*"):
-            if owned.is_file() and not owned.is_symlink():
+    if delete_source and job.get("source_type") == "upload" and job.get("source_path"):
+        owned = Path(job["source_path"])
+        with _store_lock:
+            if (owned.parent.resolve() == UPLOADS_DIR.resolve()
+                    and owned.name.startswith(job_id + "_") and not owned.is_symlink()
+                    and owned.is_file() and owned.resolve() not in _referenced_uploads(_load_jobs())):
                 owned.unlink(missing_ok=True)
     path = LOG_DIR / f"{job_id}.log"
     try:
@@ -4522,11 +4510,11 @@ def delete_job(job_id: str, delete_source: bool = False) -> None:
 # started by hand.
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _register_job(source_type: str, source: str, options: dict,
+def _new_job(source_type: str, source: str, options: dict,
                   source_path: Optional[str] = None,
                   origin: Optional[dict] = None,
                   client_id: Optional[str] = None) -> dict:
-    """Create + enqueue a job record — the shared path for monitor- and
+    """Build a job record — the shared path for monitor- and
     live-created jobs (the POST /api/jobs endpoint builds its own record
     because it also handles the upload stream)."""
     job_id = uuid.uuid4().hex[:12]
@@ -4549,6 +4537,14 @@ def _register_job(source_type: str, source: str, options: dict,
         "clips": [],
         "origin": origin,
     }
+    return job
+
+
+def _register_job(source_type: str, source: str, options: dict,
+                  source_path: Optional[str] = None, origin: Optional[dict] = None,
+                  client_id: Optional[str] = None) -> dict:
+    job = _new_job(source_type, source, options, source_path, origin, client_id)
+    job_id = job["id"]
     with _store_lock:
         jobs = _load_jobs()
         jobs[job_id] = job
@@ -4776,7 +4772,7 @@ def refresh_stats(job_id: str) -> JobOut:
 
 # ── Channel auto-monitor ─────────────────────────────────────────────────────
 MONITORS_FILE = DATA_DIR / "monitors.json"
-_monitors_lock = threading.Lock()
+_monitors_lock = _store_lock
 
 
 class MonitorOptions(BaseModel):
@@ -4931,15 +4927,19 @@ def _monitor_job_options(monitor: dict) -> dict:
     ).model_dump()
 
 
-def _monitor_create_job(monitor: dict, video: dict) -> dict:
-    """Register a pipeline job for one of the monitor's videos, tagged
-    with the monitor origin so the UI can badge it."""
-    return _register_job(
+def _commit_monitor_job(monitors, monitor, video):
+    """Caller owns the store lock. Claim the video and job atomically."""
+    job = _new_job(
         "youtube", video["url"], _monitor_job_options(monitor),
         origin={"type": "monitor", "monitor_id": monitor["id"],
-                "channel_name": monitor.get("channel_name")
-                or monitor["channel_input"]},
+                "channel_name": monitor.get("channel_name") or monitor["channel_input"]},
         client_id=monitor.get("client_id"))
+    jobs = _load_jobs()
+    jobs[job["id"]] = job
+    monitor["last_job_id"] = job["id"]
+    state_store.save_many({MONITORS_FILE: monitors, JOBS_FILE: jobs})
+    _job_queue.put(job["id"])
+    return job
 
 
 def _monitor_poll_once() -> None:
@@ -4962,40 +4962,37 @@ def _monitor_poll_once() -> None:
         except Exception:
             _update_monitor(monitor["id"], last_checked_at=time.time())
             continue
-        entries = listing["entries"]
-        updates: dict = {"last_checked_at": time.time()}
-        if listing.get("channel_name"):
-            updates["channel_name"] = listing["channel_name"]
-        seen = list(monitor.get("seen_video_ids") or [])
-        pending = list(monitor.get("pending_videos") or [])
-        pending_ids = {p["video_id"] for p in pending}
-        new = [e for e in entries
-               if e["video_id"] not in seen
-               and e["video_id"] not in pending_ids
-               and e["video_id"] != monitor.get("baseline_video_id")]
+        # The network lookup may have taken minutes. Never write its old snapshot.
+        with _monitors_lock:
+            records = _load_monitors()
+            current = records.get(monitor["id"])
+            if not current or not current.get("enabled", True):
+                continue
+            current["last_checked_at"] = time.time()
+            if listing.get("channel_name"):
+                current["channel_name"] = listing["channel_name"]
+            seen = current.setdefault("seen_video_ids", [])
+            pending = current.setdefault("pending_videos", [])
+            known = set(seen) | {p["video_id"] for p in pending} | {current.get("baseline_video_id")}
+            new = []
+            for entry in listing["entries"]:
+                if entry["video_id"] not in known:
+                    known.add(entry["video_id"])
+                    new.append(entry)
+            if new and current.get("mode") == "auto":
+                seen.append(new[0]["video_id"])
+                _commit_monitor_job(records, current, new[0])
+                continue
+            for entry in new:
+                pending.append({"video_id": entry["video_id"], "title": entry.get("title"),
+                                "url": entry["url"], "detected_at": time.time()})
+            _save_monitors(records)
         if new:
-            if monitor.get("mode") == "auto":
-                target = new[0]  # newest first; cap: 1 job per poll
-                job = _monitor_create_job(monitor, target)
-                seen.append(target["video_id"])
-                updates["last_job_id"] = job["id"]
-            else:  # notify — flag only, never create a job
-                for entry in new:
-                    pending.append({
-                        "video_id": entry["video_id"],
-                        "title": entry.get("title"),
-                        "url": entry["url"],
-                        "detected_at": time.time(),
-                    })
-                name = monitor.get("channel_name") or monitor["channel_input"]
-                first = new[0].get("title") or new[0]["url"]
-                extra = f" (+{len(new) - 1} more)" if len(new) > 1 else ""
-                _telegram_notify(
-                    f"🔔 New video on {name}: {first[:80]}{extra} — "
-                    "open Clipper and click “Clip this” to clip it.")
-        updates["seen_video_ids"] = seen
-        updates["pending_videos"] = pending
-        _update_monitor(monitor["id"], **updates)
+            name = current.get("channel_name") or current["channel_input"]
+            first = new[0].get("title") or new[0]["url"]
+            extra = f" (+{len(new) - 1} more)" if len(new) > 1 else ""
+            _telegram_notify(f"🔔 New video on {name}: {first[:80]}{extra} — "
+                             "open Clipper and click “Clip this” to clip it.")
 
 
 def _monitor_loop() -> None:
@@ -5016,7 +5013,6 @@ def _monitor_loop() -> None:
 
 _monitor_thread = threading.Thread(target=_monitor_loop, daemon=True,
                                    name="channel-monitor")
-_monitor_thread.start()
 
 
 @app.get("/api/monitors", response_model=list[MonitorOut])
@@ -5067,6 +5063,8 @@ def create_monitor(payload: MonitorCreate) -> MonitorOut:
     }
     with _monitors_lock:
         monitors = _load_monitors()
+        if payload.client_id and not _get_client(payload.client_id):
+            raise HTTPException(422, "Client has been deleted")
         monitors[monitor["id"]] = monitor
         _save_monitors(monitors)
     return _monitor_out(monitor)
@@ -5104,11 +5102,12 @@ def clip_latest(monitor_id: str) -> JobOut:
     if not video_id:
         raise HTTPException(422, "No video is known for this channel yet — "
                                  "the monitor hasn't seen an upload.")
-    job = _monitor_create_job(monitor, {
-        "video_id": video_id,
-        "url": f"https://www.youtube.com/watch?v={video_id}",
-        "title": None})
-    _update_monitor(monitor_id, last_job_id=job["id"])
+    with _monitors_lock:
+        records = _load_monitors()
+        if monitor_id not in records:
+            raise HTTPException(404, "Monitor not found")
+        job = _commit_monitor_job(records, records[monitor_id], {
+            "url": f"https://www.youtube.com/watch?v={video_id}"})
     return _job_out(job)
 
 
@@ -5117,21 +5116,19 @@ def clip_latest(monitor_id: str) -> JobOut:
 def clip_pending(monitor_id: str, video_id: str) -> JobOut:
     """The notify-mode human gate: create a job for ONE pending video,
     mark it seen and clear it from the pending list."""
-    monitor = _get_monitor(monitor_id)
-    if monitor is None:
-        raise HTTPException(404, "Monitor not found")
-    entry = next((p for p in monitor.get("pending_videos") or []
-                  if p["video_id"] == video_id), None)
-    if entry is None:
-        raise HTTPException(404, "That video is not pending on this monitor")
-    job = _monitor_create_job(monitor, entry)
-    pending = [p for p in monitor.get("pending_videos") or []
-               if p["video_id"] != video_id]
-    seen = list(monitor.get("seen_video_ids") or [])
-    if video_id not in seen:
+    with _monitors_lock:
+        records = _load_monitors()
+        monitor = records.get(monitor_id)
+        if monitor is None:
+            raise HTTPException(404, "Monitor not found")
+        pending = monitor.get("pending_videos") or []
+        entry = next((p for p in pending if p["video_id"] == video_id), None)
+        seen = monitor.setdefault("seen_video_ids", [])
+        if entry is None or video_id in seen:
+            raise HTTPException(404, "That video is not pending on this monitor")
+        monitor["pending_videos"] = [p for p in pending if p["video_id"] != video_id]
         seen.append(video_id)
-    _update_monitor(monitor_id, pending_videos=pending, seen_video_ids=seen,
-                    last_job_id=job["id"])
+        job = _commit_monitor_job(records, monitor, entry)
     return _job_out(job)
 
 
@@ -5473,18 +5470,152 @@ def delete_live_session(session_id: str) -> None:
     shutil.rmtree(session.get("live_dir") or "", ignore_errors=True)
 
 
+def _legacy_youtube(value, channel=False):
+    """Upgrade old HTTP links only through the same strict YouTube allowlist."""
+    value = re.sub(r"^http://", "https://", value.strip(), flags=re.IGNORECASE)
+    try:
+        if channel:
+            _channel_feed_url(value)
+            return value
+        return _validated_youtube_url(value)
+    except HTTPException as exc:
+        raise ValueError("unsupported YouTube URL, correct the link before recovery") from exc
+
+
+def _validate_state(data):
+    """Check the actual API models before committing an import or running recovery."""
+    models = {"jobs": JobOut, "clients": ClientOut, "monitors": MonitorOut,
+              "live_sessions": LiveSessionOut}
+    for name, model in models.items():
+        for key, row in data[name].items():
+            try:
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", key) or row["id"] != key:
+                    raise ValueError("record ID mismatch")
+                if name == "jobs":
+                    if row["status"] not in ("queued", "running", "awaiting_selection", "done", "failed"):
+                        raise ValueError("unknown job status")
+                    if row["source_type"] not in ("upload", "youtube"):
+                        raise ValueError("unknown source type")
+                    if row["source_type"] == "youtube" and row["status"] in ("queued", "running"):
+                        row["source"] = _legacy_youtube(row["source"])
+                    if row.get("source_path") is not None and not isinstance(row["source_path"], str):
+                        raise ValueError("invalid source path")
+                    opts = row["options"]
+                    opts.setdefault("selection_mode", "auto")
+                    opts.setdefault("model", "medium")
+                    opts.setdefault("num_clips", 7)
+                    if int(row.get("restart_count") or 0) < 0:
+                        raise ValueError("invalid restart count")
+                    ids = set()
+                    for clip in row.get("clips", []):
+                        cid = clip["clip_id"]
+                        if cid in ids or not re.fullmatch(r"[A-Za-z0-9_-]+", cid):
+                            raise ValueError("invalid or duplicate clip ID")
+                        ids.add(cid)
+                        for field in ("publish", "approval", "trim", "ai_text"):
+                            if clip.get(field) is None:
+                                clip.pop(field, None)
+                        if _clip_approval_status(clip) not in ("approved", "rejected", "pending"):
+                            raise ValueError("invalid approval status")
+                        for platform, state in clip.get("publish", {}).items():
+                            if platform not in PUBLISH_PLATFORMS or state["status"] not in (
+                                    "published", "publishing", "failed", "not_started", "not_configured"):
+                                raise ValueError("invalid publish state")
+                            # A legacy error alone cannot prove that no post was made.
+                            if state["status"] == "failed":
+                                state.setdefault("retry_confirmation_required", True)
+                            if state.get("retry_confirmation_required") or state["status"] == "publishing":
+                                if not state.get("attempt_id"):
+                                    state["attempt_id"] = uuid.uuid4().hex
+                elif name == "monitors":
+                    if row["mode"] not in ("auto", "notify"):
+                        raise ValueError("unknown monitor mode")
+                    if row.get("enabled"):
+                        row["channel_input"] = _legacy_youtube(row["channel_input"], channel=True)
+                elif name == "live_sessions" and row["status"] not in (
+                        "recording", "processing", "done", "stopped", "failed"):
+                    raise ValueError("unknown live session status")
+                if name in ("jobs", "monitors") and row.get("client_id") and row["client_id"] not in data["clients"]:
+                    raise ValueError("missing client reference")
+                model.model_validate(row)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                raise ValueError(f"Invalid {name} record {key}: {exc}") from exc
+
+
+state_store.migrate([JOBS_FILE, CLIENTS_FILE, MONITORS_FILE, LIVE_FILE], _validate_state)
+
+# On API restart, jobs left mid-flight can never finish (their subprocess is
+# gone) — mark them failed so the UI doesn't spin forever. Queued jobs are
+# re-queued. One exception: a review-mode job whose pipeline already wrote
+# candidates.json needs no subprocess to pause for the user's pick, so it is
+# recovered into awaiting_selection below instead of failed. The same
+# recovery covers review jobs that FAILED during selection rendering but
+# still hold candidates + source snapshot + transcript: they return to
+# awaiting_selection so the user can re-pick without starting from zero.
+_recover_review_ids: list = []
+with _store_lock:
+    _jobs = _load_jobs()
+    _changed = False
+    _recovered_uploads = []
+    for _job in _jobs.values():
+        if _is_recoverable_review_job(_job):
+            _recover_review_ids.append(_job["id"])
+        elif _job["status"] == "running":
+            # Factory P0 crash recovery: a job interrupted by a
+            # backend restart is re-queued ONCE (restart_count guards
+            # against a crash loop); a second interruption fails it
+            # loudly instead of spinning forever.
+            if _restart_requeue_allowed(_job):
+                _job.update(status="queued", step=None, error=None,
+                            restart_count=int(_job.get("restart_count") or 0) + 1)
+                _job_queue.put(_job["id"])
+            else:
+                _job.update(status="failed", step=None,
+                            error="Backend restarted while the job was running.")
+            _changed = True
+        elif _job["status"] == "queued":
+            _job_queue.put(_job["id"])
+        # Series 5: a scene-tagging pass left mid-flight by the restart
+        # can never finish either. (awaiting_selection jobs are NOT
+        # touched — waiting for the user is their correct state.)
+        if _job.get("ai_status") == "generating":
+            _job["ai_status"] = "failed"
+            _changed = True
+        # A publish left mid-flight by the restart can never finish either.
+        for _clip in _job.get("clips", []):
+            for _platform, _state in (_clip.get("publish") or {}).items():
+                if _state.get("status") == "publishing":
+                    _state.update(status="failed",
+                                  error="Upload outcome unknown after restart. Check the platform before retrying.",
+                                  retry_confirmation_required=True)
+                    _recovered_uploads.append((_job["id"], _clip["clip_id"], _platform, _state))
+                    _changed = True
+            # Same for the Series 2 background operations.
+            _ai = _clip.get("ai_text") or {}
+            if _ai.get("status") == "generating":
+                _ai.update(status="failed",
+                           error="Backend restarted during generation.")
+                _changed = True
+            _trim = _clip.get("trim") or {}
+            if _trim.get("status") == "rendering":
+                _trim.update(status="failed",
+                             error="Backend restarted during the re-render.")
+                _changed = True
+    if _changed:
+        state_store.save_many({JOBS_FILE: _jobs}, _recovered_uploads)
+
 # On API restart a live session's recorder/chunker are gone — the session
 # can never advance again, so mark it failed instead of spinning forever.
 with _live_lock:
-    _sessions = _load_live_sessions()
+    _live_records = _load_live_sessions()
     _live_changed = False
-    for _session in _sessions.values():
+    for _session in _live_records.values():
         if _session["status"] in ("recording", "processing"):
             _session.update(status="failed",
                             error="Backend restarted while the session was live.")
             _live_changed = True
     if _live_changed:
-        _save_live_sessions(_sessions)
+        _save_live_sessions(_live_records)
 
 
 # ── Built frontend (Series 4, Docker single-container mode) ─────────────────
@@ -5500,6 +5631,8 @@ if _FRONTEND_DIST.is_dir():
 
 
 # ── Review-job recovery (started last, after every def exists) ─────────────
+_dispatcher.start()
+_monitor_thread.start()
 if _recover_review_ids:
     threading.Thread(target=_recover_stuck_review_jobs,
                      args=(_recover_review_ids,), daemon=True,

@@ -460,7 +460,7 @@ export function PublishQueuePage({ onOpenJob }: { onOpenJob: (job: Job) => void 
     setPublishingKey(key)
     setError(null)
     try {
-      const updated = await publishClip(job.id, clip.clip_id, platform)
+      const updated = await publishClip(job.id, clip.clip_id, platform, clip.publish[platform])
       setJobs((prev) => (prev ? prev.map((j) => (j.id === updated.id ? updated : j)) : prev))
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Publish request failed')
@@ -671,7 +671,7 @@ export function PublishQueuePage({ onOpenJob }: { onOpenJob: (job: Job) => void 
                                 {busy
                                   ? 'Publishing…'
                                   : st.status === 'failed'
-                                    ? `Retry ${label}`
+                                    ? (st.retry_confirmation_required ? `Verify ${label} upload` : `Retry ${label}`)
                                     : `Publish now · ${label}`}
                               </button>
                             )

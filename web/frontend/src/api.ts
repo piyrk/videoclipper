@@ -197,6 +197,8 @@ export interface PublishState {
   message: string | null
   published_at: number | null
   retry_confirmation_required?: boolean
+  attempt_id?: string | null
+  provider_id?: string | null
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected'
@@ -560,12 +562,27 @@ export function publishClip(
   jobId: string,
   clipId: string,
   platform: PublishPlatform,
-  confirmRetryUnknown = false,
+  previous?: PublishState,
 ): Promise<Job> {
+  let resolution = {}
+  if (previous?.retry_confirmation_required) {
+    if (!previous.attempt_id) throw new Error('Refresh the job before reconciling this upload.')
+    const id = window.prompt(
+      'Check ' + platform + ' first. If already posted, enter the YouTube video ID or Instagram reel code. Leave blank to retry only if absent. Cancel to keep checking.',
+    )
+    if (id === null) return getJob(jobId)
+    const existing = id.trim()
+    if (!existing && !window.confirm('I verified that the previous upload was not posted. Send it again?')) return getJob(jobId)
+    resolution = {
+      attempt_id: previous.attempt_id,
+      existing_provider_id: existing || null,
+      confirm_retry_unknown: !existing,
+    }
+  }
   return request<Job>(`/api/jobs/${jobId}/clips/${clipId}/publish`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ platform, confirm_retry_unknown: confirmRetryUnknown }),
+    body: JSON.stringify({ platform, ...resolution }),
   })
 }
 

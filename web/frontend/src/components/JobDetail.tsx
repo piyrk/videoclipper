@@ -293,6 +293,8 @@ function PublishControls({
   onGoPublish?: () => void
 }) {
   const approval = clip.approval?.status ?? 'pending'
+  const needsReapproval = approval === 'rejected' &&
+    PUBLISH_PLATFORMS.some(({ key }) => clip.publish[key]?.retry_confirmation_required)
   return (
     <div className="mt-3 border-t border-ink/10 pt-3">
       {/* Factory P0: mandatory human approval. The backend enforces
@@ -325,7 +327,8 @@ function PublishControls({
       </div>
       {/* Decision made = decision buttons gone (Piyush, 2026-12-21):
           approved shows Approved + Publish Queue, rejected shows
-          Rejected; only a tiny undo link remains. Pending keeps the
+          Rejected. Unresolved uploads block resetting to pending, so
+          offer direct re-approval in that case. Pending keeps the
           Approve/Reject pair. */}
       {approval === 'pending' ? (
         <div className="mt-2.5 grid grid-cols-2 gap-2.5">
@@ -354,10 +357,10 @@ function PublishControls({
           )}
           <button
             type="button"
-            onClick={() => onApproval(clip.clip_id, 'pending')}
+            onClick={() => onApproval(clip.clip_id, needsReapproval ? 'approved' : 'pending')}
             className="mt-1.5 w-full text-center text-[12px] font-medium text-ink-faint underline-offset-2 transition hover:text-ink hover:underline"
           >
-            Undo — reset to pending
+            {needsReapproval ? 'Re-approve to verify upload' : 'Undo — reset to pending'}
           </button>
         </div>
       )}
@@ -1952,11 +1955,10 @@ export default function JobDetail({ jobId, onBack, onOpenJob, embedded = false, 
 
   const handlePublish = useCallback(
     async (clipId: string, platform: PublishPlatform) => {
-      const uncertain = Boolean(job?.clips.find(c => c.clip_id === clipId)?.publish[platform]?.retry_confirmation_required)
-      if (uncertain && !window.confirm('The previous upload may have succeeded. Check the social platform first. Confirm only if the clip was not posted.')) return
+      const previous = job?.clips.find(c => c.clip_id === clipId)?.publish[platform]
       setPublishPending(`${clipId}:${platform}`)
       try {
-        setJob(await publishClip(jobId, clipId, platform, uncertain))
+        setJob(await publishClip(jobId, clipId, platform, previous))
         setError(null)
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Publish request failed')
