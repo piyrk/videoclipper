@@ -19,3 +19,7 @@ instagram_config.json
 instagram_session.json
 instagram_graph.json
 cookies.txt
+
+web/docker/auth
+web/docker/.env
+web/frontend/.env*

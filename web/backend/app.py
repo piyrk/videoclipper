@@ -87,8 +87,33 @@ _instance_lock = state_store.claim_instance(DATA_DIR)
 def _flag(name: str) -> bool:
     return os.getenv(name, "").lower() in ("1", "true", "yes", "on")
 
-if _flag("CLIPPER_REQUIRE_AUTH") and not os.getenv("CLIPPER_ADMIN_PASSWORD", "").strip():
-    raise RuntimeError("CLIPPER_REQUIRE_AUTH requires CLIPPER_ADMIN_PASSWORD")
+def _browser_origins():
+    public = os.getenv("CLIPPER_PUBLIC_ORIGIN", "").strip().rstrip("/")
+    password = os.getenv("CLIPPER_ADMIN_PASSWORD", "")
+    if (_flag("CLIPPER_REQUIRE_AUTH") or public or password) and not password.strip():
+        raise RuntimeError("Set CLIPPER_ADMIN_PASSWORD for protected or remote deployments")
+    if len(password) > 500:
+        raise RuntimeError("CLIPPER_ADMIN_PASSWORD exceeds the login limit of 500 characters")
+    if public:
+        parsed = urlsplit(public)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path or parsed.query or parsed.fragment
+                or "*" in public or any(c.isspace() for c in public)):
+            raise RuntimeError("CLIPPER_PUBLIC_ORIGIN must be one exact browser origin")
+        # Accessing port also validates its range.
+        port = parsed.port
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        default = 443 if parsed.scheme == "https" else 80
+        return [f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")]
+    if _flag("CLIPPER_REQUIRE_AUTH"):
+        return []
+    return ["http://localhost:5173", "http://127.0.0.1:5173",
+            "http://localhost:8000", "http://127.0.0.1:8000"]
+
+
+_BROWSER_ORIGINS = _browser_origins()
+
 
 def _validated_youtube_url(value: str, *, channel: bool = False) -> str:
     """Only explicit HTTPS YouTube URLs; no userinfo, ports or other hosts."""
@@ -2963,8 +2988,7 @@ def _restart_requeue_allowed(job: dict) -> bool:
 
 # ── Optional admin login (Series 4) ──────────────────────────────────────────
 # ONE gate for the whole app, active ONLY when CLIPPER_ADMIN_PASSWORD is
-# set in the backend's environment. Unset → no auth anywhere and the app
-# behaves exactly as it always has. Sessions are random tokens in an
+# set in the environment. Without it only local requests are accepted. Sessions are random tokens in an
 # httpOnly cookie, kept server-side with a 7-day expiry. The password is
 # read from the environment per request (never stored), so rotating it
 # takes effect without a code change.
@@ -3020,23 +3044,20 @@ async def _auth_gate(request: Request, call_next):
     files (the Docker-served frontend) are NOT gated — the SPA must
     load so it can show the login screen; its API calls are what 401."""
     path = request.url.path
-    if path == "/api/health" and _auth_required() and not _session_valid(request.cookies.get(SESSION_COOKIE)):
+    local = _flag("CLIPPER_TEST_MODE") or (
+        request.client and request.client.host in ("127.0.0.1", "::1")
+        and request.url.hostname in ("localhost", "127.0.0.1", "::1"))
+    if path == "/api/health" and not (
+            _session_valid(request.cookies.get(SESSION_COOKIE)) if _auth_required() else local):
         return JSONResponse({"status": "ok"})
     if path.startswith("/api/") and path != "/api/health":
-        if not _auth_required() and not _flag("CLIPPER_TEST_MODE"):
-            if not request.client or request.client.host not in ("127.0.0.1", "::1"):
-                return JSONResponse({"detail": "Configure CLIPPER_ADMIN_PASSWORD for remote access"}, status_code=403)
-            if request.url.hostname not in ("localhost", "127.0.0.1", "::1"):
-                return JSONResponse({"detail": "Local mode requires a localhost URL"}, status_code=403)
+        if not _auth_required() and not local:
+            return JSONResponse({"detail": "Configure CLIPPER_ADMIN_PASSWORD for remote access"}, status_code=403)
         # Block browser cross-site writes. Same-origin and the explicit dev
         # origins are permitted; non-browser API clients have no Origin.
         origin = request.headers.get("origin")
         if request.method not in ("GET", "HEAD", "OPTIONS") and origin:
-            allowed = {str(request.base_url).rstrip("/"), "http://localhost:5173", "http://127.0.0.1:5173"}
-            configured = os.getenv("CLIPPER_PUBLIC_ORIGIN")
-            if configured:
-                allowed.add(configured.rstrip("/"))
-            if origin not in allowed:
+            if origin != str(request.base_url).rstrip("/") and origin not in _BROWSER_ORIGINS:
                 return JSONResponse({"detail": "Cross-origin write blocked"}, status_code=403)
     if (path.startswith("/api/") and path != "/api/health"
             and not path.startswith("/api/auth/")
@@ -3055,8 +3076,7 @@ async def _auth_gate(request: Request, call_next):
 # credentials) so the session cookie works from the Vite dev server.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173",
-                   "http://localhost:8000", "http://127.0.0.1:8000"],
+    allow_origins=_BROWSER_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -3277,7 +3297,7 @@ def auth_login(payload: LoginRequest, response: Response) -> AuthState:
             429, f"Too many failed attempts — try again in "
                  f"{int(blocked_until - now) + 1}s")
     expected = os.environ.get("CLIPPER_ADMIN_PASSWORD") or ""
-    if not hmac.compare_digest(payload.password, expected):
+    if not hmac.compare_digest(payload.password.encode("utf-8"), expected.encode("utf-8")):
         with _login_state_lock:
             _login_state["failures"] += 1
             if _login_state["failures"] >= 5:
