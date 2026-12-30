@@ -649,7 +649,8 @@ def _notify_job_finished(job: dict) -> None:
 
 
 # ── Job store (JSON file + lock) ─────────────────────────────────────────────
-_store_lock = threading.Lock()
+# One order for compound operations spanning clients, monitors and jobs.
+_store_lock = threading.RLock()
 
 
 def _load_jobs() -> dict[str, dict]:
@@ -681,7 +682,7 @@ def _get_job(job_id: str) -> Optional[dict]:
 # work this is — with per-client defaults for the caption look. It is NOT
 # an account: no client logins, no registration. Jobs and monitors carry
 # a nullable client_id; null means personal / unassigned.
-_clients_lock = threading.Lock()
+_clients_lock = _store_lock
 
 
 class ClientCreate(BaseModel):
@@ -948,10 +949,13 @@ def _schedule_render(job_id: str, target, *args) -> None:
     _job_queue.put((job_id, target, args))
 
 
+_dispatch_failures = 0
+
+
 def _dispatcher_loop() -> None:
     """Allocate a slot BEFORE creating a worker thread. Paused queued jobs
     are rotated rather than consuming a worker or spawning waiting threads."""
-    global _pool_active
+    global _pool_active, _dispatch_failures
     while True:
         with _pool_cond:
             while _pool_active >= _pool_limit:
@@ -979,6 +983,14 @@ def _dispatcher_loop() -> None:
                     _pool_active -= 1
                     _pool_cond.notify_all()
                 raise
+            _dispatch_failures = 0
+        except Exception:
+            # Lookup and thread creation occur before work starts. Preserve
+            # the original item and give other queued work a chance to run.
+            traceback.print_exc()
+            _dispatch_failures += 1
+            _job_queue.put(item)
+            time.sleep(min(2.0, 0.05 * 2 ** min(_dispatch_failures, 6)))
         finally:
             _job_queue.task_done()
 
@@ -1741,7 +1753,6 @@ def _generate_thumbnails(job_id: str) -> None:
         return
     clips = job.get("clips") or []
     opts = job.get("options") or {}
-    changed = False
     for clip in clips:
         name = _make_thumbnail(
             job_id, clip,
@@ -1750,10 +1761,8 @@ def _generate_thumbnails(job_id: str) -> None:
             emoji=bool(opts.get("caption_emphasis")
                        and opts.get("caption_emoji")))
         if name and clip.get("thumbnail_file") != name:
-            clip["thumbnail_file"] = name
-            changed = True
-    if changed:
-        _update_job(job_id, clips=clips)
+            # Never replace a whole clip list captured before FFmpeg ran.
+            _update_clip(job_id, clip["clip_id"], thumbnail_file=name)
 
 
 def _interactive_args(opts: dict) -> list:
@@ -3129,6 +3138,8 @@ def health() -> dict:
             # Factory P0: one GPU-heavy worker by default; expose the
             # pool/queue state so the UI can show what is running.
             "workers": {"active": _pool_active, "limit": _pool_limit,
+                        "dispatcher_alive": _dispatcher.is_alive(),
+                        "dispatch_failures": _dispatch_failures,
                         "queued": _job_queue.qsize()}}
 
 
@@ -3348,25 +3359,13 @@ def delete_client(client_id: str) -> None:
         clients = _load_clients()
         if clients.pop(client_id, None) is None:
             raise HTTPException(404, "Client not found")
-        _save_clients(clients)
-    with _store_lock:
         jobs = _load_jobs()
-        changed = False
-        for job in jobs.values():
-            if job.get("client_id") == client_id:
-                job["client_id"] = None
-                changed = True
-        if changed:
-            _save_jobs(jobs)
-    with _monitors_lock:
         monitors = _load_monitors()
-        changed = False
-        for monitor in monitors.values():
-            if monitor.get("client_id") == client_id:
-                monitor["client_id"] = None
-                changed = True
-        if changed:
-            _save_monitors(monitors)
+        for records in (jobs, monitors):
+            for record in records.values():
+                if record.get("client_id") == client_id:
+                    record["client_id"] = None
+        state_store.save_many({CLIENTS_FILE: clients, JOBS_FILE: jobs, MONITORS_FILE: monitors})
 
 
 @app.post("/api/jobs", response_model=JobOut, status_code=202)
@@ -3485,6 +3484,10 @@ async def create_job(request: Request) -> JobOut:
         "clips": [],
     }
     with _store_lock:
+        if client_id and not _get_client(client_id):
+            if source_path:
+                Path(source_path).unlink(missing_ok=True)
+            raise HTTPException(422, "Client has been deleted")
         jobs = _load_jobs()
         jobs[job_id] = job
         _save_jobs(jobs)
@@ -3608,6 +3611,8 @@ def _set_clip_approval(job_id: str, clip_ids: list, decision: str) -> Optional[d
         job = jobs.get(job_id)
         if job is None:
             return None
+        if job["status"] != "done":
+            raise HTTPException(409, "Wait for rendering to finish before changing approval.")
         by_id = {c["clip_id"]: c for c in job.get("clips", [])}
         if any(cid not in by_id for cid in clip_ids):
             return None
@@ -4040,9 +4045,7 @@ def _run_trim(job_id: str, clip_id: str, new_start: float, new_end: float) -> No
     # of the SAME job (same workdir → same ASS temp path), never with
     # other jobs' renders, which run in parallel in their own workdirs.
     render_lock = _render_lock_for(job_id)
-    if not render_lock.acquire(blocking=False):
-        fail("A render for this job is already running — try again when it finishes.")
-        return
+    render_lock.acquire()
     try:
         job = _get_job(job_id)
         clip = next((c for c in (job or {}).get("clips", [])
@@ -4198,6 +4201,8 @@ def trim_clip(job_id: str, clip_id: str, payload: TrimRequest) -> JobOut:
         clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
         if clip is None:
             raise HTTPException(404, "Clip not found")
+        if job["status"] != "done":
+            raise HTTPException(409, "Wait for rendering to finish before trimming.")
         if (clip.get("trim") or {}).get("status") == "rendering":
             raise HTTPException(409, "Trim already queued or running")
         if _unresolved(clip) or "published" in _clip_publish_statuses(clip):
@@ -4483,11 +4488,11 @@ def delete_job(job_id: str, delete_source: bool = False) -> None:
 # started by hand.
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _register_job(source_type: str, source: str, options: dict,
+def _new_job(source_type: str, source: str, options: dict,
                   source_path: Optional[str] = None,
                   origin: Optional[dict] = None,
                   client_id: Optional[str] = None) -> dict:
-    """Create + enqueue a job record — the shared path for monitor- and
+    """Build a job record — the shared path for monitor- and
     live-created jobs (the POST /api/jobs endpoint builds its own record
     because it also handles the upload stream)."""
     job_id = uuid.uuid4().hex[:12]
@@ -4510,6 +4515,12 @@ def _register_job(source_type: str, source: str, options: dict,
         "clips": [],
         "origin": origin,
     }
+    return job
+
+
+def _register_job(*args, **kwargs) -> dict:
+    job = _new_job(*args, **kwargs)
+    job_id = job["id"]
     with _store_lock:
         jobs = _load_jobs()
         jobs[job_id] = job
@@ -4737,7 +4748,7 @@ def refresh_stats(job_id: str) -> JobOut:
 
 # ── Channel auto-monitor ─────────────────────────────────────────────────────
 MONITORS_FILE = DATA_DIR / "monitors.json"
-_monitors_lock = threading.Lock()
+_monitors_lock = _store_lock
 
 
 class MonitorOptions(BaseModel):
@@ -4892,15 +4903,19 @@ def _monitor_job_options(monitor: dict) -> dict:
     ).model_dump()
 
 
-def _monitor_create_job(monitor: dict, video: dict) -> dict:
-    """Register a pipeline job for one of the monitor's videos, tagged
-    with the monitor origin so the UI can badge it."""
-    return _register_job(
+def _commit_monitor_job(monitors, monitor, video):
+    """Caller owns the store lock. Claim the video and job atomically."""
+    job = _new_job(
         "youtube", video["url"], _monitor_job_options(monitor),
         origin={"type": "monitor", "monitor_id": monitor["id"],
-                "channel_name": monitor.get("channel_name")
-                or monitor["channel_input"]},
+                "channel_name": monitor.get("channel_name") or monitor["channel_input"]},
         client_id=monitor.get("client_id"))
+    jobs = _load_jobs()
+    jobs[job["id"]] = job
+    monitor["last_job_id"] = job["id"]
+    state_store.save_many({MONITORS_FILE: monitors, JOBS_FILE: jobs})
+    _job_queue.put(job["id"])
+    return job
 
 
 def _monitor_poll_once() -> None:
@@ -4923,40 +4938,37 @@ def _monitor_poll_once() -> None:
         except Exception:
             _update_monitor(monitor["id"], last_checked_at=time.time())
             continue
-        entries = listing["entries"]
-        updates: dict = {"last_checked_at": time.time()}
-        if listing.get("channel_name"):
-            updates["channel_name"] = listing["channel_name"]
-        seen = list(monitor.get("seen_video_ids") or [])
-        pending = list(monitor.get("pending_videos") or [])
-        pending_ids = {p["video_id"] for p in pending}
-        new = [e for e in entries
-               if e["video_id"] not in seen
-               and e["video_id"] not in pending_ids
-               and e["video_id"] != monitor.get("baseline_video_id")]
+        # The network lookup may have taken minutes. Never write its old snapshot.
+        with _monitors_lock:
+            records = _load_monitors()
+            current = records.get(monitor["id"])
+            if not current or not current.get("enabled", True):
+                continue
+            current["last_checked_at"] = time.time()
+            if listing.get("channel_name"):
+                current["channel_name"] = listing["channel_name"]
+            seen = current.setdefault("seen_video_ids", [])
+            pending = current.setdefault("pending_videos", [])
+            known = set(seen) | {p["video_id"] for p in pending} | {current.get("baseline_video_id")}
+            new = []
+            for entry in listing["entries"]:
+                if entry["video_id"] not in known:
+                    known.add(entry["video_id"])
+                    new.append(entry)
+            if new and current.get("mode") == "auto":
+                seen.append(new[0]["video_id"])
+                _commit_monitor_job(records, current, new[0])
+                continue
+            for entry in new:
+                pending.append({"video_id": entry["video_id"], "title": entry.get("title"),
+                                "url": entry["url"], "detected_at": time.time()})
+            _save_monitors(records)
         if new:
-            if monitor.get("mode") == "auto":
-                target = new[0]  # newest first; cap: 1 job per poll
-                job = _monitor_create_job(monitor, target)
-                seen.append(target["video_id"])
-                updates["last_job_id"] = job["id"]
-            else:  # notify — flag only, never create a job
-                for entry in new:
-                    pending.append({
-                        "video_id": entry["video_id"],
-                        "title": entry.get("title"),
-                        "url": entry["url"],
-                        "detected_at": time.time(),
-                    })
-                name = monitor.get("channel_name") or monitor["channel_input"]
-                first = new[0].get("title") or new[0]["url"]
-                extra = f" (+{len(new) - 1} more)" if len(new) > 1 else ""
-                _telegram_notify(
-                    f"🔔 New video on {name}: {first[:80]}{extra} — "
-                    "open Clipper and click “Clip this” to clip it.")
-        updates["seen_video_ids"] = seen
-        updates["pending_videos"] = pending
-        _update_monitor(monitor["id"], **updates)
+            name = current.get("channel_name") or current["channel_input"]
+            first = new[0].get("title") or new[0]["url"]
+            extra = f" (+{len(new) - 1} more)" if len(new) > 1 else ""
+            _telegram_notify(f"🔔 New video on {name}: {first[:80]}{extra} — "
+                             "open Clipper and click “Clip this” to clip it.")
 
 
 def _monitor_loop() -> None:
@@ -5027,6 +5039,8 @@ def create_monitor(payload: MonitorCreate) -> MonitorOut:
     }
     with _monitors_lock:
         monitors = _load_monitors()
+        if payload.client_id and not _get_client(payload.client_id):
+            raise HTTPException(422, "Client has been deleted")
         monitors[monitor["id"]] = monitor
         _save_monitors(monitors)
     return _monitor_out(monitor)
@@ -5064,11 +5078,12 @@ def clip_latest(monitor_id: str) -> JobOut:
     if not video_id:
         raise HTTPException(422, "No video is known for this channel yet — "
                                  "the monitor hasn't seen an upload.")
-    job = _monitor_create_job(monitor, {
-        "video_id": video_id,
-        "url": f"https://www.youtube.com/watch?v={video_id}",
-        "title": None})
-    _update_monitor(monitor_id, last_job_id=job["id"])
+    with _monitors_lock:
+        records = _load_monitors()
+        if monitor_id not in records:
+            raise HTTPException(404, "Monitor not found")
+        job = _commit_monitor_job(records, records[monitor_id], {
+            "url": f"https://www.youtube.com/watch?v={video_id}"})
     return _job_out(job)
 
 
@@ -5077,21 +5092,19 @@ def clip_latest(monitor_id: str) -> JobOut:
 def clip_pending(monitor_id: str, video_id: str) -> JobOut:
     """The notify-mode human gate: create a job for ONE pending video,
     mark it seen and clear it from the pending list."""
-    monitor = _get_monitor(monitor_id)
-    if monitor is None:
-        raise HTTPException(404, "Monitor not found")
-    entry = next((p for p in monitor.get("pending_videos") or []
-                  if p["video_id"] == video_id), None)
-    if entry is None:
-        raise HTTPException(404, "That video is not pending on this monitor")
-    job = _monitor_create_job(monitor, entry)
-    pending = [p for p in monitor.get("pending_videos") or []
-               if p["video_id"] != video_id]
-    seen = list(monitor.get("seen_video_ids") or [])
-    if video_id not in seen:
+    with _monitors_lock:
+        records = _load_monitors()
+        monitor = records.get(monitor_id)
+        if monitor is None:
+            raise HTTPException(404, "Monitor not found")
+        pending = monitor.get("pending_videos") or []
+        entry = next((p for p in pending if p["video_id"] == video_id), None)
+        seen = monitor.setdefault("seen_video_ids", [])
+        if entry is None or video_id in seen:
+            raise HTTPException(404, "That video is not pending on this monitor")
+        monitor["pending_videos"] = [p for p in pending if p["video_id"] != video_id]
         seen.append(video_id)
-    _update_monitor(monitor_id, pending_videos=pending, seen_video_ids=seen,
-                    last_job_id=job["id"])
+        job = _commit_monitor_job(records, monitor, entry)
     return _job_out(job)
 
 
