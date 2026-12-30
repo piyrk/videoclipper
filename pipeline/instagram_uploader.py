@@ -92,7 +92,7 @@ def get_instagrapi_client(username: str = None, password: str = None):
         return None
 
 
-def upload_reel(video_path: Path, caption: str = "", username: str = None, password: str = None) -> dict:
+def upload_reel(video_path: Path, caption: str = "", username: str = None, password: str = None, *, before_send=None) -> dict:
     """Upload a 9:16 vertical MP4 video as an Instagram Reel."""
     video_path = Path(video_path)
     if not video_path.exists():
@@ -109,6 +109,8 @@ def upload_reel(video_path: Path, caption: str = "", username: str = None, passw
 
     cl = get_instagrapi_client(username, password)
     if cl is None:
+        if before_send:
+            return {"status": "error", "message": "Instagram login failed. Check session configuration."}
         print("[Instagram][INFO] No Instagram credentials configured.")
         print("[Instagram] Staging Reel into final_clips/instagram_queue.json")
         queue_item = {
@@ -122,6 +124,8 @@ def upload_reel(video_path: Path, caption: str = "", username: str = None, passw
         return queue_item
 
     try:
+        if before_send:
+            before_send()
         media = cl.clip_upload(
             str(video_path),
             caption=caption

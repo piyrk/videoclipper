@@ -200,6 +200,8 @@ class JobCreate(BaseModel):
 class PublishRequest(BaseModel):
     platform: str = Field(pattern="^(youtube|instagram)$")
     confirm_retry_unknown: bool = False
+    attempt_id: Optional[str] = None
+    existing_provider_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class AiTextState(BaseModel):
@@ -237,6 +239,8 @@ class PublishState(BaseModel):
     message: Optional[str] = None  # setup hint when status == "not_configured"
     published_at: Optional[float] = None
     retry_confirmation_required: bool = False
+    attempt_id: Optional[str] = None
+    provider_id: Optional[str] = None
 
 
 class ApprovalState(BaseModel):
@@ -3518,8 +3522,9 @@ def get_job(job_id: str) -> JobOut:
 
 
 # ── Publishing (Series 1: one-click publish via the existing CLI uploaders) ──
-YOUTUBE_UPLOADER = REPO_ROOT / "pipeline" / "uploader.py"
-INSTAGRAM_UPLOADER = REPO_ROOT / "pipeline" / "instagram_uploader.py"
+WEB_UPLOADER = REPO_ROOT / "pipeline" / "web_publish.py"
+# Both uploader CLIs update the same history file and mutable credential caches.
+_upload_lock = threading.Lock()
 DEFAULT_HASHTAGS = "#Shorts #Viral #Trending"
 PUBLISH_TIMEOUT_SECONDS = 900
 
@@ -3530,9 +3535,7 @@ def _publish_setup(platform: str) -> tuple[bool, str]:
     YouTube needs BOTH files in the repo root: without youtube_token.json
     the uploader would launch an interactive browser OAuth flow inside a
     subprocess, which can never complete — so a missing token counts as
-    not set up. Instagram counts as set up when any of its three config /
-    session files exists (session cache, username/password config, or the
-    Graph API config — the uploader itself decides which path applies).
+    not set up. The web uploader uses the Instagram session path only.
     """
     if platform == "youtube":
         if not (REPO_ROOT / "client_secrets.json").exists():
@@ -3543,7 +3546,7 @@ def _publish_setup(platform: str) -> tuple[bool, str]:
                            "it saves youtube_token.json to the repo root.")
         return True, ""
     if any((REPO_ROOT / name).exists() for name in
-           ("instagram_session.json", "instagram_config.json", "instagram_graph.json")):
+           ("instagram_session.json", "instagram_config.json")):
         return True, ""
     return False, ("Add instagram_config.json (username + password) to the repo root — "
                    "see instagram_config.template.json — or sign in once so "
@@ -3551,7 +3554,7 @@ def _publish_setup(platform: str) -> tuple[bool, str]:
 
 
 def _update_clip_publish(job_id: str, clip_id: str, platform: str,
-                         state: dict) -> Optional[dict]:
+                         state: dict, expected_attempt: str) -> Optional[dict]:
     with _store_lock:
         jobs = _load_jobs()
         job = jobs.get(job_id)
@@ -3561,9 +3564,13 @@ def _update_clip_publish(job_id: str, clip_id: str, platform: str,
         if clip is None:
             return None
         publish = clip.get("publish") or {}
+        current = publish.get(platform, {})
+        if current.get("attempt_id") != expected_attempt or current.get("status") != "publishing":
+            return None
+        state["attempt_id"] = expected_attempt
         publish[platform] = state
         clip["publish"] = publish
-        _save_jobs(jobs)
+        state_store.save_many({JOBS_FILE: jobs}, [(job_id, clip_id, platform, state)])
         return job
 
 
@@ -3608,7 +3615,7 @@ def _set_clip_approval(job_id: str, clip_ids: list, decision: str) -> Optional[d
             clip = by_id[cid]
             if decision == "approved" and (clip.get("trim") or {}).get("status") == "rendering":
                 raise HTTPException(409, "Wait for trimming to finish before approving.")
-            if "publishing" in _clip_publish_statuses(clip):
+            if _unresolved(clip):
                 raise HTTPException(409, "Cannot change approval during an upload.")
         state = {"status": decision,
                  "decided_at": time.time() if decision != "pending" else None}
@@ -3751,83 +3758,65 @@ def _publish_error_tail(output: str) -> str:
     return (lines[-1] if lines else "Uploader produced no output")[:300]
 
 
-def _run_publish(job_id: str, clip_id: str, platform: str) -> None:
-    """Background thread: run the platform's existing uploader CLI as a
-    subprocess and record the outcome on the clip. Never raises."""
+def _receipt(platform, provider_id):
+    pattern = r"[A-Za-z0-9_-]{11}" if platform == "youtube" else r"[A-Za-z0-9_-]{5,64}"
+    if not isinstance(provider_id, str) or not re.fullmatch(pattern, provider_id):
+        raise ValueError("Invalid provider ID")
+    url = (f"https://youtube.com/shorts/{provider_id}" if platform == "youtube"
+           else f"https://www.instagram.com/reel/{provider_id}/")
+    return {"status": "published", "provider_id": provider_id, "url": url,
+            "published_at": time.time(), "retry_confirmation_required": False}
 
-    def finish(**state) -> None:
-        full = {"status": "failed", "url": None, "error": None,
-                "message": None, "published_at": None}
-        full.update(state)
-        _update_clip_publish(job_id, clip_id, platform, full)
-        # Series 6: a successful publish joins the feedback dataset.
-        if full.get("status") == "published":
-            _record_publish(job_id, clip_id, platform, full.get("url"))
 
-    job = _get_job(job_id)
-    clip = next((c for c in (job or {}).get("clips", []) if c["clip_id"] == clip_id), None)
-    if job is None or clip is None:
-        return
-    # Factory P0: re-validate approval at upload time, independently
-    # of the endpoint check (approval may have been revoked, or the
-    # clip trimmed, between the click and this thread starting).
-    if _clip_approval_status(clip) != "approved":
-        finish(error="Publish blocked: clip is not approved.")
-        return
-    clip_path = OUTPUTS_DIR / job_id / clip["filename"]
-    if not clip_path.exists():
-        finish(error="Clip file is missing on disk")
-        return
+def _run_publish(job_id: str, clip_id: str, platform: str, attempt_id: str) -> None:
+    """Serialize shared CLI writes. A missing receipt never authorizes another send."""
+    with _upload_lock:
+        job = _get_job(job_id)
+        clip = next((c for c in (job or {}).get("clips", []) if c["clip_id"] == clip_id), None)
+        current = ((clip or {}).get("publish") or {}).get(platform, {})
+        if current.get("status") != "publishing" or current.get("attempt_id") != attempt_id:
+            return
+        state = {"status": "failed", "retry_confirmation_required": False}
+        launched = False
+        try:
+            if job["status"] != "done" or _clip_approval_status(clip) != "approved":
+                raise ValueError("Publish blocked: clip is not approved and ready.")
+            path = OUTPUTS_DIR / job_id / clip["filename"]
+            if not path.is_file():
+                raise ValueError("Clip file is missing on disk")
+            title, description, caption = _publish_text(clip)
+            if not title:
+                title = path.stem
+                description = f"{title}\n\n{DEFAULT_HASHTAGS}"
+                caption = f"{title} {DEFAULT_HASHTAGS} #Reels"
+            cmd = [sys.executable, str(WEB_UPLOADER), "--video", str(path),
+                   "--platform", platform, f"--title={title}",
+                   f"--description={description}", f"--caption={caption}"]
+            launched = True
+            proc = _run_registered(
+                job_id, cmd, cwd=str(REPO_ROOT), capture_output=True,
+                env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"),
+                text=True, encoding="utf-8", errors="replace", timeout=PUBLISH_TIMEOUT_SECONDS)
+            if proc.returncode:
+                raise ValueError("Uploader exited without a verified receipt")
+            result = json.loads(proc.stdout)
+            if result["status"] == "uploaded":
+                state = _receipt(platform, result["provider_id"])
+            elif result["status"] == "not_sent":
+                state["error"] = _publish_error_tail(str(result.get("error") or "Upload not started"))
+            else:
+                raise ValueError("Unconfirmed response")
+        except Exception as exc:
+            state.update(error=("Upload outcome unknown. Check the platform before retrying."
+                                if launched else str(exc)), retry_confirmation_required=launched)
+        saved = _update_clip_publish(job_id, clip_id, platform, state, attempt_id)
+        if saved and state["status"] == "published":
+            _record_publish(job_id, clip_id, platform, state["url"])
 
-    # Series 2: AI text wins when present; Series 1 fallback otherwise.
-    title, yt_description, ig_caption = _publish_text(clip)
-    if not title:  # no hook title at all — the old stem fallback, verbatim
-        title = Path(clip["filename"]).stem
-        yt_description = f"{title}\n\n{DEFAULT_HASHTAGS}"
-        ig_caption = f"{title} {DEFAULT_HASHTAGS} #Reels"
-    if platform == "youtube":
-        cmd = [sys.executable, str(YOUTUBE_UPLOADER),
-               "--video", str(clip_path),
-               "--title", title,
-               "--description", yt_description,
-               "--privacy", "private"]
-        url_re = re.compile(r"https://youtube\.com/shorts/[A-Za-z0-9_-]+")
-    else:
-        cmd = [sys.executable, str(INSTAGRAM_UPLOADER),
-               "--video", str(clip_path),
-               "--caption", ig_caption]
-        url_re = re.compile(r"https://www\.instagram\.com/reel/[A-Za-z0-9_-]+/?")
 
-    # Same UTF-8 treatment as the pipeline runner (Windows console crash).
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONUNBUFFERED"] = "1"  # live log/% streaming, no block buffering
-    env["PYTHONIOENCODING"] = "utf-8"
-    try:
-        proc = _run_registered(
-            job_id, cmd, cwd=str(REPO_ROOT), env=env, capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=PUBLISH_TIMEOUT_SECONDS)
-        output = (proc.stdout or "") + (proc.stderr or "")
-    except subprocess.TimeoutExpired:
-        finish(error=f"Upload timed out after {PUBLISH_TIMEOUT_SECONDS}s; verify whether it was posted before retrying.",
-               retry_confirmation_required=True)
-        return
-    except Exception as exc:  # uploader failed to even start
-        finish(error=f"Could not start uploader: {exc}")
-        return
-
-    match = url_re.search(output)
-    if match:
-        finish(status="published", url=match.group(0), published_at=time.time())
-    elif "Staging" in output or "credentials configured" in output:
-        # Config disappeared between the pre-check and the run — the
-        # uploader staged the clip in its local queue instead of publishing.
-        _, hint = _publish_setup(platform)
-        finish(status="not_configured",
-               message=hint or "Uploader is not configured.")
-    else:
-        finish(error=_publish_error_tail(output))
+def _unresolved(clip):
+    return any(st.get("status") == "publishing" or st.get("retry_confirmation_required")
+               for st in (clip.get("publish") or {}).values())
 
 
 @app.post("/api/jobs/{job_id}/clips/{clip_id}/approval",
@@ -3887,7 +3876,7 @@ def reject_delete_all_clips(job_id: str) -> RejectDeleteAllOut:
             if "published" in statuses:
                 kept.append(clip)
                 skipped_published += 1
-            elif "publishing" in statuses:
+            elif _unresolved(clip):
                 kept.append(clip)
                 skipped_publishing += 1
             else:
@@ -3941,25 +3930,48 @@ def publish_clip(job_id: str, clip_id: str, payload: PublishRequest) -> JobOut:
         clip = next((c for c in job.get("clips", []) if c["clip_id"] == clip_id), None)
         if clip is None:
             raise HTTPException(404, "Clip not found")
-        if _clip_approval_status(clip) != "approved":
-            raise HTTPException(403, "Clip is not approved for publishing. Approve it first.")
-        if (clip.get("trim") or {}).get("status") == "rendering":
-            raise HTTPException(409, "Wait for the trim to finish before publishing.")
         current = (clip.get("publish") or {}).get(platform) or {}
-        if current.get("status") in ("publishing", "published"):
-            start = False  # idempotent, even when requests race
+        uncertain = current.get("retry_confirmation_required", False)
+        resolving = payload.existing_provider_id is not None
+        start = False
+        if uncertain or payload.attempt_id or resolving or payload.confirm_retry_unknown:
+            if not uncertain or not payload.attempt_id or payload.attempt_id != current.get("attempt_id"):
+                raise HTTPException(409, "Refresh and verify the latest upload attempt.")
+            if resolving == payload.confirm_retry_unknown:
+                raise HTTPException(409, "Record the existing post or confirm it was not posted.")
+        if resolving:
+            try:
+                state = _receipt(platform, payload.existing_provider_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            state.update(attempt_id=payload.attempt_id, reconciled=True)
+        elif current.get("status") in ("publishing", "published"):
+            state = None
         else:
-            if current.get("retry_confirmation_required") and not payload.confirm_retry_unknown:
-                raise HTTPException(409, "Upload outcome unknown. Verify the platform before confirming retry.")
+            if job["status"] != "done" or (clip.get("trim") or {}).get("status") == "rendering":
+                raise HTTPException(409, "Wait for rendering to finish before publishing.")
+            if _clip_approval_status(clip) != "approved":
+                raise HTTPException(403, "Clip is not approved for publishing. Approve it first.")
+            if uncertain and not configured:
+                raise HTTPException(409, "Restore uploader configuration before retrying.")
             start = configured
-            clip.setdefault("publish", {})[platform] = {
-                "status": "publishing" if configured else "not_configured",
-                "url": None, "error": None, "message": None if configured else hint,
-                "published_at": None}
-            _save_jobs(jobs)
+            attempt = uuid.uuid4().hex
+            state = {"status": "publishing" if start else "not_configured",
+                     "attempt_id": attempt, "message": None if start else hint,
+                     "retry_of": payload.attempt_id}
+        if state is not None:
+            clip.setdefault("publish", {})[platform] = state
+            state_store.save_many({JOBS_FILE: jobs}, [(job_id, clip_id, platform, state)])
+    if resolving:
+        _record_publish(job_id, clip_id, platform, state["url"])
     if start:
-        threading.Thread(target=_run_publish, args=(job_id, clip_id, platform),
-                         daemon=True, name=f"publish-{platform}-{clip_id}").start()
+        try:
+            threading.Thread(target=_run_publish, args=(job_id, clip_id, platform, attempt),
+                             daemon=True, name=f"publish-{platform}-{clip_id}").start()
+        except RuntimeError:
+            _update_clip_publish(job_id, clip_id, platform, {
+                "status": "failed", "error": "Upload worker could not start",
+                "retry_confirmation_required": False}, attempt)
     return _job_out(_get_job(job_id) or job)
 
 
@@ -4188,8 +4200,8 @@ def trim_clip(job_id: str, clip_id: str, payload: TrimRequest) -> JobOut:
             raise HTTPException(404, "Clip not found")
         if (clip.get("trim") or {}).get("status") == "rendering":
             raise HTTPException(409, "Trim already queued or running")
-        if "publishing" in _clip_publish_statuses(clip):
-            raise HTTPException(409, "Wait for publishing to finish before trimming.")
+        if _unresolved(clip) or "published" in _clip_publish_statuses(clip):
+            raise HTTPException(409, "Published or unresolved media cannot be trimmed. Create a new job to edit it.")
         if clip.get("start") is None or clip.get("end") is None:
             raise HTTPException(
                 422, "This clip's range in the source video wasn't recorded, "
@@ -4410,7 +4422,12 @@ def delete_job(job_id: str, delete_source: bool = False) -> None:
         job = jobs.pop(job_id, None)
         if job is None:
             raise HTTPException(404, "Job not found")
-        _save_jobs(jobs)
+        if any(_unresolved(c) for c in job.get("clips", [])):
+            raise HTTPException(409, "Resolve outstanding uploads before deleting the job.")
+        receipts = [(job_id, c["clip_id"], platform, dict(st, archived=True))
+                    for c in job.get("clips", []) for platform, st in c.get("publish", {}).items()
+                    if st.get("status") == "published"]
+        state_store.save_many({JOBS_FILE: jobs}, receipts)
     # The user's explicit Delete/Cancel click stops the work too:
     # kill the job's whole process tree (pipeline + ffmpeg/Whisper
     # children, or a trim/selection render, or an upload) and wait
@@ -5452,6 +5469,9 @@ def _validate_state(data):
                             # A legacy error alone cannot prove that no post was made.
                             if state["status"] == "failed":
                                 state.setdefault("retry_confirmation_required", True)
+                            if state.get("retry_confirmation_required") or state["status"] == "publishing":
+                                if not state.get("attempt_id"):
+                                    state["attempt_id"] = uuid.uuid4().hex
                 elif name == "monitors" and row["mode"] not in ("auto", "notify"):
                     raise ValueError("unknown monitor mode")
                 elif name == "live_sessions" and row["status"] not in (

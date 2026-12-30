@@ -2108,7 +2108,7 @@ with backend._store_lock:
 
 
 class _FakeProc6:
-    stdout = "Uploading...\nhttps://youtube.com/shorts/ABCDEFGHIJK\n"
+    stdout = '{"status":"uploaded","provider_id":"ABCDEFGHIJK"}'
     stderr = ""
     returncode = 0
 
@@ -2117,12 +2117,19 @@ class _FakeProc6:
 # registry), so the stub patches that seam, not subprocess.run.
 _orig_run6 = backend._run_registered
 backend._run_registered = lambda *a, **kw: _FakeProc6()
-# Factory P0: even a direct _run_publish call re-validates approval.
-backend._run_publish(_pub6_id, "1", "youtube")
+# Even a reserved upload must re-validate approval before sending.
+def _reserve_smoke_upload():
+    backend._update_clip(_pub6_id, "1", publish={
+        "youtube": {"status": "publishing", "attempt_id": "smoke"}})
+
+
+_reserve_smoke_upload()
+backend._run_publish(_pub6_id, "1", "youtube", "smoke")
 assert _fb_rows_for(_pub6_id, "publish") == [], "unapproved publish must not run"
 backend._set_clip_approval(_pub6_id, ["1"], "approved")
+_reserve_smoke_upload()
 try:
-    backend._run_publish(_pub6_id, "1", "youtube")
+    backend._run_publish(_pub6_id, "1", "youtube", "smoke")
 finally:
     backend._run_registered = _orig_run6
 _pub_rows = _fb_rows_for(_pub6_id, "publish")

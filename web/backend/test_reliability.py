@@ -103,12 +103,21 @@ class ReliabilityTests(unittest.TestCase):
             while not worker.called and time.time() < deadline:
                 time.sleep(.01)
             self.assertEqual(worker.call_count, 1)
-            backend._update_clip_publish(jid, "1", "youtube", {"status": "published", "url": "https://youtube.com/shorts/abcdefghijk"})
-            self.assertEqual(post(0), 202)
-            self.assertEqual(worker.call_count, 1)
-            backend._update_clip_publish(jid, "1", "youtube", {"status": "failed", "retry_confirmation_required": True})
+            attempt = worker.call_args.args[-1]
+            backend._update_clip_publish(jid, "1", "youtube", {
+                "status": "failed", "retry_confirmation_required": True}, attempt)
             self.assertEqual(post(0), 409)
-            self.assertEqual(self.client.post(url, json={"platform": "youtube", "confirm_retry_unknown": True}).status_code, 202)
+            for token in (None, "stale"):
+                self.assertEqual(self.client.post(url, json={"platform": "youtube",
+                    "confirm_retry_unknown": True, "attempt_id": token}).status_code, 409)
+            self.assertEqual(self.client.post(url, json={"platform": "youtube",
+                "confirm_retry_unknown": True, "attempt_id": attempt}).status_code, 202)
+            current = backend._get_job(jid)["clips"][0]["publish"]["youtube"]["attempt_id"]
+            self.assertNotEqual(current, attempt)
+            self.assertIsNone(backend._update_clip_publish(jid, "1", "youtube", {"status": "failed"}, attempt))
+            backend._update_clip_publish(jid, "1", "youtube", backend._receipt("youtube", "abcdefghijk"), current)
+            self.assertEqual(post(0), 202)
+            self.assertEqual(worker.call_count, 2)
 
     def test_storage_cleanup_only_old_unreferenced_uploads(self):
         old = time.time() - 45 * 86400

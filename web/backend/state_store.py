@@ -116,11 +116,18 @@ def _write(db, legacy: Path, records: dict):
         [(name, k, json.dumps(v)) for k, v in records.items()])
 
 
-def save_many(collections):
+def save_many(collections, events=()):
     """Call with each affected collection's lock held."""
     with closing(_connect(next(iter(collections)))) as db, db:
         for path, rows in collections.items():
             _write(db, path, rows)
+        if events:
+            db.execute("""CREATE TABLE IF NOT EXISTS publish_events (
+                seq INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                job_id TEXT, clip_id TEXT, platform TEXT, payload TEXT)""")
+            db.executemany("""INSERT INTO publish_events(job_id, clip_id, platform, payload)
+                VALUES (?, ?, ?, ?)""",
+                [(jid, cid, platform, json.dumps(state)) for jid, cid, platform, state in events])
 
 
 def save(legacy: Path, records: dict):

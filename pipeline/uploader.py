@@ -76,7 +76,7 @@ def _append_to_queue(item: dict, queue_file: Path = QUEUE_FILE):
     print(f"[Uploader] Staged to upload queue → {queue_file}")
     return item
 
-def get_authenticated_service():
+def get_authenticated_service(interactive=True):
     """Authenticate via OAuth 2.0 and return YouTube service client."""
     from googleapiclient.discovery import build
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -94,7 +94,7 @@ def get_authenticated_service():
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         else:
-            if not CLIENT_SECRETS_FILE.exists():
+            if not interactive or not CLIENT_SECRETS_FILE.exists():
                 return None
             flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRETS_FILE), SCOPES)
             creds = flow.run_local_server(port=0)
@@ -105,7 +105,7 @@ def get_authenticated_service():
     return build("youtube", "v3", credentials=creds)
 
 
-def upload_short(video_path: Path, title: str, description: str, tags: list, privacy: str = "private", category: str = "20") -> dict:
+def upload_short(video_path: Path, title: str, description: str, tags: list, privacy: str = "private", category: str = "20", *, before_send=None) -> dict:
     """Upload single video file to YouTube Shorts.
 
     `category` is a YouTube category ID (default "20" = Gaming); Pack B14
@@ -123,8 +123,10 @@ def upload_short(video_path: Path, title: str, description: str, tags: list, pri
     if "#Shorts" not in description:
         description = f"{description}\n\n#Shorts #Viral"
 
-    youtube = get_authenticated_service()
+    youtube = get_authenticated_service(interactive=before_send is None)
     if youtube is None:
+        if before_send:
+            return {"status": "error", "message": "Run youtube_auth.py to authorize the channel."}
         print("[Uploader][INFO] No 'client_secrets.json' found. Staging video to upload queue.")
         item = {
             "status": "queued",
@@ -157,6 +159,8 @@ def upload_short(video_path: Path, title: str, description: str, tags: list, pri
     request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
 
     response = None
+    if before_send:
+        before_send()
     while response is None:
         status, response = request.next_chunk()
         if status:
